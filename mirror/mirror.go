@@ -62,6 +62,11 @@ type Options struct {
 	// 行为差异(可rewritable判定、超时、错误类型)就不可比了。
 	BackendType string
 
+	// RequireLicense 发布树缺 LICENSE 文件时中止发布(#61):默认 false
+	// (报告不阻断);开启后 fail-closed —— 公开发布无 License 是法律风险,
+	// 宁可不发。
+	RequireLicense bool
+
 	// ScrubRules 痕迹清理规则:发布前把内容里的内网痕迹清掉。
 	//
 	// **为什么镜像发布也需要它**:身份改写只管 **module path**,
@@ -152,6 +157,20 @@ type TagReport struct {
 	MainUpdated bool
 	// MainSkipped 说明 main 快照为何没动(非空即 MainUpdated=false 的原因)。
 	MainSkipped string
+
+	// ---- 验证型步骤与附加项(#61,与既有步骤同一报告格式)----
+
+	// DepInconsistencies 是 Dependency Validation 的不一致清单
+	// (go.mod 声明 / import 路径 / require 与改写后 module 身份的冲突,
+	// 文件+行号定位)。非空即本次发布被中止(未推送)。
+	DepInconsistencies []DepInconsistency
+	// BuildValidated 表示编译门禁(TypeCheckGate)已通过。
+	BuildValidated bool
+	// License 是发布树的 License 事实(报告附加项,默认不阻断;
+	// Options.RequireLicense 开启后缺失即中止)。
+	License LicenseInfo
+	// SBOM 是发布模块的物料清单(报告附加项,go.mod 声明面快照)。
+	SBOM *SBOM
 }
 
 // Report 是整次发布的报告。
@@ -350,9 +369,30 @@ func (p *publisher) publish(ctx context.Context, tag, mirrorURL string) (*TagRep
 	if err = materializeTree(p.workRepo.Storer, treeHash, buildDir); err != nil {
 		return nil, errors.Wrap(err, "物化改写后源码失败")
 	}
+	// --- Dependency Validation(#61):声明面一致(带文件:行号清单)---
+	deps, derr := DependencyCheck(buildDir, p.opts.Mapping)
+	if derr != nil {
+		return nil, errors.Wrap(derr, "依赖一致性检查失败,已中止(未推送)")
+	}
+	if len(deps) > 0 {
+		report.DepInconsistencies = deps
+		return report, errors.New(fmt.Sprintf(
+			"依赖一致性检查未通过(%d 处不一致),已中止(未推送):%s —— go.mod/import 与改写后 module 身份不同频,发布出去消费者侧解析直接失败",
+			len(deps), DepInconsistencySummary(deps, 5)))
+	}
+
+	// --- License / SBOM 附加项(#61):先报告;RequireLicense 可配置阻断 ---
+	report.License = DetectLicense(buildDir)
+	if p.opts.RequireLicense && !report.License.Present {
+		return report, errors.New("发布树未找到 LICENSE 文件,RequireLicense 已开启,已中止(未推送)")
+	}
+	report.SBOM, _ = BuildSBOM(buildDir, p.opts.Mapping.Target, tag)
+
+	// --- 编译门禁:改写后必须可编译才允许推送(#61:结果进报告)---
 	if err = TypeCheckGate(ctx, buildDir); err != nil {
 		return nil, errors.Wrap(err, "编译门禁未通过,已中止(未推送)")
 	}
+	report.BuildValidated = true
 	logx.Info("mirror: 编译门禁通过", "tag", tag)
 
 	// --- 远端一致性检查:同名 tag 已存在且 tree 不一致时默认中止 ---
