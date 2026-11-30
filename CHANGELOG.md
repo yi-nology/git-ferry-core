@@ -2,6 +2,93 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [v0.67.0] - 2026-12-01
+
+外部评审收编系列(2026-11-29)第一批四阶段中前三阶段全部落地:
+P0 可靠性收口 + P1 差异化 + P2 企业级,含 migration v16-v19。
+
+### Added
+
+- **execution_attempts 尝试历史 + event_deliveries 消费者确认(#55,R2 收尾,
+  migration v16)**:
+  - 逐次尝试历史:`Claim` 记 Start(running),每条出口收尾 Finish——
+    Complete→succeeded/failed、繁忙退避→deferred、失锁→lost、
+    reaper 补收→lost/poisoned;`ListJobAttempts` 任一作业可列完整
+    尝试历史(attempt_no/worker/起止/结果)。
+  - outbox「已投递」升级 consumer 级:`SubscribeRunsDurable(name, fn)`
+    具名持久消费者,两步 CAS 重试协议(claim 单胜者→投递→MarkResult),
+    30s 指数退避封顶 10min,8 次预算耗尽⇒exhausted 人工可见终态;
+    行落库⇒进程重启后延迟重试仍生效;事件级发布语义升级为
+    「全部受众闭环才发布」(#38 契约不变)。
+  - 观测:gitferry_event_deliveries_pending/exhausted 指标、
+    OpsTodo delivery:stuck、DeliveryHealth/ResetExhaustedDeliveries API。
+- **R3 故障注入矩阵验收 + 容量基准(#57)**:
+  - 五条注入做成可重复集成测试(`TestFaultMatrix_*`):Worker SIGKILL/
+    Redis 不可用(fail-closed+队列纯 DB)/DB 瞬断(不丢不重)/时钟偏移
+    ±30s(四子场景)/网络分区(旧 Worker 三写路径全拒)。
+  - `docs/design/multi-instance-verification.md`(矩阵+判据+替身边界);
+    容量基准三档实测(100/1k/10k:入队 8.9k→21.7k/s、派发 ~11.8k/s
+    不随深度衰减、续租 ~15µs、10k 作业 DB 增长 ~5MiB),
+    `docs/design/capacity-baseline.md` + `scripts/capacity_baseline.sh`。
+- **DR 演练周期化 + DR 指标一次取回(#58,migration v17)**:
+  - `drill_schedules`:任务级/全局级演练计划,调度复用 next_fire_at
+    CAS 抢占(#40 同型);`Sync.DrillCron` 配置驱动全局计划;
+    结果三态落排程行(success/failed/skipped)。
+  - 失败告警:outbox `dr.drill_failed` + `SubscribeDrillFailures`
+    (壳层接 octopus,与对账漂移同构)。
+  - `DRDashboard()` 一次调用取回恢复就绪度六面:Protection Coverage/
+    RPO 实测/Restore Verification(含哈希链校验)/实测 RTO
+    (只取成功演练耗时,无成功演练显式为空)/Schedules 状态。
+- **统一策略引擎(#60,migration v18)**:
+  - `policy_sets`:scope 唯一(global/platform:<key>/task:<key>)+
+    递增版本;继承链解析确定性(task > platform > global,exact > 通配)。
+  - `EvaluatePolicy`/`EnforcePolicy` 单源入口:allow/deny/require_approval
+    三态;`policy_evaluations` 留痕可回放(谁在何时以什么策略版本批准/拒绝);
+    评估失败与规则损坏 fail-closed;变更入审计哈希链。
+  - 三域接线:sync=RunTaskWithTrigger / publish=executePublish /
+    restore=RestoreMetadata;RBAC 管身份、策略管操作条件。
+- **发布流水线验证型步骤(#61)**:
+  - Dependency Validation:改写后 go.mod 声明/import 路径/require 与
+    新身份的一致性校验,不一致清单带文件:行号,非空即中止;
+  - Build Validation 结果进报告(`BuildValidated`;TypeCheckGate 语义级
+    门禁继续阻断);
+  - License/SBOM 报告附加项(DetectLicense 关键词识别 + git-ferry-sbom/1
+    模块清单);`Options.RequireLicense` 可配置阻断(默认报告不阻断)。
+- **备份安全强化(#59)**:
+  - manifest v2 签名(HMAC-SHA256,`Sync.BackupSignKey` 独立于加密密钥,
+    覆盖不含签名字段的规范化 JSON——篡改可自洽但造不出合法签名);
+  - 恢复验签门:RestoreBundle 前签名验证(验不了=fail-closed)/清单条目
+    与 SHA256 比对/拒绝入审计哈希链;
+  - 保留期锁定 `Sync.BackupProtectedDays`:窗口内文件轮转与过期清理
+    都拒删并留痕(与 LegalHold 全量冻结互补);
+  - VerifyBackupManifest 报告带 SignatureVerified。
+- **四模块架构审查技术债清单(#62)**:`docs/design/tech-debt-2026-12.md`
+  ——12 条债(P0×3/P1×5/P2×4)每条带文件:行号实证与重构方案;
+  附「已确认不是债」裁定表防下轮重报。
+
+- **分发组——一源多目标的一等实体(#54 core 数据层,migration v19)**:
+  - `distribution_groups` + `sync_tasks.distribution_group_id`:组是
+    拓扑声明与状态聚合视图,成员任务仍是普通 SyncTask(可独立触发);
+  - 组创建一次操作展开 N 个成员任务(任一成员失败整体回滚);
+  - `GetDistributionGroupStatus` 一次查询聚合全组(last_status/漂移/
+    目标平台/healthy-degraded-disabled-unrun 计数/成功率);
+  - 组删除 = 成员解绑保留;`AddDistributionTarget` 增量扩拓扑。
+
+### Changed
+
+- `RequeueExpired` 返回值扩展:`(requeued, poisoned int64, expiredIDs,
+  poisonedIDs []uint, err)`(尝试历史补收;调用方需对齐签名)。
+- `RotateBundles`/`rotateBundles` 增加 protectedBefore 参数(保留期锁定)。
+- `RestoreRequest` 新增 `Operator` 字段(恢复域策略留痕)。
+- `RestoreBundle` 恢复前置清单门(无清单存量库放行,缺席可见)。
+- go.mod:`golang.org/x/mod` 转 direct(modfile 解析)。
+
+### Migration
+
+- v16:`execution_attempts` + `event_deliveries`(全新表)。
+- v17:`drill_schedules`(全新表)。
+- v18:`policy_sets` + `policy_evaluations`(全新表)。
+
 ## [v0.66.0] - 2026-11-30
 
 ### Added
