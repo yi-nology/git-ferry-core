@@ -288,3 +288,38 @@ func TestCollectRunFacts_BackupRPO(t *testing.T) {
 	assert.Empty(t, f["last_backup_at"])
 	assert.Equal(t, "-1", f["backup_age_hours"], "无成功备份 ⇒ 年龄未知")
 }
+
+// TestCollectRunFacts_PartialUnknownNotInFailedRate #56 统计口径:
+// partial/unknown 单独计数,不进 fail_streak,不伪装成 success。
+func TestCollectRunFacts_PartialUnknownNotInFailedRate(t *testing.T) {
+	now := time.Now()
+	runs := []RunSnapshot{
+		{Status: "unknown", ErrorMessage: "push timeout", EndAt: now.Add(-1 * time.Hour)},
+		{Status: "partial", ErrorMessage: "2/5 pushed", EndAt: now.Add(-2 * time.Hour)},
+		{Status: "failed", ErrorMessage: "boom", EndAt: now.Add(-3 * time.Hour)},
+		{Status: "failed", ErrorMessage: "boom", EndAt: now.Add(-4 * time.Hour)},
+		{Status: "success", EndAt: now.Add(-5 * time.Hour)},
+	}
+	f := CollectRunFacts(runs, now)
+	assert.Equal(t, "5", f["run_total"])
+	assert.Equal(t, "1", f["run_success"])
+	assert.Equal(t, "1", f["run_partial"], "partial 必须单独计数")
+	assert.Equal(t, "1", f["run_unknown"], "unknown 必须单独计数")
+	// streak 从最新往旧数:unknown/partial 冻结 → 只累计两条真 failed
+	assert.Equal(t, "2", f["fail_streak"], "streak 只数 failed,partial/unknown 冻结不中断也不累加")
+}
+
+// TestCollectRunFacts_StreakFrozenByPartial 末尾是 partial 时不洗白更早失败,
+// 也不把 partial 算进 streak。
+func TestCollectRunFacts_StreakFrozenByPartial(t *testing.T) {
+	now := time.Now()
+	runs := []RunSnapshot{
+		{Status: "partial", EndAt: now.Add(-1 * time.Hour)},
+		{Status: "failed", EndAt: now.Add(-2 * time.Hour)},
+		{Status: "failed", EndAt: now.Add(-3 * time.Hour)},
+	}
+	f := CollectRunFacts(runs, now)
+	assert.Equal(t, "2", f["fail_streak"])
+	assert.Equal(t, "1", f["run_partial"])
+	assert.Equal(t, "0", f["run_unknown"])
+}

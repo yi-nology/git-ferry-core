@@ -129,9 +129,17 @@ func (pushStage) Run(ctx context.Context, rc *RunContext) error {
 		return nil
 	}
 	if ctx.Err() != nil && oekiterrors.Is(err, ctx.Err()) {
-		return oekiterrors.Wrap(err, "retry aborted")
+		// ctx 掐断在途 push:对端可能已收到 ⇒ ambiguous → unknown + 对账(#56)。
+		return &ambiguousError{oekiterrors.Wrap(err, "retry aborted")}
 	}
-	return oekiterrors.Wrap(err, fmt.Sprintf("push failed after %d attempts", maxRetries))
+	wrapped := oekiterrors.Wrap(err, fmt.Sprintf("push failed after %d attempts", maxRetries))
+	if isAmbiguousPushError(err) {
+		// 连接层中断(请求可能已发出) ⇒ 同上,不按真 failed 重试。
+		return &ambiguousError{wrapped}
+	}
+	// rejected/auth/non-fast-forward 等明确失败:原样返回(failed);
+	// 多分支部分推进已在 push() 内标记 partialPushError,errors.As 穿透本层 wrap。
+	return wrapped
 }
 
 // wikiStage 同步 wiki(可选,失败不阻断)。

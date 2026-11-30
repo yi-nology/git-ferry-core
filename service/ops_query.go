@@ -18,10 +18,14 @@ const trendsHistoryLimit = 2000
 // TrendPoint 单日同步成功率/耗时聚合（供前端小图）。
 // JSON 标签与壳层历史响应逐字一致。
 type TrendPoint struct {
-	Date    string  `json:"date"`
-	Total   int     `json:"total"`
-	Success int     `json:"success"`
-	Failed  int     `json:"failed"`
+	Date    string `json:"date"`
+	Total   int    `json:"total"`
+	Success int    `json:"success"`
+	Failed  int    `json:"failed"`
+	// Partial/Unknown 四值语义(#56):不计入 Failed,单独计数 ——
+	// 趋势图可区分「真失败」与「部分成功/待对账」。
+	Partial int     `json:"partial"`
+	Unknown int     `json:"unknown"`
 	AvgMs   float64 `json:"avg_duration_ms"`
 }
 
@@ -33,6 +37,10 @@ type OpsTrendsResult struct {
 	Success     int
 	Failed      int
 	SuccessRate float64
+	// Partial/Unknown 四值语义汇总(#56):不进 Failed ——
+	// SuccessRate 分母仍是 Total(两者稀释成功率但不算失败),与对账口径一致。
+	Partial int
+	Unknown int
 }
 
 // OpsTrends 同步成功率/耗时时间序列。
@@ -72,6 +80,12 @@ func aggregateTrends(runs []*model.SyncRun, days int) *OpsTrendsResult {
 			agg.Success++
 		case model.StatusFailed:
 			agg.Failed++
+		case model.StatusPartial:
+			// #56:partial/unknown 不落 Failed —— 趋势图单独计数,
+			// 避免「部分成功」把失败率画高。
+			agg.Partial++
+		case model.StatusUnknown:
+			agg.Unknown++
 		}
 		agg.AvgMs += float64(r.DurationMs)
 	}
@@ -87,6 +101,8 @@ func aggregateTrends(runs []*model.SyncRun, days int) *OpsTrendsResult {
 		res.Total += a.Total
 		res.Success += a.Success
 		res.Failed += a.Failed
+		res.Partial += a.Partial
+		res.Unknown += a.Unknown
 	}
 	if res.Total > 0 {
 		res.SuccessRate = float64(res.Success) / float64(res.Total) * 100

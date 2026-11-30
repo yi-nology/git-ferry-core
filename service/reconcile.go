@@ -7,6 +7,7 @@ import (
 
 	"github.com/oekit/logx"
 
+	"github.com/oekit/concurrency/async"
 	"github.com/oekit/concurrency/loop"
 	"github.com/oekit/pkg/timex"
 	"github.com/yi-nology/git-ferry-core/model"
@@ -252,6 +253,37 @@ func (s *Service) recordReconcile(res *model.ReconcileResult) error {
 		TaskKey: res.TaskKey,
 		Status:  res.Status,
 		Payload: string(payload),
+	})
+}
+
+// reconcileOnceTimeout 单次兜底对账的上限:两端 fetch + SHA 比较,
+// 正常秒级;给足网络抖动余量,避免挂住异步任务。
+const reconcileOnceTimeout = 60 * time.Second
+
+// TriggerReconcileOnce unknown run 的兜底对账(#56):**入队即返**,内部异步跑
+// 单任务对账,结果走既有 recordReconcile(reconcile_results upsert + outbox 事件)。
+//
+// 与周期对账(reconcileLoop)共用同一条事实链 —— 唯一区别是触发源:
+// 周期扫描 vs「push 中断、远端状态未知」的 run 落库事件。
+// 幂等性:单 run 落库只触发一次;重复触发最多多一轮 SHA 比较(upsert 不产生
+// 重复行),不自动重跑同步本身 —— 收敛动作(补推/转人工)由漂移事件的消费方决定。
+func (s *Service) TriggerReconcileOnce(taskKey string) {
+	if s.reconciles == nil {
+		return // 对账存储未接线(裸构造/测试路径):静默跳过
+	}
+	async.GoSafe(func() {
+		ctx, cancel := context.WithTimeout(s.bgCtx, reconcileOnceTimeout)
+		defer cancel()
+		res, err := s.ReconcileTask(ctx, taskKey)
+		if err != nil {
+			logx.Error("reconcile-once: unknown run 兜底对账失败", "task", taskKey, "error", err)
+			return
+		}
+		if werr := s.recordReconcile(res); werr != nil {
+			logx.Error("reconcile-once: 结果落库失败", "task", taskKey, "error", werr)
+			return
+		}
+		logx.Info("reconcile-once: unknown run 已对账收敛", "task", taskKey, "status", res.Status)
 	})
 }
 

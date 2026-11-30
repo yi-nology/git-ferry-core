@@ -116,7 +116,18 @@ func (t *RetryTracker) ShouldRetry(run *model.SyncRun, p AutoRetryPolicy) Decisi
 		return Decision{Reason: "auto retry disabled"}
 	}
 	if run.Status != model.StatusFailed {
-		return Decision{Reason: "run not failed"}
+		// #56 四值语义:自动重试**只**对真 failed 放行。
+		// unknown 不重试(远端状态未知,盲目重试可能有副作用)——由
+		// TriggerReconcileOnce 对账收敛;partial 不整体重跑(部分目标已达成,
+		// 重跑会重复推进已成功的 ref),失败步骤的细粒度重放另行走步骤级入口。
+		switch run.Status {
+		case model.StatusUnknown:
+			return Decision{Reason: "run unknown: reconcile first, no blind retry"}
+		case model.StatusPartial:
+			return Decision{Reason: "run partial: review failed steps, no blanket retry"}
+		default:
+			return Decision{Reason: "run not failed"}
+		}
 	}
 
 	t.mu.Lock()

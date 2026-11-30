@@ -1,10 +1,22 @@
 package model
 
 // Run status constants
+//
+// 四值语义(#56):success/failed 之外引入 partial/unknown ——
+// 「HTTP 200 / push 没报错」不等于「完整同步成功」,聚合规则单源化
+// 见 executor/outcome.go 的 AggregateRunStatus。
 const (
 	StatusRunning = "running"
 	StatusSuccess = "success"
 	StatusFailed  = "failed"
+	// StatusPartial 部分目标达成:多 refSpec 推送被拒,但逐 ref 探测
+	// 证实至少一个已推进(如多分支任务部分分支成功)。步骤明细可区分
+	// 成功/失败集合;不计入 failed 率,不自动整体重跑。
+	StatusPartial = "partial"
+	// StatusUnknown 远端结果无法确认:push 阶段网络类错误/超时(连接中断
+	// 时不知道对端是否已收到)。**不盲目重试**,自动触发对账收敛
+	// (TriggerReconcileOnce),由对账结果决定后续。单独计数,不计入 failed 率。
+	StatusUnknown = "unknown"
 )
 
 // Backup status constants(BackupStatus 列;空 = 未启用/未执行)

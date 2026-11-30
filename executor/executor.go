@@ -48,6 +48,14 @@ type Service interface {
 	PlatformProvider
 }
 
+// ReconcileTriggerer 可选能力:run=unknown 时的兜底对账入口(#56)。
+// 用类型断言而非并入 Service —— 测试 fake 不必实现对账,未接线时静默跳过。
+type ReconcileTriggerer interface {
+	// TriggerReconcileOnce 入队即返:内部异步跑单任务对账并落库/发事件,
+	// 幂等(recordReconcile upsert)。实现负责 goroutine 安全。
+	TriggerReconcileOnce(taskKey string)
+}
+
 // RecoveryRecorder 记录恢复点(冷备成功后):由 Service 注入;
 // nil=不记录(裸构造的测试路径/未接线场景)。
 type RecoveryRecorder interface {
@@ -144,6 +152,13 @@ func (e *Executor) Execute(ctx context.Context, task *model.SyncTask, trigger st
 		run.Details = details.String()
 		if len(run.Details) > maxDetailsSize {
 			run.Details = run.Details[:maxDetailsSize] + "\n... (truncated)"
+		}
+		// #56:run=unknown(push 中断,远端状态未知)不盲目重试 ——
+		// 落库的同时触发一次对账收敛(入队即返;未接线 ReconcileTriggerer 时跳过)。
+		if run.Status == model.StatusUnknown {
+			if rt, ok := e.service.(ReconcileTriggerer); ok {
+				rt.TriggerReconcileOnce(task.Key)
+			}
 		}
 		if err := e.service.CompleteRunWithTaskUpdate(run, task); err != nil {
 			logx.Error("failed to complete sync run and update task", "error", err)
@@ -286,9 +301,11 @@ func (e *Executor) prepareRunContext(ctx context.Context, task *model.SyncTask, 
 	}, nil
 }
 
-// failRun 标记 run 失败并按错误分类填充字段,统一 Execute 的失败出口。
+// failRun 标记 run 非成功终态并按错误分类填充字段,统一 Execute 的失败出口。
+// 状态取值走 AggregateRunStatus 单源(#56):failed / partial / unknown 三选一,
+// 勿在此处硬编码 StatusFailed。
 func failRun(run *model.SyncRun, err error) (*model.SyncRun, error) {
-	run.Status = model.StatusFailed
+	run.Status = AggregateRunStatus(err)
 	run.ErrorMessage = err.Error()
 	run.ErrorType = ClassifyError(err)
 	return run, err
@@ -901,6 +918,16 @@ func (e *Executor) push(ctx context.Context, dir string, task *model.SyncTask, r
 		Auth:     e.authConfig(ctx, repo, platform),
 	})
 	if err != nil {
+		// 多 refSpec 一次推送可能**部分推进**(部分分支被拒、其余已落地)。
+		// #56:逐 ref 探测目标端,证实部分推进 ⇒ 标记 partialPushError,
+		// 聚合层(AggregateRunStatus)落 run=partial —— 不再一律按 failed,
+		// 也不盲目整体重跑。网络类中断不做探测(连接断了探测同样不可信),
+		// 由 pushStage 标记 ambiguous → unknown + 对账。
+		if len(refSpecs) > 1 && !isAmbiguousPushError(err) {
+			if perr := e.classifyMultiPushOutcome(ctx, dir, branches, repo, platform, err); perr != nil {
+				return usedApproval, approvalTargetRef, approvalBranch, perr
+			}
+		}
 		return usedApproval, approvalTargetRef, approvalBranch, err
 	}
 

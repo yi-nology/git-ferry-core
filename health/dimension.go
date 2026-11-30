@@ -337,6 +337,8 @@ func CollectRunFacts(runs []RunSnapshot, now time.Time) Facts {
 	f := Facts{
 		"run_total":        "0",
 		"run_success":      "0",
+		"run_partial":      "0",
+		"run_unknown":      "0",
 		"fail_streak":      "0",
 		"has_history":      "false",
 		"recent_success":   "false",
@@ -352,14 +354,24 @@ func CollectRunFacts(runs []RunSnapshot, now time.Time) Facts {
 	f["run_total"] = strconv.Itoa(len(runs))
 
 	ok := 0
+	partialCnt := 0
+	unknownCnt := 0
 	stepFails := 0
 	retrySum := 0
 	backupFailed := 0
 	var lastBackup time.Time
 	errTypes := map[string]int{}
 	for _, r := range runs {
-		if r.Status == "success" {
+		switch r.Status {
+		case "success":
 			ok++
+		case "partial":
+			// #56:partial/unknown 单独计数,**不进 failed 率**;
+			// reliability 的成功分子不变,分母仍是 run_total ——
+			// 两者表现为「成功率被稀释但不算失败」,与对账口径一致。
+			partialCnt++
+		case "unknown":
+			unknownCnt++
 		}
 		stepFails += max(r.StepFails, 0)
 		retrySum += max(r.RetryTotal, 0)
@@ -376,6 +388,8 @@ func CollectRunFacts(runs []RunSnapshot, now time.Time) Facts {
 		}
 	}
 	f["run_success"] = strconv.Itoa(ok)
+	f["run_partial"] = strconv.Itoa(partialCnt)
+	f["run_unknown"] = strconv.Itoa(unknownCnt)
 	f["backup_failed"] = strconv.Itoa(backupFailed)
 	if !lastBackup.IsZero() {
 		f["last_backup_at"] = lastBackup.Format(time.RFC3339)
@@ -394,11 +408,16 @@ func CollectRunFacts(runs []RunSnapshot, now time.Time) Facts {
 		f["dominant_error"] = dom
 	}
 
-	// 连续失败（从最新往旧数）
+	// 连续失败(从最新往旧数)——#56 口径:**只累计真 failed**。
+	// partial/unknown 既不累加也不中断 streak:它们不是「已证明的失败」,
+	// 也不该把更早的失败链洗白(unknown 单独计数见 run_unknown)。
 	streak := 0
 	for _, r := range runs {
 		if r.Status == "success" {
 			break
+		}
+		if r.Status == "partial" || r.Status == "unknown" {
+			continue // 冻结:不计入 streak,继续向旧数
 		}
 		streak++
 	}
