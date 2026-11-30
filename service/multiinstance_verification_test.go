@@ -67,7 +67,7 @@ func TestFaultMatrix_WorkerKill_LeaseTakeover(t *testing.T) {
 		Update("lease_until", time.Now().Add(-time.Second)).Error)
 
 	// reaper 接管:放回 pending,attempt+1
-	requeued, poisoned, err := d.RequeueExpired(ctx, time.Now())
+	requeued, poisoned, _, _, err := d.RequeueExpired(ctx, time.Now())
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), requeued)
 	assert.Equal(t, int64(0), poisoned)
@@ -154,7 +154,7 @@ func TestFaultMatrix_DBTransientOutage_NoLossNoDup(t *testing.T) {
 	require.NoError(t, d.DB().Model(&model.ExecutionJob{}).
 		Where("task_key = ?", "task-db").
 		Update("lease_until", time.Now().Add(-time.Second)).Error)
-	requeued, poisoned, err := d.RequeueExpired(ctx, time.Now())
+	requeued, poisoned, _, _, err := d.RequeueExpired(ctx, time.Now())
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), requeued)
 	assert.Equal(t, int64(0), poisoned)
@@ -196,7 +196,7 @@ func TestFaultMatrix_ClockSkew30s_LeaseAndReaper(t *testing.T) {
 	require.True(t, mustClaim(t, d, id, "worker-A", ttl))
 	realExpire := time.Now().Add(ttl)                    // 租约到期(真实时间轴)
 	earlyScan := realExpire.Add(-time.Second).Add(-skew) // 慢钟眼中的「now」
-	requeued, _, err := d.RequeueExpired(ctx, earlyScan)
+	requeued, _, _, _, err := d.RequeueExpired(ctx, earlyScan)
 	require.NoError(t, err)
 	assert.Equal(t, int64(0), requeued, "慢钟 reaper 在租约仍有效时不得接管")
 
@@ -208,7 +208,7 @@ func TestFaultMatrix_ClockSkew30s_LeaseAndReaper(t *testing.T) {
 	// 场景 C:worker 时钟慢 30s —— reaper(真实钟)接管后,慢钟 worker
 	// 自认「租约还有 29s」来续租:纪元 fencing 拒绝,fencing 兜住时钟偏移。
 	realExpired := realExpire.Add(time.Second)
-	requeued, _, err = d.RequeueExpired(ctx, realExpired)
+	requeued, _, _, _, err = d.RequeueExpired(ctx, realExpired)
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), requeued, "真实过期后 reaper 必须接管(不漏判)")
 	err = d.RenewLease(ctx, id, "worker-A", 1, ttl)
@@ -224,7 +224,7 @@ func TestFaultMatrix_ClockSkew30s_LeaseAndReaper(t *testing.T) {
 	fastBelief := lease2.LeaseUntil.Add(time.Second) // 快钟眼中的「过期后 1s」
 	assert.True(t, time.Now().Before(*lease2.LeaseUntil),
 		"注入点在真实过期之前:提前接管只发生在快钟的信念里")
-	requeued, _, err = d.RequeueExpired(ctx, fastBelief)
+	requeued, _, _, _, err = d.RequeueExpired(ctx, fastBelief)
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), requeued, "快钟 reaper 按它的信念接管(最多提前 30s)")
 	versionA := lease2.LeaseVersion
@@ -249,7 +249,7 @@ func TestFaultMatrix_NetworkPartition_OldWorkerStops(t *testing.T) {
 	require.NoError(t, d.DB().Model(&model.ExecutionJob{}).
 		Where("task_key = ?", "task-p").
 		Update("lease_until", time.Now().Add(-time.Second)).Error)
-	requeued, poisoned, err := d.RequeueExpired(ctx, time.Now())
+	requeued, poisoned, _, _, err := d.RequeueExpired(ctx, time.Now())
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), requeued)
 	assert.Equal(t, int64(0), poisoned)
