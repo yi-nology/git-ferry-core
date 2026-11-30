@@ -35,7 +35,7 @@ type DrillSchedule struct {
 	// LastStatus ∈ DrillStatus* 常量。
 	LastStatus string `json:"lastStatus" gorm:"size:20;not null;default:''"`
 	// LastError 最近一轮失败摘要(观测面)。
-	LastError string `json:"lastError" gorm:"type:text"`
+	LastError string    `json:"lastError" gorm:"type:text"`
 	CreatedAt time.Time `json:"createdAt"`
 	UpdatedAt time.Time `json:"updatedAt"`
 }
