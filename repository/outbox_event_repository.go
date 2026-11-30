@@ -26,6 +26,12 @@ func (d *OutboxEventRepository) CreateInTx(ctx context.Context, tx *gorm.DB, ev 
 	return tx.Create(ev).Error
 }
 
+// Create 独立落一条事件(无事务上下文的告警类事件用;崩溃在落库前的
+// 窗口由业务侧的事实行兜底可见,调用方注释需声明兜底)。
+func (d *OutboxEventRepository) Create(ctx context.Context, ev *model.OutboxEvent) error {
+	return d.db.WithContext(ctx).Create(ev).Error
+}
+
 // ListDue 取待派发事件:未标记已发布且 created_at <= before(宽限截止)。
 // 按 ID 升序(落库序=因果序),limit 防一次性吞太多。
 func (d *OutboxEventRepository) ListDue(ctx context.Context, limit int, before time.Time) ([]model.OutboxEvent, error) {

@@ -122,6 +122,11 @@ func (s *Service) deliverOutboxEvent(ev model.OutboxEvent) (publishable bool, er
 		d, a := s.deliverDriftEvent(ev)
 		return d || a, nil
 	}
+	// DR 演练失败告警(#58):与漂移事件同构,payload 路由,不走 run 查找。
+	if ev.Topic == model.OutboxTopicDrillFailed {
+		d, a := s.deliverDrillFailureEvent(ev)
+		return d || a, nil
+	}
 	subs := s.snapshotRunSubs()
 	// 持久消费者投递(与 legacy 并行,互不阻塞):重投不带 run 快照,
 	// 状态以库为准 —— 与 legacy 重投契约一致。
@@ -319,6 +324,78 @@ func (s *Service) deliverDriftEvent(ev model.OutboxEvent) (delivered, abandoned 
 	for _, sub := range subs {
 		fn := sub.fn
 		async.GoSafe(func() { fn(d) })
+	}
+	return true, true
+}
+
+// ===== DR 演练失败订阅(#58 闭环:core 落库 → 壳层告警) =====
+
+// DrillFailure 一次 DR 演练失败(已从 outbox payload 解析)。
+type DrillFailure struct {
+	TaskKey    string    `json:"task_key"`
+	BundleName string    `json:"bundle_name"`
+	Errors     []string  `json:"errors"`
+	At         time.Time `json:"checked_at"`
+}
+
+type drillFailureSubscriber struct {
+	id uint64
+	fn func(DrillFailure)
+}
+
+// SubscribeDrillFailures 注册演练失败回调,返回取消函数(幂等)。
+// 与 SubscribeReconcileDrift 同契约:回调在独立 goroutine 分发、recover
+// panic、调用方保证非阻塞;壳层接 octopus 告警链路(#58)。
+func (s *Service) SubscribeDrillFailures(fn func(DrillFailure)) (cancel func()) {
+	if fn == nil {
+		return func() {}
+	}
+	s.drillFailSubMu.Lock()
+	s.drillFailSubID++
+	id := s.drillFailSubID
+	s.drillFailSubs = append(s.drillFailSubs, drillFailureSubscriber{id: id, fn: fn})
+	s.drillFailSubMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.drillFailSubMu.Lock()
+			defer s.drillFailSubMu.Unlock()
+			for i := range s.drillFailSubs {
+				if s.drillFailSubs[i].id == id {
+					s.drillFailSubs = append(s.drillFailSubs[:i], s.drillFailSubs[i+1:]...)
+					break
+				}
+			}
+		})
+	}
+}
+
+// deliverDrillFailureEvent 解析 payload 并投递演练失败事件。
+// 无订阅者 ⇒ 不投也不标记(与漂移事件同语义,留待订阅者注册后重投)。
+func (s *Service) deliverDrillFailureEvent(ev model.OutboxEvent) (delivered, abandoned bool) {
+	s.drillFailSubMu.Lock()
+	subs := make([]drillFailureSubscriber, len(s.drillFailSubs))
+	copy(subs, s.drillFailSubs)
+	s.drillFailSubMu.Unlock()
+	if len(subs) == 0 {
+		return false, false
+	}
+	var f DrillFailure
+	if ev.Payload != "" {
+		if err := json.Unmarshal([]byte(ev.Payload), &f); err != nil {
+			// payload 坏了 ⇒ 事件失去意义,跳过并闭环(不无限重试坏事件)。
+			logx.Warn("outbox: drill payload 解析失败,跳过并闭环", "task", ev.TaskKey, "error", err)
+			return false, true
+		}
+	}
+	f.TaskKey = ev.TaskKey
+	if f.At.IsZero() {
+		f.At = time.Now()
+	}
+	for _, sub := range subs {
+		fn := sub.fn
+		async.GoSafe(func() { fn(f) })
 	}
 	return true, true
 }

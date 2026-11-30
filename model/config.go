@@ -121,6 +121,11 @@ type SyncConfig struct {
 	BackupRetentionDays int `yaml:"backup_retention_days" env:"GIT_SYNC_BACKUP_RETENTION_DAYS"`
 	// LegalHold 冻结清理(合规保留),true 时禁止自动轮转/过期删除。
 	LegalHold bool `yaml:"legal_hold" env:"GIT_SYNC_LEGAL_HOLD"`
+	// DrillCron 全局 DR 演练计划(#58):cron 表达式,到点自动演练备份目录
+	// 全部 bundle 并落哈希链历史;演练失败进告警链路(outbox dr.drill_failed)。
+	// 空 = 不配置全局计划(任务级计划经 UpsertDrillSchedule 管理)。
+	// 调度复用 next_fire_at CAS 抢占(#40 同型),多实例单胜者。
+	DrillCron string `yaml:"drill_cron" env:"GIT_SYNC_DRILL_CRON"`
 	// AutoDiscoverIntervalMinutes 平台自动发现周期(分钟);0=关闭。
 	AutoDiscoverIntervalMinutes int `yaml:"auto_discover_interval_minutes" env:"GIT_SYNC_AUTO_DISCOVER_INTERVAL"`
 	// AutoDiscoverImport 发现到新仓库时是否自动导入(否则仅报告)。

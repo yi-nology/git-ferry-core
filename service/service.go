@@ -69,6 +69,9 @@ type Service struct {
 	reconciles *repository.ReconcileRepository
 	// recovery 恢复点索引(recovery_points,见 recovery.go)。
 	recovery *repository.RecoveryPointRepository
+	// drillSchedules DR 演练排程(drill_schedules,见 drill_schedule.go);
+	// 周期化演练的共享调度事实源(#58)。
+	drillSchedules *repository.DrillScheduleRepository
 	// driftSubs 对账漂移订阅者(见 events.go;壳层接告警渠道)。
 	driftSubs  []driftSubscriber
 	driftSubID uint64
@@ -76,6 +79,10 @@ type Service struct {
 	runSubs    []runSubscriber
 	runSubID   uint64
 	runSubMu   sync.Mutex
+	// drillFailSubs DR 演练失败订阅者(#58;壳层接 octopus)。
+	drillFailSubs  []drillFailureSubscriber
+	drillFailSubID uint64
+	drillFailSubMu sync.Mutex
 	repos      *RepoService
 	tasks      *TaskService
 	webhooks   *WebhookService
@@ -180,6 +187,7 @@ func NewService(cfg *Config, opts ...Option) (*Service, error) {
 		instanceID:        newInstanceID(),
 		reconciles:        repositories.reconcile,
 		recovery:          repositories.recovery,
+		drillSchedules:    repositories.drill,
 		shutdown: lifecycle.New(10*time.Second,
 			lifecycle.WithLogger(slog.New(logx.SlogHandler(logx.Default())))),
 	}
@@ -335,6 +343,15 @@ func NewService(cfg *Config, opts ...Option) (*Service, error) {
 			svc.reconcileLoop()
 		})
 	}
+
+	// #58 DR 演练周期化:配置了全局计划先落库,再启动调度循环
+	// (计划为空时循环空转,运行期经 API 建的计划同样被扫到)。
+	svc.seedGlobalDrillSchedule()
+	svc.wg.Add(1)
+	async.GoSafe(func() {
+		defer svc.wg.Done()
+		svc.drillDispatchLoop()
+	})
 
 	svc.wg.Add(1)
 	async.GoSafe(func() {
