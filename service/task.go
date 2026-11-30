@@ -127,6 +127,20 @@ func (s *Service) RunTaskAsync(taskKey, trigger string, webhookEventID *uint) er
 		return ErrTaskDisabled
 	}
 
+	// 统一策略引擎(#60):同步域受理闸门 —— **所有**受理入口都必须过闸。
+	// 本函数承接手动触发/重试/重建/自动补偿(壳层 TaskRun/Retry/Rebuild
+	// 全走这里);此前只有 RunTaskWithTrigger(cron/webhook)过闸,手动触发
+	// 的策略旁路是真机 E2E 抓出的(全局 deny run 照常受理且零评估留痕)。
+	// 入队前拦截:deny 的触发不得进队列(队列语义会让它被执行)。
+	if _, perr := s.EnforcePolicy(s.bgCtx, PolicySubject{
+		Domain:   model.PolicyDomainSync,
+		Action:   "run",
+		TaskKey:  taskKey,
+		Operator: trigger,
+	}); perr != nil {
+		return perr
+	}
+
 	// P2 持久化队列:开启后触发改为入队(同任务去重),由派发器认领执行。
 	if s.durableQueueOn() {
 		return s.enqueueTaskRun(taskKey, trigger, webhookEventID)
@@ -230,8 +244,9 @@ func (s *Service) RunTaskWithTrigger(ctx context.Context, taskKey, trigger strin
 		return ErrTaskDisabled
 	}
 
-	// 统一策略引擎(#60):同步域操作准入(sync 域单源入口 —— 手动/cron/
-	// webhook/rebuild 都经此函数;auto_retry 重跑是已放行操作的延续,不重复过闸)。
+	// 统一策略引擎(#60):同步域受理闸门。不变量:**任何**任务执行受理
+	// (本函数与 RunTaskAsync 两条入口,cron/webhook/手动/重试/重建/自动
+	// 补偿全部覆盖)都过同一道闸 —— deny 的触发在受理层就拒绝。
 	if _, perr := s.EnforcePolicy(ctx, PolicySubject{
 		Domain:   model.PolicyDomainSync,
 		Action:   "run",

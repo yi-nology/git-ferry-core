@@ -216,6 +216,42 @@ func TestPolicyEngine_SyncDomainWiring(t *testing.T) {
 	assert.Equal(t, model.TriggerManual, evs[0].Operator)
 }
 
+// TestPolicyEngine_AsyncDomainWiring RunTaskAsync 同样过闸(#60 补口):
+// 手动触发/重试/重建全走本入口,deny 必须在受理层拒绝,且队列模式下
+// deny 的触发不得入队。
+func TestPolicyEngine_AsyncDomainWiring(t *testing.T) {
+	svc := newDeliveryTestService(t, "async-wired")
+	t.Setenv("ENCRYPTION_KEY", "0123456789abcdef0123456789abcdef")
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.PolicySet{}, &model.PolicyEvaluation{}, &model.OperationLog{},
+		&model.ExecutionJob{}, &model.ExecutionTaskState{}))
+	svc.policySets = repository.NewPolicySetRepository(db)
+	svc.policyEvals = repository.NewPolicyEvaluationRepository(db)
+	svc.jobs = repository.NewExecutionJobRepository(db)
+	svc.config.Sync.DurableQueue = true
+	ctx := context.Background()
+
+	_, err = svc.UpsertPolicyScope(ctx, model.ScopeForTask("async-wired"),
+		[]model.PolicyRule{{Action: "run", Effect: model.PolicyDecisionDeny, Reason: "冻结"}}, "op")
+	require.NoError(t, err)
+
+	err = svc.RunTaskAsync("async-wired", model.TriggerManual, nil)
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, ErrPolicyDenied), "deny 必须阻断手动受理, got %v", err)
+
+	// 队列模式下 deny 的触发不得入队
+	ids, err := svc.jobs.ListPendingIDs(ctx, 10)
+	require.NoError(t, err)
+	assert.Empty(t, ids, "被策略拒绝的触发不得进队列")
+
+	// 评估留痕已落库
+	evs, err := svc.policyEvals.ListEvaluations(ctx, model.PolicyDomainSync, model.PolicyDecisionDeny, 10)
+	require.NoError(t, err)
+	require.Len(t, evs, 1)
+	assert.Equal(t, model.TriggerManual, evs[0].Operator)
+}
+
 // TestPolicyEngine_CorruptRulesFailClosed 规则损坏 → deny(fail-closed)。
 func TestPolicyEngine_CorruptRulesFailClosed(t *testing.T) {
 	svc, db := newPolicyEngineService(t)
