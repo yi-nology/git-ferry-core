@@ -2,6 +2,31 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [v0.66.0] - 2026-11-30
+
+### Added
+
+- **run 结果四值语义(#56)**：`partial` / `unknown` 落 run 记录并与对账联动。
+  - **聚合单源** `executor/outcome.go`：`AggregateRunStatus`——nil→success、
+    `ambiguousError`→unknown、`partialPushError`→partial、其余→failed；
+    标记可穿透 oekit Wrap 链（双层嵌套单测钉住）。
+  - **push 阶段两类标记**：连接层中断（reset/broken pipe/EOF/timeout/ctx
+    掐断）→ ambiguous；多 refSpec 被拒后**逐 ref 探测**目标端（复用
+    remote tracking ref 比对）证实 `0<pushed<total` → partial。
+  - **unknown 自动对账**：落库时经可选接口 `ReconcileTriggerer` 触发
+    `TriggerReconcileOnce`（入队即返，复用 `ReconcileTask+recordReconcile`
+    的 upsert/outbox 事实链，60s 超时）——不盲目重试。
+  - **重试决策**只放行真 failed：unknown=先对账不盲重试，
+    partial=不整体重跑（失败步骤细粒度重放另行走步骤级入口）。
+  - **统计口径**：health 新增 `run_partial`/`run_unknown` 计数，
+    `fail_streak` 只数 failed（partial/unknown 冻结既不累加也不洗白）；
+    `OpsTrends` 按日与汇总两层加 Partial/Unknown，不进 Failed。
+
+### Changed
+
+- `model.StatusPartial` / `model.StatusUnknown` 常量（string 列，无 migration）。
+- `RetryTracker.ShouldRetry` 对 unknown/partial 返回明确 reason。
+
 ## [v0.65.0] - 2026-11-30
 
 ### Added
