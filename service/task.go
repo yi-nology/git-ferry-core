@@ -230,6 +230,17 @@ func (s *Service) RunTaskWithTrigger(ctx context.Context, taskKey, trigger strin
 		return ErrTaskDisabled
 	}
 
+	// 统一策略引擎(#60):同步域操作准入(sync 域单源入口 —— 手动/cron/
+	// webhook/rebuild 都经此函数;auto_retry 重跑是已放行操作的延续,不重复过闸)。
+	if _, perr := s.EnforcePolicy(ctx, PolicySubject{
+		Domain:   model.PolicyDomainSync,
+		Action:   "run",
+		TaskKey:  taskKey,
+		Operator: trigger,
+	}); perr != nil {
+		return perr
+	}
+
 	// P2 持久化队列:开启后触发改为入队(同任务去重),由派发器认领执行。
 	if s.durableQueueOn() {
 		return s.enqueueTaskRun(taskKey, trigger, webhookEventID)

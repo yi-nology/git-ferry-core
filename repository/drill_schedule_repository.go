@@ -32,11 +32,11 @@ func (d *DrillScheduleRepository) Upsert(ctx context.Context, taskKey, cron stri
 	return d.db.WithContext(ctx).Clauses(clause.OnConflict{
 		Columns: []clause.Column{{Name: "task_key"}},
 		DoUpdates: clause.Assignments(map[string]any{
-			"cron":          cron,
-			"enabled":       true,
-			"next_fire_at":  nil, // cron 变了,旧播种作废,调度器按新表达式重播种
-			"last_error":    "",
-			"updated_at":    now,
+			"cron":         cron,
+			"enabled":      true,
+			"next_fire_at": nil, // cron 变了,旧播种作废,调度器按新表达式重播种
+			"last_error":   "",
+			"updated_at":   now,
 		}),
 	}).Create(&model.DrillSchedule{TaskKey: taskKey, Cron: cron, Enabled: true}).Error
 }

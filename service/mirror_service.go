@@ -963,6 +963,18 @@ func (m *MirrorService) prepareMirrorPublish(ctx context.Context, ch *model.Mirr
 //
 // 调用方(execute)已持有通道闸门 ⇒ 这里用 ensureRepoLocked(不再嵌套加锁)。
 func (m *MirrorService) executePublish(ctx context.Context, run *model.MirrorRun, ch *model.MirrorChannel, t *model.MirrorTarget, in ExecuteMirrorRunInput) error {
+	// 统一策略引擎(#60):发布域操作准入(publish 域单源入口;
+	// 任务对象用源仓 key,平台对象用目标远端名)。
+	if m.svc != nil {
+		if _, perr := m.svc.EnforcePolicy(ctx, PolicySubject{
+			Domain:   model.PolicyDomainPublish,
+			Action:   "publish",
+			TaskKey:  ch.RepoKey,
+			Operator: "mirror:" + ch.Mode,
+		}); perr != nil {
+			return perr
+		}
+	}
 	dir, cleanup, err := m.ensureRepoLocked(ctx, ch)
 	if err != nil {
 		return err

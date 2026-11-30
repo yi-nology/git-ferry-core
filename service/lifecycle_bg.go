@@ -57,7 +57,10 @@ func (s *Service) runLifecycleOnce() {
 		}
 	}
 
-	// 2) 平台自动发现
+	// 2) 策略评估留痕保留期清理(#60;留痕面大,随生命周期任务周期清)
+	s.CleanupPolicyEvaluations(ctx)
+
+	// 3) 平台自动发现
 	if s.config.Sync.AutoDiscoverIntervalMinutes <= 0 {
 		return
 	}

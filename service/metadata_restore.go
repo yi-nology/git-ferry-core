@@ -26,7 +26,9 @@ import (
 // RestoreRequest 元数据回灌入参。Kinds 空时按快照内存在的分片推导
 // （labels|milestones|issues|prs|releases）。
 type RestoreRequest struct {
-	RepoKey        string
+	RepoKey string
+	// Operator 发起者(策略评估留痕用,#60;可空)。
+	Operator       string
 	SnapshotDir    string
 	Kinds          []string
 	DryRun         bool
@@ -98,6 +100,15 @@ func (r *RestoreResult) addDetailNote(kind, name, action, note string, err error
 // 错误文案是对外契约：快照类经 ErrMetadataValidation 归 400，
 // repo/平台缺失归 404，provider 类回落 500。
 func (s *Service) RestoreMetadata(ctx context.Context, req RestoreRequest) (*RestoreResult, error) {
+	// 统一策略引擎(#60):恢复域操作准入(restore 域单源入口)。
+	if _, perr := s.EnforcePolicy(ctx, PolicySubject{
+		Domain:   model.PolicyDomainRestore,
+		Action:   "restore",
+		TaskKey:  req.RepoKey,
+		Operator: req.Operator,
+	}); perr != nil {
+		return nil, perr
+	}
 	backupDir := s.BackupDir()
 	if backupDir == "" {
 		return nil, newMetadataError("sync.backup_dir not configured", nil)
