@@ -208,6 +208,28 @@ var migrations = []Migration{
 			}
 			return tx.AutoMigrate(&PolicyEvaluation{})
 		}},
+	// v19 (2026-12-01, #54):分发组 —— 一源多目标的一等实体。
+	//   distribution_groups(全新表,AutoMigrate 安全)+ sync_tasks 的
+	//   distribution_group_id 列(存量表加列,显式 ALTER ADD,见 v8 注:
+	//   AutoMigrate 整表重建会重置新列数据)。
+	{Version: 19, Name: "create distribution_groups and add sync_tasks.distribution_group_id",
+		Apply: func(tx *gorm.DB) error {
+			if err := tx.AutoMigrate(&DistributionGroup{}); err != nil {
+				return err
+			}
+			if err := addTableColumnsIfMissing(tx, TableSyncTasks, &SyncTask{}, map[string]string{
+				"distribution_group_id": "integer NOT NULL DEFAULT 0",
+			}); err != nil {
+				return err
+			}
+			if !tx.Migrator().HasIndex(&SyncTask{}, "idx_sync_tasks_distribution_group") {
+				if err := tx.Exec("CREATE INDEX idx_sync_tasks_distribution_group ON " +
+					TableSyncTasks + " (distribution_group_id)").Error; err != nil {
+					return err
+				}
+			}
+			return nil
+		}},
 }
 
 // hotPathIndex 一条热路径复合索引定义。

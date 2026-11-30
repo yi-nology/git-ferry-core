@@ -75,6 +75,8 @@ type Service struct {
 	// policySets / policyEvals 统一策略引擎(#60):scope 策略集与评估留痕。
 	policySets  *repository.PolicySetRepository
 	policyEvals *repository.PolicyEvaluationRepository
+	// distribution 分发组(#54):一源多目标的拓扑声明与聚合视图。
+	distribution *repository.DistributionGroupRepository
 	// driftSubs 对账漂移订阅者(见 events.go;壳层接告警渠道)。
 	driftSubs  []driftSubscriber
 	driftSubID uint64
@@ -193,6 +195,7 @@ func NewService(cfg *Config, opts ...Option) (*Service, error) {
 		drillSchedules:    repositories.drill,
 		policySets:        repositories.policySets,
 		policyEvals:       repositories.policyEvals,
+		distribution:      repositories.distribution,
 		shutdown: lifecycle.New(10*time.Second,
 			lifecycle.WithLogger(slog.New(logx.SlogHandler(logx.Default())))),
 	}

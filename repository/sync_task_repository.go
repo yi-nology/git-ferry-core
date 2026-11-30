@@ -65,6 +65,13 @@ func (d *SyncTaskRepository) ClaimDueFire(key string, now, next time.Time) (bool
 	return res.RowsAffected == 1, nil
 }
 
+// AttachDistributionGroup 挂分发组(组创建展开成员任务时,#54;0=解绑)。
+func (d *SyncTaskRepository) AttachDistributionGroup(ctx context.Context, taskID uint, groupID uint) error {
+	return d.db.WithContext(ctx).Model(&model.SyncTask{}).
+		Where("id = ?", taskID).
+		Update("distribution_group_id", groupID).Error
+}
+
 // ResetNextFire 清空排程(cron/启用状态变更后由调度器重新播种)。
 func (d *SyncTaskRepository) ResetNextFire(key string) error {
 	return d.db.Model(&model.SyncTask{}).

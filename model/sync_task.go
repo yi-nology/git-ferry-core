@@ -16,10 +16,14 @@ type SyncTask struct {
 	TargetBranch  string `json:"target_branch" gorm:"size:255;not null;default:''"`
 	SyncMode      string `json:"sync_mode" gorm:"size:20;default:single"`
 	Cron          string `json:"cron" gorm:"size:100"`
-	WebhookToken  string `json:"webhook_token" gorm:"uniqueIndex;size:36"`
-	Enabled       bool   `json:"enabled" gorm:"default:true;index"`
-	GitTags       bool   `json:"git_tags" gorm:"default:false"`
-	GitForce      bool   `json:"git_force" gorm:"default:false"`
+	// DistributionGroupID 所属分发组(0 = 不属于任何组;#54)。
+	// 组是拓扑声明与聚合视图,成员任务仍是普通任务(可独立触发/改配置);
+	// 组删除时解绑(置 0),不删任务。
+	DistributionGroupID uint   `json:"distribution_group_id" gorm:"not null;default:0;index"`
+	WebhookToken        string `json:"webhook_token" gorm:"uniqueIndex;size:36"`
+	Enabled             bool   `json:"enabled" gorm:"default:true;index"`
+	GitTags             bool   `json:"git_tags" gorm:"default:false"`
+	GitForce            bool   `json:"git_force" gorm:"default:false"`
 	// GitLFS 同步 Git LFS 对象(需要环境安装 git-lfs)
 	GitLFS bool `json:"git_lfs" gorm:"default:false"`
 	// SyncWiki 同步 wiki 仓库(源/目标 URL 按 .wiki.git 规则推导)

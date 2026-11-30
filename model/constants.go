@@ -153,6 +153,7 @@ const (
 	TableDrillSchedules      = "drill_schedules"
 	TablePolicySets          = "policy_sets"
 	TablePolicyEvaluations   = "policy_evaluations"
+	TableDistributionGroups  = "distribution_groups"
 )
 
 // Model default value constants
