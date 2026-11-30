@@ -121,6 +121,17 @@ type SyncConfig struct {
 	BackupRetentionDays int `yaml:"backup_retention_days" env:"GIT_SYNC_BACKUP_RETENTION_DAYS"`
 	// LegalHold 冻结清理(合规保留),true 时禁止自动轮转/过期删除。
 	LegalHold bool `yaml:"legal_hold" env:"GIT_SYNC_LEGAL_HOLD"`
+	// BackupSignKey 备份清单签名密钥(#59):配置后 BuildBackupManifest
+	// 对清单做 HMAC-SHA256 签名,恢复侧(RestoreBundle)验签通过才放行
+	// ——「有签名字段却验不了」fail-closed 拒绝。空 = 不签名(存量兼容,
+	// Merkle 完整性照常)。独立于 BackupEncryptKey:签名密钥泄露不影响
+	// 加密面,反之亦然。
+	BackupSignKey string `yaml:"backup_sign_key" env:"GIT_SYNC_BACKUP_SIGN_KEY"`
+	// BackupProtectedDays 备份保留期锁定(#59):N 天内的备份任何删除
+	// 路径(轮转/过期清理)都拒绝并留痕审计 —— 保留期内任何身份不可删。
+	// 0 = 不锁定(轮转/清理按原语义)。与 LegalHold(全量冻结)互补:
+	// LegalHold 是全停,本项是时间窗。
+	BackupProtectedDays int `yaml:"backup_protected_days" env:"GIT_SYNC_BACKUP_PROTECTED_DAYS"`
 	// DrillCron 全局 DR 演练计划(#58):cron 表达式,到点自动演练备份目录
 	// 全部 bundle 并落哈希链历史;演练失败进告警链路(outbox dr.drill_failed)。
 	// 空 = 不配置全局计划(任务级计划经 UpsertDrillSchedule 管理)。

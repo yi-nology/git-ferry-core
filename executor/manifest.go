@@ -1,10 +1,12 @@
 package executor
 
 import (
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"hash"
 	"os"
 	"path/filepath"
 	"sort"
@@ -27,6 +29,11 @@ type ManifestEntry struct {
 }
 
 // BackupManifest 冷备目录的完整性清单(Merkle 根可证明「目录未被静默篡改」)。
+//
+// v2(#59):新增 Signature —— 备份签名密钥对**不含签名字段的规范化
+// JSON**做 HMAC-SHA256;恢复侧验签通过才允许 restore(验签失败拒绝并
+// 入审计)。签名把「清单本身被篡改」从可检测升级为可拒止:
+// 攻击者改 Merkle 根与条目可以自洽,但没有密钥造不出合法签名。
 type BackupManifest struct {
 	Version    int             `json:"version"`
 	Generated  time.Time       `json:"generated"`
@@ -35,6 +42,92 @@ type BackupManifest struct {
 	TotalSize  int64           `json:"total_size"`
 	MerkleRoot string          `json:"merkle_root"`
 	Entries    []ManifestEntry `json:"entries"`
+	// Signature 签名块(v2;nil = 未签名:未配置 BackupSignKey 的存量
+	// 清单仍可校验 Merkle,但 restore 门禁会对「有签名字段却验不了」
+	// fail-closed)。
+	Signature *ManifestSignature `json:"signature,omitempty"`
+}
+
+// ManifestSignature 清单签名块(#59)。
+type ManifestSignature struct {
+	// Algorithm 当前恒为 "HMAC-SHA256"。
+	Algorithm string `json:"algorithm"`
+	// Signer 签名者标识(实例名/操作者,观测面)。
+	Signer string `json:"signer,omitempty"`
+	// SignedAt 签名时间(UTC)。
+	SignedAt time.Time `json:"signed_at"`
+	// Value hex(HMAC-SHA256(key, canonical_json(manifest 去掉本字段)))。
+	Value string `json:"value"`
+}
+
+// ManifestSignatureAlgorithm 当前签名算法标识(验签侧只认它)。
+const ManifestSignatureAlgorithm = "HMAC-SHA256"
+
+// SignManifest 就地给清单签名:key 派生(SHA256(key) 作 HMAC 密钥),
+// 签名对象是**去掉 Signature 字段后的规范化 JSON**(确定性字节,
+// 与字段顺序无关——json.Marshal 结构体序固定)。
+func (m *BackupManifest) SignManifest(key, signer string) error {
+	if key == "" {
+		return oekiterrors.New("sign manifest: key is empty")
+	}
+	mac, err := manifestMAC(key)
+	if err != nil {
+		return err
+	}
+	m.Signature = nil // 载荷不含签名字段
+	payload, jerr := json.Marshal(m)
+	if jerr != nil {
+		return jerr
+	}
+	m.Signature = &ManifestSignature{
+		Algorithm: ManifestSignatureAlgorithm,
+		Signer:    signer,
+		SignedAt:  time.Now().UTC(),
+		Value:     hex.EncodeToString(mac.Sum(payload)),
+	}
+	return nil
+}
+
+// VerifySignature 校验清单签名:未签名清单返回 ErrManifestUnsigned
+// (调用方决定存量兼容策略);签名存在但 key 为空/算法未知/值不匹配
+// 一律报错 —— 「有签名验不了」必须 fail-closed。
+func (m *BackupManifest) VerifySignature(key string) error {
+	if m.Signature == nil {
+		return ErrManifestUnsigned
+	}
+	if m.Signature.Algorithm != ManifestSignatureAlgorithm {
+		return oekiterrors.New("manifest signature: unknown algorithm " + m.Signature.Algorithm)
+	}
+	if key == "" {
+		return oekiterrors.New("manifest signature present but no verify key configured")
+	}
+	mac, err := manifestMAC(key)
+	if err != nil {
+		return err
+	}
+	sig := m.Signature
+	m.Signature = nil
+	payload, jerr := json.Marshal(m)
+	m.Signature = sig
+	if jerr != nil {
+		return jerr
+	}
+	if hex.EncodeToString(mac.Sum(payload)) != sig.Value {
+		return ErrManifestSignatureInvalid
+	}
+	return nil
+}
+
+// ErrManifestUnsigned / ErrManifestSignatureInvalid 清单签名哨兵
+// (调用方 errors.Is 分型;restore 门禁对两者都拒绝)。
+var (
+	ErrManifestUnsigned         = oekiterrors.New("manifest is unsigned (no signature block)")
+	ErrManifestSignatureInvalid = oekiterrors.New("manifest signature verification failed: backup package must not be restored")
+)
+
+func manifestMAC(key string) (hash.Hash, error) {
+	sum := sha256.Sum256([]byte(key))
+	return hmac.New(sha256.New, sum[:]), nil
 }
 
 const manifestFileName = "backup-manifest.json"
@@ -123,14 +216,17 @@ func LoadManifest(backupDir string) (*BackupManifest, error) {
 
 // ManifestVerifyResult 清单校验结果。
 type ManifestVerifyResult struct {
-	OK           bool     `json:"ok"`
-	MerkleRoot   string   `json:"merkle_root"`
-	StoredRoot   string   `json:"stored_root,omitempty"`
-	CheckedCount int      `json:"checked_count"`
-	MissingFiles []string `json:"missing_files,omitempty"`
-	HashMismatch []string `json:"hash_mismatch,omitempty"`
-	ExtraFiles   []string `json:"extra_files,omitempty"`
-	Message      string   `json:"message"`
+	OK bool `json:"ok"`
+	// SignatureVerified 签名核验结果(true=签名验证通过;false=无签名
+	// 或验签失败 —— 具体看 Message;#59)。
+	SignatureVerified bool     `json:"signature_verified"`
+	MerkleRoot        string   `json:"merkle_root"`
+	StoredRoot        string   `json:"stored_root,omitempty"`
+	CheckedCount      int      `json:"checked_count"`
+	MissingFiles      []string `json:"missing_files,omitempty"`
+	HashMismatch      []string `json:"hash_mismatch,omitempty"`
+	ExtraFiles        []string `json:"extra_files,omitempty"`
+	Message           string   `json:"message"`
 }
 
 // VerifyManifest 现场重算并与存储清单比对。
@@ -201,6 +297,11 @@ func VerifyManifest(backupDir string) (*ManifestVerifyResult, error) {
 		res.Message = "integrity check failed: " + strings.Join(parts, ", ")
 	}
 	return res, nil
+}
+
+// FileSHA256 计算文件 SHA256(恢复验签门 #59 复用;导出供 service 层)。
+func FileSHA256(path string) (string, error) {
+	return fileSHA256(path)
 }
 
 func fileSHA256(path string) (string, error) {
