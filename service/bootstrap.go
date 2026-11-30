@@ -13,27 +13,29 @@ import (
 
 // appRepositories 一次装配的全部 Repository(减少 NewService 样板,便于测试注入)。
 type appRepositories struct {
-	repo       *repository.RepoRepository
-	task       *repository.SyncTaskRepository
-	run        *repository.SyncRunRepository
-	runStep    *repository.SyncRunStepRepository
-	rule       *repository.WebhookRuleRepository
-	event      *repository.WebhookEventRepository
-	platform   *repository.PlatformRepository
-	opLog      *repository.OperationLogRepository
-	template   *repository.TemplateRepository
-	approv     *repository.ForcePushApprovalRepository
-	pending    *repository.PendingTriggerRepository
-	outbox     *repository.OutboxEventRepository
-	jobs       *repository.ExecutionJobRepository
-	attempts   *repository.ExecutionAttemptRepository
-	deliveries *repository.EventDeliveryRepository
-	retry      *repository.RetryScheduleRepository
-	migration  *repository.MigrationMappingRepository
-	reconcile  *repository.ReconcileRepository
-	recovery   *repository.RecoveryPointRepository
-	drill      *repository.DrillScheduleRepository
-	provider   *sdkrt.Manager
+	repo        *repository.RepoRepository
+	task        *repository.SyncTaskRepository
+	run         *repository.SyncRunRepository
+	runStep     *repository.SyncRunStepRepository
+	rule        *repository.WebhookRuleRepository
+	event       *repository.WebhookEventRepository
+	platform    *repository.PlatformRepository
+	opLog       *repository.OperationLogRepository
+	template    *repository.TemplateRepository
+	approv      *repository.ForcePushApprovalRepository
+	pending     *repository.PendingTriggerRepository
+	outbox      *repository.OutboxEventRepository
+	jobs        *repository.ExecutionJobRepository
+	attempts    *repository.ExecutionAttemptRepository
+	deliveries  *repository.EventDeliveryRepository
+	retry       *repository.RetryScheduleRepository
+	migration   *repository.MigrationMappingRepository
+	reconcile   *repository.ReconcileRepository
+	recovery    *repository.RecoveryPointRepository
+	drill       *repository.DrillScheduleRepository
+	policySets  *repository.PolicySetRepository
+	policyEvals *repository.PolicyEvaluationRepository
+	provider    *sdkrt.Manager
 }
 
 // initDB 初始化 GORM 与连接池(gormx 接管 open/池,连接池参数在
@@ -62,27 +64,29 @@ func initRepositories(db *gorm.DB) (*appRepositories, error) {
 		return nil, oekiterrors.Wrap(err, "failed to create PlatformRepository")
 	}
 	return &appRepositories{
-		repo:       repoDAO,
-		task:       repository.NewSyncTaskRepository(db),
-		run:        repository.NewSyncRunRepository(db),
-		runStep:    repository.NewSyncRunStepRepository(db),
-		rule:       repository.NewWebhookRuleRepository(db),
-		event:      repository.NewWebhookEventRepository(db),
-		platform:   platformDAO,
-		opLog:      repository.NewOperationLogRepository(db),
-		template:   repository.NewTemplateRepository(db),
-		approv:     repository.NewForcePushApprovalRepository(db),
-		pending:    repository.NewPendingTriggerRepository(db),
-		outbox:     repository.NewOutboxEventRepository(db),
-		jobs:       repository.NewExecutionJobRepository(db),
-		attempts:   repository.NewExecutionAttemptRepository(db),
-		deliveries: repository.NewEventDeliveryRepository(db),
-		retry:      repository.NewRetryScheduleRepository(db),
-		migration:  repository.NewMigrationMappingRepository(db),
-		reconcile:  repository.NewReconcileRepository(db),
-		recovery:   repository.NewRecoveryPointRepository(db),
-		drill:      repository.NewDrillScheduleRepository(db),
-		provider:   sdkrt.NewManager(30*time.Minute, sdkrt.WithMaxSize(64)),
+		repo:        repoDAO,
+		task:        repository.NewSyncTaskRepository(db),
+		run:         repository.NewSyncRunRepository(db),
+		runStep:     repository.NewSyncRunStepRepository(db),
+		rule:        repository.NewWebhookRuleRepository(db),
+		event:       repository.NewWebhookEventRepository(db),
+		platform:    platformDAO,
+		opLog:       repository.NewOperationLogRepository(db),
+		template:    repository.NewTemplateRepository(db),
+		approv:      repository.NewForcePushApprovalRepository(db),
+		pending:     repository.NewPendingTriggerRepository(db),
+		outbox:      repository.NewOutboxEventRepository(db),
+		jobs:        repository.NewExecutionJobRepository(db),
+		attempts:    repository.NewExecutionAttemptRepository(db),
+		deliveries:  repository.NewEventDeliveryRepository(db),
+		retry:       repository.NewRetryScheduleRepository(db),
+		migration:   repository.NewMigrationMappingRepository(db),
+		reconcile:   repository.NewReconcileRepository(db),
+		recovery:    repository.NewRecoveryPointRepository(db),
+		drill:       repository.NewDrillScheduleRepository(db),
+		policySets:  repository.NewPolicySetRepository(db),
+		policyEvals: repository.NewPolicyEvaluationRepository(db),
+		provider:    sdkrt.NewManager(30*time.Minute, sdkrt.WithMaxSize(64)),
 	}, nil
 }
 

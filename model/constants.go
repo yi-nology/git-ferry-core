@@ -151,6 +151,8 @@ const (
 	TableExecutionAttempts   = "execution_attempts"
 	TableEventDeliveries     = "event_deliveries"
 	TableDrillSchedules      = "drill_schedules"
+	TablePolicySets          = "policy_sets"
+	TablePolicyEvaluations   = "policy_evaluations"
 )
 
 // Model default value constants

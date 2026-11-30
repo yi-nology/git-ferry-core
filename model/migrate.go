@@ -198,6 +198,16 @@ var migrations = []Migration{
 		Apply: func(tx *gorm.DB) error {
 			return tx.AutoMigrate(&DrillSchedule{})
 		}},
+	// v18 (2026-12-01, #60):统一策略引擎两张表(全新表,AutoMigrate 安全):
+	//   policy_sets —— scope 唯一 + 递增版本的策略集(继承链三层);
+	//   policy_evaluations —— 评估留痕(审计可回放)。
+	{Version: 18, Name: "create policy_sets and policy_evaluations (policy engine)",
+		Apply: func(tx *gorm.DB) error {
+			if err := tx.AutoMigrate(&PolicySet{}); err != nil {
+				return err
+			}
+			return tx.AutoMigrate(&PolicyEvaluation{})
+		}},
 }
 
 // hotPathIndex 一条热路径复合索引定义。

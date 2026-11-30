@@ -72,6 +72,9 @@ type Service struct {
 	// drillSchedules DR 演练排程(drill_schedules,见 drill_schedule.go);
 	// 周期化演练的共享调度事实源(#58)。
 	drillSchedules *repository.DrillScheduleRepository
+	// policySets / policyEvals 统一策略引擎(#60):scope 策略集与评估留痕。
+	policySets  *repository.PolicySetRepository
+	policyEvals *repository.PolicyEvaluationRepository
 	// driftSubs 对账漂移订阅者(见 events.go;壳层接告警渠道)。
 	driftSubs  []driftSubscriber
 	driftSubID uint64
@@ -83,11 +86,11 @@ type Service struct {
 	drillFailSubs  []drillFailureSubscriber
 	drillFailSubID uint64
 	drillFailSubMu sync.Mutex
-	repos      *RepoService
-	tasks      *TaskService
-	webhooks   *WebhookService
-	platforms  *PlatformService
-	opLogs     *OperationLogService
+	repos          *RepoService
+	tasks          *TaskService
+	webhooks       *WebhookService
+	platforms      *PlatformService
+	opLogs         *OperationLogService
 	// cron 共享调度状态:DB 的 sync_tasks.next_fire_at 是唯一事实源,
 	// 本地只保留「循环是否已启动」与取消函数(#40)。
 	cronStarted     bool
@@ -188,6 +191,8 @@ func NewService(cfg *Config, opts ...Option) (*Service, error) {
 		reconciles:        repositories.reconcile,
 		recovery:          repositories.recovery,
 		drillSchedules:    repositories.drill,
+		policySets:        repositories.policySets,
+		policyEvals:       repositories.policyEvals,
 		shutdown: lifecycle.New(10*time.Second,
 			lifecycle.WithLogger(slog.New(logx.SlogHandler(logx.Default())))),
 	}

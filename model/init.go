@@ -51,6 +51,8 @@ var allModels = []any{
 	&ExecutionAttempt{},
 	&EventDelivery{},
 	&DrillSchedule{},
+	&PolicySet{},
+	&PolicyEvaluation{},
 }
 
 // DBPoolOptions 连接池配置(零值 = database/sql 缺省;生产由 Config.Validate
