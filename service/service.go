@@ -83,11 +83,11 @@ type Service struct {
 	drillFailSubs  []drillFailureSubscriber
 	drillFailSubID uint64
 	drillFailSubMu sync.Mutex
-	repos      *RepoService
-	tasks      *TaskService
-	webhooks   *WebhookService
-	platforms  *PlatformService
-	opLogs     *OperationLogService
+	repos          *RepoService
+	tasks          *TaskService
+	webhooks       *WebhookService
+	platforms      *PlatformService
+	opLogs         *OperationLogService
 	// cron 共享调度状态:DB 的 sync_tasks.next_fire_at 是唯一事实源,
 	// 本地只保留「循环是否已启动」与取消函数(#40)。
 	cronStarted     bool
