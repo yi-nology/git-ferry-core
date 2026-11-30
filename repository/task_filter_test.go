@@ -43,21 +43,21 @@ func TestSyncTaskRepo_FindFiltered(t *testing.T) {
 		Key: "t-new", Name: "new", Enabled: true, LastStatus: "", WebhookToken: "wt-new",
 	}))
 
-	list, total, err := d.FindFiltered(context.Background(), "", model.StatusSuccess, DefaultPagination(0, 50))
+	list, total, err := d.FindFiltered(context.Background(), "", model.StatusSuccess, "", DefaultPagination(0, 50))
 	require.NoError(t, err)
 	require.Equal(t, int64(1), total, "status 过滤后总数必须只算命中的那批")
 	require.Len(t, list, 1)
 	assert.Equal(t, "t-ok", list[0].Key)
 
 	// 失败态同理
-	list, total, err = d.FindFiltered(context.Background(), "", model.StatusFailed, DefaultPagination(0, 50))
+	list, total, err = d.FindFiltered(context.Background(), "", model.StatusFailed, "", DefaultPagination(0, 50))
 	require.NoError(t, err)
 	require.Equal(t, int64(1), total)
 	require.Len(t, list, 1)
 	assert.Equal(t, "t-bad", list[0].Key)
 
 	// 空 status = 不过滤(全量)
-	_, total, err = d.FindFiltered(context.Background(), "", "", DefaultPagination(0, 50))
+	_, total, err = d.FindFiltered(context.Background(), "", "", "", DefaultPagination(0, 50))
 	require.NoError(t, err)
 	assert.Equal(t, int64(3), total, "空 status 必须返回全量")
 }
@@ -78,11 +78,51 @@ func TestSyncTaskRepo_FindFiltered_ByRepoKey(t *testing.T) {
 		SourceRepoKey: "github/x/a", TargetRepoKey: "github/y/a",
 	}))
 
-	list, total, err := d.FindFiltered(context.Background(), "github/x/a", model.StatusSuccess, DefaultPagination(0, 50))
+	list, total, err := d.FindFiltered(context.Background(), "github/x/a", model.StatusSuccess, "", DefaultPagination(0, 50))
 	require.NoError(t, err)
 	require.Equal(t, int64(1), total)
 	require.Len(t, list, 1)
 	assert.Equal(t, "t-a", list[0].Key)
+}
+
+// TestSyncTaskRepo_FindFiltered_BySearch 名称关键字过滤必须真的生效。
+//
+// 回归背景:前端同步任务页搜索框发 ?search=,但契约与实现都没有该维度
+// ⇒ 静默返回全量,搜索形同虚设(与 status 当年的契约漂移同款)。
+// 这条用例是**反向验证**:把 FindFiltered 里的 search 条件去掉,本用例变红。
+func TestSyncTaskRepo_FindFiltered_BySearch(t *testing.T) {
+	d := newTaskFilterRepo(t)
+	require.NoError(t, d.Create(&model.SyncTask{
+		Key: "t-gh", Name: "gh-to-forgejo", Enabled: true, LastStatus: model.StatusSuccess, WebhookToken: "wt-1",
+	}))
+	require.NoError(t, d.Create(&model.SyncTask{
+		Key: "t-fj", Name: "forgejo-to-gh", Enabled: true, LastStatus: model.StatusSuccess, WebhookToken: "wt-2",
+	}))
+	require.NoError(t, d.Create(&model.SyncTask{
+		Key: "t-bh", Name: "blackhole-timeout-test", Enabled: true, LastStatus: model.StatusFailed, WebhookToken: "wt-3",
+	}))
+
+	// 关键字命中 2 条
+	list, total, err := d.FindFiltered(context.Background(), "", "", "gh", DefaultPagination(0, 50))
+	require.NoError(t, err)
+	require.Equal(t, int64(2), total, "search 过滤后总数必须只算命中的那批")
+	require.Len(t, list, 2)
+
+	// search 与 status 可叠加
+	list, total, err = d.FindFiltered(context.Background(), "", model.StatusFailed, "gh", DefaultPagination(0, 50))
+	require.NoError(t, err)
+	require.Equal(t, int64(0), total, "status+search 叠加必须同时生效")
+	require.Empty(t, list)
+
+	// 空 search = 不过滤
+	_, total, err = d.FindFiltered(context.Background(), "", "", "", DefaultPagination(0, 50))
+	require.NoError(t, err)
+	assert.Equal(t, int64(3), total, "空 search 必须返回全量")
+
+	// 通配符字面匹配:用户输入 % 不得变成全匹配
+	_, total, err = d.FindFiltered(context.Background(), "", "", "%", DefaultPagination(0, 50))
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), total, "搜索词里的 %% 必须按字面处理,不能匹配全部")
 }
 
 // TestSyncRunRepo_FindByTaskKeyAndRunID 按 run_id 精确查必须只返回那一条。

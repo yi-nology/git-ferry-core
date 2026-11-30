@@ -62,15 +62,15 @@ func (ts *TaskService) ListTasks(ctx context.Context, repoKey string, offset, li
 	return ts.taskRepository.FindAll(ctx, page)
 }
 
-// ListTasksFiltered 按仓库与最近一次执行状态过滤任务。
+// ListTasksFiltered 按仓库、最近一次执行状态与名称关键字过滤任务。
 //
-// status 为空串 = 不按状态过滤(与 ListTasks 等价)。
-func (ts *TaskService) ListTasksFiltered(ctx context.Context, repoKey, status string, offset, limit int) ([]*model.SyncTask, int64, error) {
-	if repoKey == "" && status == "" {
+// 三个过滤参数空串 = 该维度不过滤。
+func (ts *TaskService) ListTasksFiltered(ctx context.Context, repoKey, status, search string, offset, limit int) ([]*model.SyncTask, int64, error) {
+	if repoKey == "" && status == "" && search == "" {
 		return ts.ListTasks(ctx, repoKey, offset, limit)
 	}
 	page := repository.DefaultPagination(offset, limit)
-	return ts.taskRepository.FindFiltered(ctx, repoKey, status, page)
+	return ts.taskRepository.FindFiltered(ctx, repoKey, status, search, page)
 }
 
 // CountTasksByStatus returns task counts grouped by last_status (key "total" = overall).

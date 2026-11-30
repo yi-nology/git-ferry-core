@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/yi-nology/git-ferry-core/model"
@@ -128,12 +129,12 @@ func (d *SyncTaskRepository) FindAllForExport(ctx context.Context) ([]*model.Syn
 	return tasks, err
 }
 
-// FindFiltered 按仓库与最近一次执行状态过滤任务(空串=该维度不过滤)。
+// FindFiltered 按仓库、最近一次执行状态与名称关键字过滤任务(空串=该维度不过滤)。
 //
 // status 匹配的是 `last_status`(最近一次执行的状态),不是"是否启用"。
 // 之前 CLI 的 --status 传过来但服务端没有这个能力 ⇒ 静默返回全量,
-// 用户以为筛过了。
-func (d *SyncTaskRepository) FindFiltered(ctx context.Context, repoKey, status string, page Pagination) ([]*model.SyncTask, int64, error) {
+// 用户以为筛过了。search 同理:契约里有、这里不实现就是"搜索没反应"。
+func (d *SyncTaskRepository) FindFiltered(ctx context.Context, repoKey, status, search string, page Pagination) ([]*model.SyncTask, int64, error) {
 	var tasks []*model.SyncTask
 	query := d.db.WithContext(ctx).Model(&model.SyncTask{})
 	if repoKey != "" {
@@ -142,8 +143,19 @@ func (d *SyncTaskRepository) FindFiltered(ctx context.Context, repoKey, status s
 	if status != "" {
 		query = query.Where("last_status = ?", status)
 	}
+	if search != "" {
+		query = query.Where("name LIKE ? ESCAPE '\\'", "%"+escapeLikePattern(search)+"%")
+	}
 	total, err := Paginate(query, page, &tasks)
 	return tasks, total, err
+}
+
+// escapeLikePattern 转义 LIKE 模式里的通配符,防止用户输入的 %/_ 变成全匹配。
+func escapeLikePattern(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `%`, `\%`)
+	s = strings.ReplaceAll(s, `_`, `\_`)
+	return s
 }
 
 // CountByStatus 按_last_status 聚合计数,返回 map[status]count;
