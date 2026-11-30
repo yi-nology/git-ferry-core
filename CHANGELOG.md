@@ -2,6 +2,17 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [v0.67.1] - 2026-12-01
+
+### Fixed
+
+- **策略闸门补 RunTaskAsync 入口(#60 收口,真机 E2E 抓出)**:sync 域闸门
+  此前只接 RunTaskWithTrigger(cron/webhook),壳层 TaskRun/Retry/Rebuild
+  全走 RunTaskAsync ⇒ 全局 deny run 照常受理且零评估留痕。现两条入口
+  统一过闸(不变量:任何受理入口都过闸);deny 的触发在入队分支前拦截,
+  不得进队列;auto_retry 双路此前只有一路过闸的不一致一并消除
+  (冻结窗口内 retry 停手,排程行留痕)。
+
 ## [v0.67.0] - 2026-12-01
 
 外部评审收编系列(2026-11-29)第一批四阶段中前三阶段全部落地:
