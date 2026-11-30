@@ -2,6 +2,18 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [v0.65.0] - 2026-11-30
+
+### Added
+
+- **任务列表 `search` 关键字过滤**：`FindFiltered` 新增 `search` 参数，
+  按任务名 LIKE 子串匹配（`escapeLikePattern` 转义 `%`/`_`/`\`，用户输入的
+  通配符按字面处理，不会变成全匹配）；`TaskService`/`Service` 两层透传，
+  空串 = 该维度不过滤。对齐壳层契约——同步任务页搜索框一直在发
+  `?search=`，此前因契约缺失被 hertz 静默忽略、搜索形同虚设
+  （与 `status` 当年的契约漂移同款）。测试覆盖命中/叠加/空串/通配符
+  字面量四路反向验证。
+
 ## [v0.64.0] - 2026-11-28
 
 ### Changed（第三轮升级红利收编）
