@@ -6,6 +6,10 @@ import "time"
 // 主题字符串是 outbox 消费者的界定符,改值=断兼容。
 const OutboxTopicRunCompleted = "run.completed"
 
+// OutboxTopicDrillFailed 「DR 演练失败」事件主题(#58):周期演练失败进
+// 告警链路,壳层 SubscribeDrillFailures 消费转 octopus。
+const OutboxTopicDrillFailed = "dr.drill_failed"
+
 // OutboxEvent 事务外发盒(outbox)事件:与业务写入同一事务落库,
 // 由后台派发器在提交后投递 —— 保证「运行记录落库」与「通知可恢复」
 // 之间的持久性,修掉「落库后、回调前崩溃 ⇒ 通知与自动补偿丢失」(P1)。

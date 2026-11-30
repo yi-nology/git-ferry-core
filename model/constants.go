@@ -150,6 +150,7 @@ const (
 	TableRecoveryPoints      = "recovery_points"
 	TableExecutionAttempts   = "execution_attempts"
 	TableEventDeliveries     = "event_deliveries"
+	TableDrillSchedules      = "drill_schedules"
 )
 
 // Model default value constants

@@ -191,6 +191,13 @@ var migrations = []Migration{
 			}
 			return tx.AutoMigrate(&EventDelivery{})
 		}},
+	// v17 (2026-12-01, #58):drill_schedules —— DR 演练周期化排程。
+	// 调度复用 sync_tasks.next_fire_at 的 CAS 抢占模式(#40),本表是该
+	// 模式对演练域的落地(全新表,AutoMigrate 安全,见 v16 注)。
+	{Version: 17, Name: "create drill_schedules (periodic DR drill)",
+		Apply: func(tx *gorm.DB) error {
+			return tx.AutoMigrate(&DrillSchedule{})
+		}},
 }
 
 // hotPathIndex 一条热路径复合索引定义。

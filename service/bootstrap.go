@@ -32,6 +32,7 @@ type appRepositories struct {
 	migration  *repository.MigrationMappingRepository
 	reconcile  *repository.ReconcileRepository
 	recovery   *repository.RecoveryPointRepository
+	drill      *repository.DrillScheduleRepository
 	provider   *sdkrt.Manager
 }
 
@@ -80,6 +81,7 @@ func initRepositories(db *gorm.DB) (*appRepositories, error) {
 		migration:  repository.NewMigrationMappingRepository(db),
 		reconcile:  repository.NewReconcileRepository(db),
 		recovery:   repository.NewRecoveryPointRepository(db),
+		drill:      repository.NewDrillScheduleRepository(db),
 		provider:   sdkrt.NewManager(30*time.Minute, sdkrt.WithMaxSize(64)),
 	}, nil
 }
