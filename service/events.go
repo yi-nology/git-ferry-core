@@ -104,54 +104,66 @@ func (s *Service) dispatchRunEvent(subs []runSubscriber, ev RunEvent) {
 	}
 }
 
-// deliverOutboxEvent 把一条 outbox 事件重投给当前订阅者。
+// deliverOutboxEvent 把一条 outbox 事件重投给当前订阅者(legacy 进程内
+// 订阅 + 具名持久消费者两路,#55)。
 // run 从 DB 重新加载(状态以库为准,不用事件里的快照);
 // 重投事件的 Err 恒为 nil —— 错误信息已落在 run.ErrorMessage,
 // 订阅方应以 Run.Status / Run.ErrorMessage 为准。
 //
-// 返回 (delivered, abandoned, err):
-//   - delivered=true:已投给订阅者 ⇒ 可标记已发布;
-//   - abandoned=true:run 记录已被保留期清理,事件失去意义 ⇒ 同样标记
-//     已发布闭环(CHANGELOG 明示的设计取舍,不然每轮都空重试);
-//   - 两者皆 false,err=nil:此刻**没有订阅者**,一个字节都没投出去 ⇒
-//     **不得标记**,留待订阅者注册后的下一轮扫描(at-least-once);
-//   - err!=nil:查询失败(DB 瞬断/超时),**不得**当成 run 已清理闭环,
-//     保留事件下一轮重试。
-func (s *Service) deliverOutboxEvent(ev model.OutboxEvent) (delivered, abandoned bool, err error) {
+// 返回 (publishable, err):publishable=true 表示全部受众已闭环
+// (legacy 已投/已废弃 且 持久消费者全部终态),可标记事件已发布;
+// publishable=false 且 err=nil 表示仍有受众未送达(无订阅者 /
+// 消费者重试中/未到点),**不得**标记,留待下一轮扫描(at-least-once);
+// err!=nil:查询失败(DB 瞬断/超时),保留事件下一轮重试。
+func (s *Service) deliverOutboxEvent(ev model.OutboxEvent) (publishable bool, err error) {
 	// 按主题分发:对账事件(漂移/无法判断)不走 run 查找
 	// (RunID=0,查不到会被误判废弃);订阅方按 payload.status 区分告警级别。
 	if ev.Topic == model.OutboxTopicReconcileDrift || ev.Topic == model.OutboxTopicReconcileUnknown {
 		d, a := s.deliverDriftEvent(ev)
-		return d, a, nil
+		return d || a, nil
 	}
 	subs := s.snapshotRunSubs()
+	// 持久消费者投递(与 legacy 并行,互不阻塞):重投不带 run 快照,
+	// 状态以库为准 —— 与 legacy 重投契约一致。
+	audience, durableTerminal, derr := s.deliverDurableOnEvent(context.Background(), ev,
+		RunEvent{TaskKey: ev.TaskKey, Trigger: ev.Trigger})
+	if derr != nil {
+		// 确认行操作失败:本轮按「不可发布」处理,事件保留重试。
+		logx.Warn("outbox: consumer 投递失败,事件保留待下轮", "event_id", ev.ID, "error", derr)
+		return false, nil
+	}
 	if len(subs) == 0 {
-		return false, false, nil
+		if audience == 0 {
+			return false, nil // 无任何受众:留待订阅者/消费者注册(at-least-once)
+		}
+		return durableTerminal, nil // 仅持久消费者:由其终态决定
 	}
 	run, gerr := s.tasks.runRepository.FindRunSummary(context.Background(), ev.TaskKey, ev.RunID)
 	if gerr != nil {
 		if errors.Is(gerr, repository.ErrNotFound) {
-			// run 记录已被清理(保留期) ⇒ 事件失去意义,跳过投递并闭环。
-			logx.Warn("outbox: 重投时 run 记录不存在,跳过并闭环", "run_id", ev.RunID, "task", ev.TaskKey)
-			return false, true, nil
+			// run 记录已被清理(保留期) ⇒ legacy 侧失去意义,按已闭环处理;
+			// 持久消费者侧不受影响,仍由其终态决定发布。
+			logx.Warn("outbox: 重投时 run 记录不存在,legacy 跳过并闭环", "run_id", ev.RunID, "task", ev.TaskKey)
+			return durableTerminal, nil
 		}
-		return false, false, gerr
+		return false, gerr
 	}
 	if run == nil {
-		logx.Warn("outbox: 重投时 run 记录为空,跳过并闭环", "run_id", ev.RunID, "task", ev.TaskKey)
-		return false, true, nil
+		logx.Warn("outbox: 重投时 run 记录为空,legacy 跳过并闭环", "run_id", ev.RunID, "task", ev.TaskKey)
+		return durableTerminal, nil
 	}
 	s.dispatchRunEvent(subs, RunEvent{TaskKey: ev.TaskKey, Run: run, Trigger: ev.Trigger, At: time.Now()})
-	return true, true, nil
+	return durableTerminal, nil
 }
 
 // publishDueOutbox 派发「已过宽限期仍未标记已发布」的 outbox 事件,
-// 并顺手清理过期已发布事件。快速路径正常闭环时这里应恒为空转 ——
-// 不为空转 = 有崩溃/异常发生,这正是它存在的意义。
+// 并顺手清理过期已发布事件与终态投递行。快速路径正常闭环时这里应恒为
+// 空转 —— 不为空转 = 有崩溃/异常发生,这正是它存在的意义。
 //
-// 只把「真的投递了」或「明确废弃(run 已清理)」的事件标记已发布;
-// 无订阅者的事件不标记 —— 启动零宽限扫描先于壳层 SubscribeRuns 执行,
-// 若照单全收必然把恢复窗口里的事件标记成已发布却从未投递。
+// 只把「全部受众已闭环」的事件标记已发布(legacy 已投/已废弃 且 持久
+// 消费者全部终态);仍有受众未送达的事件不标记 —— 启动零宽限扫描先于
+// 壳层订阅注册执行,若照单全收必然把恢复窗口里的事件标记成已发布却
+// 从未投递。
 func (s *Service) publishDueOutbox(grace time.Duration) {
 	if s.outbox == nil {
 		return
@@ -165,21 +177,21 @@ func (s *Service) publishDueOutbox(grace time.Duration) {
 	noSubscriber := 0
 	queryFailed := 0
 	for i := range evs {
-		delivered, abandoned, derr := s.deliverOutboxEvent(evs[i])
+		publishable, derr := s.deliverOutboxEvent(evs[i])
 		if derr != nil {
 			queryFailed++
 			logx.Error("outbox: 重投查询失败,事件保留待下轮重试",
 				"event_id", evs[i].ID, "run_id", evs[i].RunID, "error", derr)
 			continue
 		}
-		if delivered || abandoned {
+		if publishable {
 			published = append(published, evs[i].ID)
 		} else {
 			noSubscriber++
 		}
 	}
 	if noSubscriber > 0 {
-		logx.Warn("outbox: 无订阅者,事件未投递也不标记已发布(留待订阅者注册后重投)",
+		logx.Warn("outbox: 有受众未闭环,事件未投递完也不标记已发布(留待下轮重投)",
 			"count", noSubscriber)
 	}
 	if queryFailed > 0 {
@@ -190,6 +202,14 @@ func (s *Service) publishDueOutbox(grace time.Duration) {
 	}
 	if _, err := s.outbox.CleanupPublished(context.Background(), outboxRetention); err != nil {
 		logx.Warn("outbox: 清理过期事件失败", "error", err)
+	}
+	// consumer 级投递观测(#55):每轮刷新 pending/exhausted/stalled 指标,
+	// 投递超预算与停滞由此进入监控视图。
+	s.refreshDeliveryMetrics()
+	if s.deliveries != nil {
+		if _, err := s.deliveries.CleanupTerminal(context.Background(), outboxRetention); err != nil {
+			logx.Warn("outbox: 清理终态投递行失败", "error", err)
+		}
 	}
 }
 

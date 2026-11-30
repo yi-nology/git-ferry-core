@@ -148,6 +148,8 @@ const (
 	TableMigrationMappings   = "migration_mappings"
 	TableReconcileResults    = "reconcile_results"
 	TableRecoveryPoints      = "recovery_points"
+	TableExecutionAttempts   = "execution_attempts"
+	TableEventDeliveries     = "event_deliveries"
 )
 
 // Model default value constants

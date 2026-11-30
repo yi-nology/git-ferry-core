@@ -48,6 +48,16 @@ type Service struct {
 	// lease 属主标识。仅 durable_queue=true 时启用。
 	jobs       *repository.ExecutionJobRepository
 	instanceID string
+	// attempts 作业逐次尝试历史(execution_attempts,#55):运行记录只表达
+	// 业务结果,「试了几次/哪个 worker/各败在哪」独立可查。
+	attempts *repository.ExecutionAttemptRepository
+	// deliveries 事件 consumer 级投递确认(event_deliveries,#55):
+	// outbox「已投递」从事件级升级为消费者级,渠道失败有独立重试闭环。
+	deliveries *repository.EventDeliveryRepository
+	// durableConsumers 具名持久消费者(见 delivery.go):每消费者对每条
+	// outbox 事件独立确认与延迟重试。
+	durableConsumers map[string]func(RunEvent) error
+	durableMu        sync.Mutex
 	// retrySchedules 延迟重跑排程(retry_schedules,见 retry_schedule.go);
 	// 冷却期判定落库,到点由本实例或其它实例认领触发(#39)。
 	retrySchedules *repository.RetryScheduleRepository
@@ -162,6 +172,9 @@ func NewService(cfg *Config, opts ...Option) (*Service, error) {
 		pending:           repositories.pending,
 		outbox:            repositories.outbox,
 		jobs:              repositories.jobs,
+		attempts:          repositories.attempts,
+		deliveries:        repositories.deliveries,
+		durableConsumers:  map[string]func(RunEvent) error{},
 		retrySchedules:    repositories.retry,
 		migrationMappings: repositories.migration,
 		instanceID:        newInstanceID(),

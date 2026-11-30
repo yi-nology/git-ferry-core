@@ -217,7 +217,7 @@ func TestRenewLeaseTick_LostLeaseCancelsExecution(t *testing.T) {
 	assert.False(t, cancelled, "仍持有租约时不得触发取消")
 
 	// 失锁:reaper 回收 → 其它实例认领 ⇒ 旧属主续租必须报停
-	_, _, err = svc.jobs.RequeueExpired(context.Background(), time.Now().Add(time.Hour))
+	_, _, _, _, err = svc.jobs.RequeueExpired(context.Background(), time.Now().Add(time.Hour))
 	require.NoError(t, err)
 	ok, err = svc.jobs.Claim(context.Background(), ids[0], "other-instance", time.Minute)
 	require.NoError(t, err)

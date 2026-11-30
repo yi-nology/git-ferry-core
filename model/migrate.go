@@ -178,6 +178,19 @@ var migrations = []Migration{
 	// 37-64 字符的 key 写入失败,非严格模式可能截断成碰撞。
 	{Version: 15, Name: "widen task key columns to 64",
 		Apply: migrateV15WidenTaskKeys},
+	// v16 (2026-11-30, #55):R2 收尾两张表(全新表,AutoMigrate 安全——
+	// 无存量数据,不触发整表重建的列重置问题,见 v8 注):
+	//   execution_attempts —— 逐次尝试历史:运行记录只表达业务结果,
+	//     「试了几次/哪个 worker/各败在哪」独立可查;
+	//   event_deliveries —— outbox「已投递」从事件级升级为 consumer 级:
+	//     多消费者独立确认与延迟重试,通知渠道失败可重试到终态。
+	{Version: 16, Name: "create execution_attempts and event_deliveries (R2 closeout)",
+		Apply: func(tx *gorm.DB) error {
+			if err := tx.AutoMigrate(&ExecutionAttempt{}); err != nil {
+				return err
+			}
+			return tx.AutoMigrate(&EventDelivery{})
+		}},
 }
 
 // hotPathIndex 一条热路径复合索引定义。

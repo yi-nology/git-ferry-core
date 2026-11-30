@@ -17,6 +17,9 @@ func NewOutboxEventRepository(db *gorm.DB) *OutboxEventRepository {
 	return &OutboxEventRepository{base: newBase[model.OutboxEvent, uint](db)}
 }
 
+// DB 暴露底层句柄(测试/事务用)。
+func (d *OutboxEventRepository) DB() *gorm.DB { return d.db }
+
 // CreateInTx 在既有事务里写事件 —— **必须与业务写入同事务**,
 // 否则 outbox 就退化成「先写库再写事件」的两阶段,崩溃窗口原样存在。
 func (d *OutboxEventRepository) CreateInTx(ctx context.Context, tx *gorm.DB, ev *model.OutboxEvent) error {
@@ -49,6 +52,18 @@ func (d *OutboxEventRepository) MarkPublishedByRun(ctx context.Context, runID ui
 	return d.db.WithContext(ctx).Model(&model.OutboxEvent{}).
 		Where("run_id = ? AND published_at IS NULL", runID).
 		Update("published_at", time.Now()).Error
+}
+
+// FindIDByRun 按 run_id 定位事件 ID(run.completed 每事件恰一条)。
+// consumer 级投递确认(event_deliveries,#55)以事件 ID 为外键,
+// 快速路径只有 run_id ⇒ 先换 ID。找不到返回 ErrNotFound。
+func (d *OutboxEventRepository) FindIDByRun(ctx context.Context, runID uint) (uint, error) {
+	var ev model.OutboxEvent
+	if err := d.db.WithContext(ctx).Select("id").
+		Where("run_id = ?", runID).First(&ev).Error; err != nil {
+		return 0, err
+	}
+	return ev.ID, nil
 }
 
 // CleanupPublished 删除已发布且超过保留期的事件,防表无限增长。

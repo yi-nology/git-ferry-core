@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"time"
 
@@ -217,6 +218,35 @@ func (s *Service) OpsTodo(ctx context.Context) []OpsTodoItem {
 				}},
 			})
 		}
+	}
+
+	// 4) 投递确认异常(#55):exhausted 超预算(人工可见终态)/ stalled 停滞
+	// (pending 无进展,消费者长期未注册或连续失败)。通知渠道断供属
+	// P1 级:自动补偿与告警都走这条链,断供 = 故障不可见。
+	// (pending>0 且无停滞属正常重试窗口,不进待办。)
+	if _, exhausted, stalled, derr := s.DeliveryHealth(); derr == nil && (exhausted > 0 || stalled > 0) {
+		reason := ""
+		if exhausted > 0 {
+			reason += fmt.Sprintf("%d 条投递超预算(exhausted)", exhausted)
+		}
+		if stalled > 0 {
+			if reason != "" {
+				reason += "；"
+			}
+			reason += fmt.Sprintf("%d 条投递停滞(15 分钟无进展)", stalled)
+		}
+		items = append(items, OpsTodoItem{
+			ID:       "delivery:stuck",
+			Kind:     "delivery",
+			Priority: 1,
+			Title:    "事件投递闭环异常",
+			Reason:   reason,
+			Actions: []health.Action{{
+				Kind: "cli", Dimension: "reliability", Priority: 1,
+				Title:   "重置超预算投递(人工处置后)",
+				Command: "gitferry ops +deliveries --reset-exhausted",
+			}},
+		})
 	}
 
 	// 排序：优先级 → kind → key
