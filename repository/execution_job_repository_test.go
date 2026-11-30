@@ -109,7 +109,7 @@ func TestExecutionJob_ExpireAndRequeue(t *testing.T) {
 	ok, _ := d.Claim(context.Background(), ids[0], "dead-worker", -time.Minute) // TTL 负数 ⇒ 立即过期
 	require.True(t, ok)
 
-	requeued, poisoned, err := d.RequeueExpired(context.Background(), time.Now())
+	requeued, poisoned, _, _, err := d.RequeueExpired(context.Background(), time.Now())
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), requeued)
 	assert.Zero(t, poisoned)
@@ -122,12 +122,12 @@ func TestExecutionJob_ExpireAndRequeue(t *testing.T) {
 	for i := 1; i < model.MaxJobAttempts; i++ {
 		ok, _ = d.Claim(context.Background(), ids[0], "dead-worker", -time.Minute)
 		require.True(t, ok)
-		_, _, err = d.RequeueExpired(context.Background(), time.Now())
+		_, _, _, _, err = d.RequeueExpired(context.Background(), time.Now())
 		require.NoError(t, err)
 	}
 	ok, _ = d.Claim(context.Background(), ids[0], "dead-worker", -time.Minute)
 	require.True(t, ok)
-	_, poisoned, err = d.RequeueExpired(context.Background(), time.Now())
+	_, poisoned, _, _, err = d.RequeueExpired(context.Background(), time.Now())
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), poisoned, "第 MaxJobAttempts 次过期应判毒丸 failed")
 
@@ -251,7 +251,7 @@ func TestExecutionJob_PoisonedJobStillCatchesUp(t *testing.T) {
 	require.NoError(t, d.db.Model(&model.ExecutionJob{}).Where("id = ?", ids[0]).
 		Update("attempt", model.MaxJobAttempts).Error)
 
-	_, poisoned, err := d.RequeueExpired(context.Background(), time.Now())
+	_, poisoned, _, _, err := d.RequeueExpired(context.Background(), time.Now())
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), poisoned)
 
@@ -338,7 +338,7 @@ func TestExecutionJob_CompleteRejectedAfterPoison(t *testing.T) {
 	require.NoError(t, d.db.Model(&model.ExecutionJob{}).Where("id = ?", ids[0]).
 		Update("attempt", model.MaxJobAttempts).Error)
 
-	_, poisoned, err := d.RequeueExpired(context.Background(), time.Now())
+	_, poisoned, _, _, err := d.RequeueExpired(context.Background(), time.Now())
 	require.NoError(t, err)
 	require.Equal(t, int64(1), poisoned)
 	job, _ := d.FindByID(context.Background(), ids[0])
@@ -420,7 +420,7 @@ func TestExecutionJob_ReaperSkipsRenewedLease(t *testing.T) {
 		require.NoError(t, db.Callback().Query().Remove("p037_renew"))
 	}()
 
-	requeued, poisoned, err := d.RequeueExpired(context.Background(), time.Now())
+	requeued, poisoned, _, _, err := d.RequeueExpired(context.Background(), time.Now())
 	require.NoError(t, err)
 	assert.Zero(t, requeued, "续租成功(lease 仍有效)的作业不得被 reaper 放回 pending(#37)")
 	assert.Zero(t, poisoned)
@@ -446,7 +446,7 @@ func TestExecutionJob_RenewLeaseWithStaleEpochFails(t *testing.T) {
 	staleEpoch := leaseVersion(t, d, ids[0])
 
 	// 接管重排 → 同一 owner 字符串再次认领(新纪元)
-	_, _, err = d.RequeueExpired(context.Background(), time.Now().Add(time.Hour))
+	_, _, _, _, err = d.RequeueExpired(context.Background(), time.Now().Add(time.Hour))
 	require.NoError(t, err)
 	ok, _ = d.Claim(context.Background(), ids[0], "inst-A", time.Minute)
 	require.True(t, ok)
@@ -542,7 +542,7 @@ func TestExecutionJob_RenewLeaseLost(t *testing.T) {
 	assert.Equal(t, beforeVersion, job.LeaseVersion, "续租不得换纪元(fencing token 稳定)")
 
 	// 失锁路径:reaper 回收 → B 认领 → A 的续租与完成都要报 ErrLeaseLost
-	_, _, err = d.RequeueExpired(context.Background(), time.Now().Add(time.Hour))
+	_, _, _, _, err = d.RequeueExpired(context.Background(), time.Now().Add(time.Hour))
 	require.NoError(t, err)
 	ok, _ = d.Claim(context.Background(), ids[0], "inst-B", time.Minute)
 	require.True(t, ok)
@@ -615,7 +615,7 @@ func TestExecutionJob_RescheduleBenignBusy(t *testing.T) {
 	}
 
 	// reaper 只接管 claimed 的过期作业;退避中的 pending 作业不得被毒丸化
-	requeued, poisoned, err := d.RequeueExpired(context.Background(), time.Now())
+	requeued, poisoned, _, _, err := d.RequeueExpired(context.Background(), time.Now())
 	require.NoError(t, err)
 	assert.Zero(t, requeued)
 	assert.Zero(t, poisoned, "良性繁忙退避不得触发毒丸")
@@ -636,7 +636,7 @@ func TestExecutionJob_RescheduleLost(t *testing.T) {
 	require.True(t, ok)
 
 	// reaper 回收 → B 认领 → A 再退避 = 失锁
-	_, _, err = d.RequeueExpired(context.Background(), time.Now().Add(time.Hour))
+	_, _, _, _, err = d.RequeueExpired(context.Background(), time.Now().Add(time.Hour))
 	require.NoError(t, err)
 	ok, _ = d.Claim(context.Background(), ids[0], "inst-B", time.Minute)
 	require.True(t, ok)

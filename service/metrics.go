@@ -28,6 +28,17 @@ var (
 		Help: "持久化执行队列中待认领作业数。",
 	})
 
+	// consumer 级投递确认观测(#55):pending 未终态 / exhausted 超预算
+	// 人工可见。停滞(stalled)由 DeliveryHealth 提供给 OpsTodo。
+	eventDeliveriesPending = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "gitferry_event_deliveries_pending",
+		Help: "outbox 事件 consumer 级投递中未到终态的确认行数。",
+	})
+	eventDeliveriesExhausted = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "gitferry_event_deliveries_exhausted",
+		Help: "outbox 事件 consumer 级投递超预算(人工可见终态)的确认行数。",
+	})
+
 	// provider 缓存(SDK runtime.Manager,64 条 LRU/30min TTL)。
 	// 累计计数器用 Gauge 暴露当前快照:值只增不减,抓取方按 counter 用法读即可。
 	providerCacheHits = prometheus.NewGauge(prometheus.GaugeOpts{
@@ -52,10 +63,23 @@ func init() {
 	metrics.RegisterReuse(metrics.Registry, syncRunsTotal)
 	metrics.RegisterReuse(metrics.Registry, syncRunDuration)
 	metrics.RegisterReuse(metrics.Registry, executionQueuePending)
+	metrics.RegisterReuse(metrics.Registry, eventDeliveriesPending)
+	metrics.RegisterReuse(metrics.Registry, eventDeliveriesExhausted)
 	metrics.RegisterReuse(metrics.Registry, providerCacheHits)
 	metrics.RegisterReuse(metrics.Registry, providerCacheMisses)
 	metrics.RegisterReuse(metrics.Registry, providerCacheEvictions)
 	metrics.RegisterReuse(metrics.Registry, providerCacheSize)
+}
+
+// refreshDeliveryMetrics 刷新投递确认观测指标(publishDueOutbox 每轮调用,
+// 查询失败不传播 —— 观测面不得反向影响派发)。
+func (s *Service) refreshDeliveryMetrics() {
+	pending, exhausted, _, err := s.DeliveryHealth()
+	if err != nil {
+		return
+	}
+	eventDeliveriesPending.Set(float64(pending))
+	eventDeliveriesExhausted.Set(float64(exhausted))
 }
 
 // observeRunMetrics 记录一次完成的同步运行。

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/oekit/logx"
 
@@ -180,19 +181,28 @@ func (s *Service) finishRun(taskKey, trigger string, run *model.SyncRun, err err
 }
 
 // finishDirectRun 两条执行路径(RunTaskAsync / RunTaskWithTrigger 直跑)
-// 共用的收尾:广播完成事件 + 真投递才闭环 outbox + 消费待补跑触发。
+// 共用的收尾:广播完成事件 + 全受众闭环才 outbox + 消费待补跑触发。
 //
-// **真的投递了才闭环 outbox 行**(派发器宽限后不会重投):无订阅者时不得
-// 标记 —— 否则事件被标记已发布却从未投递,at-least-once 退化成
-// at-most-once;留在 outbox 由派发器重投。崩溃在标记之前 ⇒ 派发器/启动
-// 扫描按 at-least-once 重投,订阅方幂等吸收。
+// **全部受众闭环了才闭环 outbox 行**(派发器宽限后不会重投):legacy
+// 无订阅者、或持久消费者仍有 pending(#55),都不得标记 —— 否则事件被
+// 标记已发布却从未投递,at-least-once 退化成 at-most-once;留在 outbox
+// 由派发器重投。崩溃在标记之前 ⇒ 派发器/启动扫描按 at-least-once 重投,
+// 订阅方幂等吸收。
 //
 // #38:直跑路径此前把 emitRunCompleted 的返回值丢弃并无条件闭环 —— #15 只
 // 修了异步路径,直跑入口(非队列模式的 cron 触发 / 同步 webhook / 手动)
 // 在无订阅者时事件被标记已发布却从未投递,通知与自动补偿永久丢失。
 func (s *Service) finishDirectRun(taskKey, trigger string, run *model.SyncRun, err error) {
 	delivered := s.emitRunCompleted(taskKey, trigger, run, err)
-	if delivered && run != nil {
+	durableAudience, durableTerminal := 0, true
+	if run != nil {
+		durableAudience, durableTerminal = s.DispatchDurableOnRun(s.bgCtx, run.ID, RunEvent{
+			TaskKey: taskKey, Run: run, Trigger: trigger, Err: err, At: time.Now(),
+		})
+	}
+	// 全部受众闭环了才发布:legacy 已投,或持久消费者有受众且全部终态。
+	// 两者皆空 ⇒ 不发布(留待订阅者注册,#38 契约不变)。
+	if run != nil && durableTerminal && (delivered || durableAudience > 0) {
 		s.markOutboxPublishedByRun(run.ID)
 	}
 	observeRunMetrics(run)

@@ -45,6 +45,8 @@ const (
 	jobBusyBackoff = 30 * time.Second
 	// jobFinishedRetention 已完成作业的保留期。
 	jobFinishedRetention = 7 * 24 * time.Hour
+	// jobAttemptRetention 尝试历史的保留期(比作业本体长,审计窗口)。
+	jobAttemptRetention = 30 * 24 * time.Hour
 )
 
 // durableQueueOn 是否启用持久化执行队列。
@@ -143,7 +145,13 @@ func (s *Service) dispatchOnce() {
 //
 // panic 安全:GoSafe  recover 后作业停留在 claimed,lease 过期由 reaper
 // 接管重试(attempt+1)——宁可慢,不可丢。
+//
+// 尝试历史(#55):认领成功即记 Start(running),每条出口都收尾
+// Finish(终态)—— 唯一漏收是 worker 崩溃,由 reaper CloseUnfinished 补收。
 func (s *Service) executeJob(job model.ExecutionJob) {
+	// attempt_no = 接管计数 + 退避计数 + 1(认领时点快照,见 model.ExecutionAttempt 注)。
+	attemptNo := int(job.Attempt) + job.DeferCount + 1
+	s.startAttempt(job.ID, attemptNo)
 	s.wg.Add(1)
 	async.GoSafe(func() {
 		defer s.wg.Done()
@@ -156,25 +164,28 @@ func (s *Service) executeJob(job model.ExecutionJob) {
 			if rerr := s.jobs.Reschedule(s.bgCtx, job.ID, s.instanceID, job.LeaseVersion, jobBusyBackoff); rerr != nil {
 				if oekiterrors.Is(rerr, repository.ErrLeaseLost) {
 					logx.Warn("job: 退避重排时已失锁(作业已被其它实例接管),本实例停手", "id", job.ID)
+					s.finishAttempt(job.ID, attemptNo, model.AttemptLost, "reschedule lost lease: job reclaimed by another instance")
 					return
 				}
 				logx.Error("job: 退避重排失败", "id", job.ID, "error", rerr)
+				return
 			}
+			s.finishAttempt(job.ID, attemptNo, model.AttemptDeferred, "execution slot busy: rescheduled with backoff")
 			return
 		}
 
 		task, terr := s.tasks.FindTaskByKey(job.TaskKey)
 		if terr != nil || task == nil {
-			s.failJobAndRelease(job, release, ErrTaskNotFound)
+			s.failJobAndRelease(job, release, ErrTaskNotFound, attemptNo)
 			return
 		}
 		if !task.Enabled {
-			s.failJobAndRelease(job, release, ErrTaskDisabled)
+			s.failJobAndRelease(job, release, ErrTaskDisabled, attemptNo)
 			return
 		}
 		// rebuild 语义:拿到执行权之后再清工作目录(同直跑路径)。
 		if err := s.runWithRebuildPrep(job.TaskKey, job.Trigger); err != nil {
-			s.failJobAndRelease(job, release, err)
+			s.failJobAndRelease(job, release, err, attemptNo)
 			return
 		}
 
@@ -212,25 +223,57 @@ func (s *Service) executeJob(job model.ExecutionJob) {
 		if cerr := s.jobs.Complete(s.bgCtx, job.ID, s.instanceID, job.LeaseVersion, runID, execErr); cerr != nil {
 			if oekiterrors.Is(cerr, repository.ErrLeaseLost) {
 				logx.Error("job: 完成落库时已失锁(执行结果未入终态,作业已被其它实例接管重试)", "id", job.ID)
+				s.finishAttempt(job.ID, attemptNo, model.AttemptLost, "complete lost lease: job reclaimed by another instance")
 				return
 			}
+			// 落库失败(非失锁):尝试行保持 running,lease 过期由 reaper
+			// 补收 —— 与作业本身的处置一致(Complete 失败作业也会被接管重试)。
 			logx.Error("job: 完成落库失败", "id", job.ID, "error", cerr)
+			return
+		}
+		if execErr != nil {
+			s.finishAttempt(job.ID, attemptNo, model.AttemptFailed, execErr.Error())
+		} else {
+			s.finishAttempt(job.ID, attemptNo, model.AttemptSucceeded, "")
 		}
 	})
 }
 
+// startAttempt 记录尝试开始(失败只留痕,不阻塞执行主链路)。
+func (s *Service) startAttempt(jobID uint, attemptNo int) {
+	if s.attempts == nil {
+		return
+	}
+	if err := s.attempts.Start(s.bgCtx, jobID, attemptNo, s.instanceID); err != nil {
+		logx.Warn("job: 尝试记录写入失败", "job_id", jobID, "attempt", attemptNo, "error", err)
+	}
+}
+
+// finishAttempt 收尾一次尝试(失败只留痕,不阻塞执行主链路)。
+func (s *Service) finishAttempt(jobID uint, attemptNo int, result, note string) {
+	if s.attempts == nil {
+		return
+	}
+	if err := s.attempts.Finish(s.bgCtx, jobID, attemptNo, result, note); err != nil {
+		logx.Warn("job: 尝试收尾写入失败", "job_id", jobID, "attempt", attemptNo, "result", result, "error", err)
+	}
+}
+
 // failJobAndRelease 执行前失败(任务不存在/被禁用/准备工作失败):
 // 不放行执行权后直接失败终态 —— 这类失败重试无意义,重放会被毒丸拦。
-func (s *Service) failJobAndRelease(job model.ExecutionJob, release func(), cause error) {
+func (s *Service) failJobAndRelease(job model.ExecutionJob, release func(), cause error, attemptNo int) {
 	release()
 	logx.Warn("job: 执行前失败,作业判失败", "id", job.ID, "task", job.TaskKey, "error", cause)
 	if cerr := s.jobs.Complete(s.bgCtx, job.ID, s.instanceID, job.LeaseVersion, 0, cause); cerr != nil {
 		if oekiterrors.Is(cerr, repository.ErrLeaseLost) {
 			logx.Warn("job: 失败落库时已失锁(作业已被其它实例接管重试)", "id", job.ID)
+			s.finishAttempt(job.ID, attemptNo, model.AttemptLost, "pre-exec complete lost lease: "+cause.Error())
 			return
 		}
 		logx.Error("job: 失败落库失败", "id", job.ID, "error", cerr)
+		return
 	}
+	s.finishAttempt(job.ID, attemptNo, model.AttemptFailed, cause.Error())
 }
 
 // renewLeaseLoop 执行中周期续租,直到 stop 关闭或实例退出;
@@ -286,19 +329,41 @@ func (s *Service) reaperJobLoop() {
 // reapExpiredJobs claimed 且 lease 过期 ⇒ 放回 pending(attempt+1,其它实例
 // 可接管);attempt 超限 ⇒ 判 failed 毒丸。对应评审验收:
 // 「Worker 执行时被 K8s 驱逐 ⇒ Lease 到期后可安全接管」。
+// 尝试历史补收(#55):被接管/毒丸作业上停在 running 的尝试行补终态
+// (lost/poisoned)—— worker 侧已真实收尾的行不受影响。
 func (s *Service) reapExpiredJobs() {
 	if s.jobs == nil {
 		return
 	}
-	requeued, poisoned, err := s.jobs.RequeueExpired(s.bgCtx, time.Now())
+	requeued, poisoned, expiredIDs, poisonedIDs, err := s.jobs.RequeueExpired(s.bgCtx, time.Now())
 	if err != nil {
 		logx.Error("job: 接管过期作业失败", "error", err)
 		return
 	}
 	if requeued > 0 || poisoned > 0 {
 		logx.Info("job: 接管过期作业", "requeued", requeued, "poisoned", poisoned)
+		if s.attempts != nil {
+			if aerr := s.attempts.CloseUnfinished(s.bgCtx, expiredIDs, poisonedIDs); aerr != nil {
+				logx.Warn("job: 悬挂尝试补收失败", "error", aerr)
+			}
+		}
 	}
 	if _, err := s.jobs.CleanupFinished(context.Background(), jobFinishedRetention); err != nil {
 		logx.Warn("job: 清理已完成作业失败", "error", err)
 	}
+	// 尝试历史保留期独立于作业本体(默认 30 天,审计窗口更长)。
+	if s.attempts != nil {
+		if _, err := s.attempts.CleanupOlderThan(context.Background(), jobAttemptRetention); err != nil {
+			logx.Warn("job: 清理尝试历史失败", "error", err)
+		}
+	}
+}
+
+// ListJobAttempts 任一作业的完整尝试历史(#55 验收:attempt_no / worker /
+// 起止 / 结果)。运行记录(sync_runs)表达业务结果,本 API 表达执行历史。
+func (s *Service) ListJobAttempts(ctx context.Context, jobID uint) ([]model.ExecutionAttempt, error) {
+	if s.attempts == nil {
+		return nil, nil
+	}
+	return s.attempts.ListByJob(ctx, jobID)
 }

@@ -319,7 +319,9 @@ func (d *ExecutionJobRepository) releaseSlotAndCatchUp(ctx context.Context, tx *
 
 // RequeueExpired 接管过期租约(reaper):claimed 且 lease_until 已过 ⇒
 // 放回 pending(attempt+1);attempt 超限 ⇒ 判 failed(毒丸)。
-// 返回 (重放条数, 毒丸条数, 错误)。
+// 返回 (重放条数, 毒丸条数, 过期作业 ID 集合, 毒丸作业 ID 集合, 错误)。
+// ID 集合供尝试历史补收(#55):被接管/毒丸作业上停在 running 的
+// 尝试行由 CloseUnfinished 补终态(lost/poisoned)。
 //
 // **单语句条件更新,去掉「先查后改」窗口**(#37):UPDATE 自带
 // lease_until < now 的重新复核——候选选出之后、UPDATE 之前 worker 续租
@@ -327,16 +329,28 @@ func (d *ExecutionJobRepository) releaseSlotAndCatchUp(ctx context.Context, tx *
 // 认领的双属主窗口由此闭合;重排/毒丸各自 +1 纪元(lease_version),
 // 旧属主的续租/收尾立即失锁。
 //
+// ID 集合与条件 UPDATE 的一致性:本函数内的候选查询与 UPDATE 用同一
+// 「claimed + lease_until < now」判据,期间租约只会被续租(推迟过期,
+// 两边都排除)或被 Complete(终态,不再属于本函数管辖)——不会出现
+// 「被 UPDATE 接管却不在 ID 集合里」的作业。
+//
 // 毒丸作业从未执行完 ⇒ 它携带的代次未消费:判毒丸的**同一事务**里释放
 // 活动槽并补追赶作业(#36),否则执行中被合并的触发会随毒丸一起蒸发。
-func (d *ExecutionJobRepository) RequeueExpired(ctx context.Context, now time.Time) (requeued, poisoned int64, err error) {
-	// 候选只取毒丸阈值已到的作业:重排分支是单条集合更新,不需要候选;
-	// 把全部过期作业(含 error 全文)读进内存只会在大面积故障时放大 reaper
-	// 的内存开销。一切生效仍以条件 UPDATE 为准。
+func (d *ExecutionJobRepository) RequeueExpired(ctx context.Context, now time.Time) (requeued, poisoned int64, expiredIDs, poisonedIDs []uint, err error) {
+	// 候选集:全部过期作业(ID + 毒丸判定/代次善后所需字段,投影查询
+	// ——不读 error 全文,大面积故障时不放大 reaper 内存)。ID 集合供
+	// 尝试历史补收(#55);毒丸分支还要 task_key/trigger/generation。
 	var expired []model.ExecutionJob
-	if err := d.db.WithContext(ctx).Where("status = ? AND lease_until IS NOT NULL AND lease_until < ? AND attempt >= ?",
-		model.JobStatusClaimed, now, model.MaxJobAttempts).Find(&expired).Error; err != nil {
-		return 0, 0, err
+	if err := d.db.WithContext(ctx).
+		Select("id", "task_key", "trigger", "generation", "attempt").
+		Where("status = ? AND lease_until IS NOT NULL AND lease_until < ?",
+			model.JobStatusClaimed, now).
+		Find(&expired).Error; err != nil {
+		return 0, 0, nil, nil, err
+	}
+	expiredIDs = make([]uint, 0, len(expired))
+	for i := range expired {
+		expiredIDs = append(expiredIDs, expired[i].ID)
 	}
 
 	// 重排分支:单语句条件更新覆盖全部「attempt 未超限」的过期作业。
@@ -351,7 +365,7 @@ func (d *ExecutionJobRepository) RequeueExpired(ctx context.Context, now time.Ti
 			"lease_version": gorm.Expr("lease_version + 1"),
 		})
 	if res.Error != nil {
-		return 0, 0, res.Error
+		return 0, 0, nil, nil, res.Error
 	}
 	requeued = res.RowsAffected
 
@@ -384,11 +398,14 @@ func (d *ExecutionJobRepository) RequeueExpired(ctx context.Context, now time.Ti
 			job := expired[i]
 			return d.releaseSlotAndCatchUp(ctx, tx, &job)
 		}); err != nil {
-			return requeued, poisoned, err
+			return requeued, poisoned, expiredIDs, poisonedIDs, err
+		}
+		if hit == 1 {
+			poisonedIDs = append(poisonedIDs, expired[i].ID)
 		}
 		poisoned += hit
 	}
-	return requeued, poisoned, nil
+	return requeued, poisoned, expiredIDs, poisonedIDs, nil
 }
 
 // CleanupFinished 清理已完成且超过保留期的作业。
