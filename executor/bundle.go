@@ -113,14 +113,16 @@ func (e *Executor) expandBundleRefs(ctx context.Context, repoDir string, task *m
 
 // rotateBundles 每任务保留最近 keep 份,按文件名时间戳排序删除旧的。
 // 借鉴 gickup tar keep N:防冷备目录无限膨胀。
-func rotateBundles(backupDir, taskKey string, keep int) (removed int, err error) {
+// protectedBefore 非 nil(#59 保留期锁定):晚于该时刻的文件不可删,
+// 计入 protected 返回值供调用方留痕审计 —— 轮转也不得越过保留期。
+func rotateBundles(backupDir, taskKey string, keep int, protectedBefore *time.Time) (removed, protected int, err error) {
 	if keep <= 0 {
-		return 0, nil
+		return 0, 0, nil
 	}
 	prefix := strutil.SanitizeFileToken(taskKey) + "-"
 	entries, rerr := os.ReadDir(backupDir)
 	if rerr != nil {
-		return 0, rerr
+		return 0, 0, rerr
 	}
 	var names []string
 	for _, e := range entries {
@@ -135,12 +137,20 @@ func rotateBundles(backupDir, taskKey string, keep int) (removed int, err error)
 	}
 	// 文件名含时间戳 yyyyMMdd-HHmmss,字典序即时间序
 	if len(names) <= keep {
-		return 0, nil
+		return 0, 0, nil
 	}
 	// 升序:最早在前(文件名含时间戳,字典序即时间序)
 	sort.Strings(names)
 	var failures []string
 	for _, name := range names[:len(names)-keep] {
+		// 保留期锁定(#59):窗口内文件跳过轮转,不消耗 keep 名额语义
+		// ——宁可超 keep,不可破保留期。
+		if protectedBefore != nil {
+			if fi, serr := os.Stat(filepath.Join(backupDir, name)); serr == nil && fi.ModTime().After(*protectedBefore) {
+				protected++
+				continue
+			}
+		}
 		if rerr := os.Remove(filepath.Join(backupDir, name)); rerr != nil {
 			// 删除失败**不计数也不沉默**:否则"轮转在生效"是假的,
 			// 冷备目录照样无限涨(而运维以为有上限)。
@@ -150,9 +160,9 @@ func rotateBundles(backupDir, taskKey string, keep int) (removed int, err error)
 		removed++
 	}
 	if len(failures) > 0 {
-		return removed, oekiterrors.New(fmt.Sprintf("轮转删除失败 %d 项:%s", len(failures), strings.Join(failures, "; ")))
+		return removed, protected, oekiterrors.New(fmt.Sprintf("轮转删除失败 %d 项:%s", len(failures), strings.Join(failures, "; ")))
 	}
-	return removed, nil
+	return removed, protected, nil
 }
 
 // recordRecoveryPoint 冷备成功后记恢复点:源 HEAD(状态锚)+ 文件名 + 大小。

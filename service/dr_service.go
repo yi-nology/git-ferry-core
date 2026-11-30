@@ -129,6 +129,13 @@ func (s *Service) BuildBackupManifest() (*executor.BackupManifest, error) {
 	for i := range m.Entries {
 		m.Entries[i].TaskKey = resolveBundleTaskKey(m.Entries[i].Name, known)
 	}
+	// 签名(#59):配置 BackupSignKey 时对清单做 HMAC-SHA256 —— 恢复侧
+	// 验签通过才放行 restore;签名密钥独立于加密密钥(泄露不互相影响)。
+	if key := s.config.Sync.BackupSignKey; key != "" {
+		if serr := m.SignManifest(key, s.instanceID); serr != nil {
+			return nil, oekiterrors.Wrap(serr, "sign manifest")
+		}
+	}
 	if _, err := executor.SaveManifest(m); err != nil {
 		return nil, err
 	}
@@ -150,7 +157,22 @@ func (s *Service) VerifyBackupManifest() (*executor.ManifestVerifyResult, error)
 			Message: "尚无冷备完整性清单(还没做过冷备):先跑一次冷备生成清单,再回来校验",
 		}, nil
 	}
-	return executor.VerifyManifest(dir)
+	res, err := executor.VerifyManifest(dir)
+	if err != nil {
+		return nil, err
+	}
+	// 签名核验(#59):Merkle 之上再验 HMAC —— 有签名验不了/验签失败都
+	// 判不通过(fail-closed);未签名清单照常 Merkle 校验,消息里注明。
+	if stored, lerr := executor.LoadManifest(dir); lerr == nil && stored.Signature != nil {
+		if verr := stored.VerifySignature(s.config.Sync.BackupSignKey); verr != nil {
+			res.OK = false
+			res.Message = "清单签名核验未通过:" + verr.Error()
+			res.SignatureVerified = false
+			return res, nil
+		}
+		res.SignatureVerified = true
+	}
+	return res, nil
 }
 
 // RPOMetric 单任务/仓库的恢复点观测。

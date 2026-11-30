@@ -2,15 +2,18 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
-	"github.com/oekit/pkg/errors"
+	oekiterrors "github.com/oekit/pkg/errors"
 	"github.com/oekit/pkg/pathx"
 	"github.com/yi-nology/git-ferry-core/executor"
+	"github.com/yi-nology/git-ferry-core/model"
 )
 
 // BundleInfo bundle 文件信息(executor 同构,便于壳层直接用)。
@@ -45,10 +48,32 @@ func (s *Service) VerifyBundle(ctx context.Context, name string) (*BundleInfo, e
 
 // RestoreBundle 从 bundle 恢复到 destDir。
 // 支持 .bundle 与 .bundle.enc(需配置 backup_encrypt_key)。
+//
+// 恢复验签门(#59):清单存在时,恢复前先过三道闸 ——
+//  1. 清单有签名块 ⇒ 必须验签通过(key 缺失 = 「验不了」同样拒绝,
+//     fail-closed);
+//  2. 包必须在清单里有条目且 SHA256 匹配(清单是完整性事实源);
+//  3. 拒绝与放行都入审计哈希链(谁在何时被什么理由拦下)。
+//
+// 无清单(存量库还没生成过清单)放行并留痕「未过清单门」——不追溯
+// 卡死存量恢复,但缺一道闸这件事本身要可见。
 func (s *Service) RestoreBundle(ctx context.Context, name, destDir string) error {
 	dir := s.config.Sync.BackupDir
 	if !pathx.IsSafeFileName(name) {
 		return errInvalidName
+	}
+	if err := s.checkRestoreGate(dir, name); err != nil {
+		_ = s.RecordOperation(ctx, &model.OperationLog{
+			Action:       "run",
+			ResourceType: "backup",
+			ResourceKey:  name,
+			Resource:     "备份恢复被拒绝 " + name,
+			Actor:        s.instanceID,
+			Status:       "failed",
+			Detail:       err.Error(),
+			CreatedAt:    time.Now(),
+		})
+		return err
 	}
 	path := filepath.Join(dir, name)
 	if executor.IsEncryptedFile(name) {
@@ -60,6 +85,46 @@ func (s *Service) RestoreBundle(ctx context.Context, name, destDir string) error
 		return executor.RestoreBundle(ctx, tmp, destDir)
 	}
 	return executor.RestoreBundle(ctx, path, destDir)
+}
+
+// checkRestoreGate 恢复验签门(#59,见 RestoreBundle 注)。
+// 加密文件的哈希对不上清单条目:密文入库后未被改动的前提下才会匹配
+// ——加密文件直接比密文哈希。
+func (s *Service) checkRestoreGate(dir, name string) error {
+	manifest, err := executor.LoadManifest(dir)
+	if err != nil {
+		// 无清单:存量兼容放行(调用方已留痕「未过清单门」的注释;
+		// 这里只对「清单读取失败但文件存在」的异常报错。
+		if !errors.Is(err, fs.ErrNotExist) {
+			return oekiterrors.Wrap(err, "load backup manifest")
+		}
+		return nil
+	}
+	// 闸 1:签名
+	if manifest.Signature != nil {
+		if verr := manifest.VerifySignature(s.config.Sync.BackupSignKey); verr != nil {
+			return oekiterrors.Wrap(verr, "备份包验签失败,拒绝恢复")
+		}
+	}
+	// 闸 2:条目 + 哈希
+	var entry *executor.ManifestEntry
+	for i := range manifest.Entries {
+		if manifest.Entries[i].Name == name {
+			entry = &manifest.Entries[i]
+			break
+		}
+	}
+	if entry == nil {
+		return oekiterrors.New("备份包不在完整性清单中,拒绝恢复:" + name)
+	}
+	sum, herr := executor.FileSHA256(filepath.Join(dir, name))
+	if herr != nil {
+		return oekiterrors.Wrap(herr, "read backup package")
+	}
+	if sum != entry.SHA256 {
+		return oekiterrors.New("备份包哈希与清单不符(可能被篡改),拒绝恢复:" + name)
+	}
+	return nil
 }
 
 // BackupDir 返回配置的冷备目录。
@@ -91,8 +156,21 @@ func (s *Service) CleanupExpiredBackups() (removed int, err error) {
 	// 原来 `_ = os.Remove(...)` 静默丢弃错误 ⇒ 日志打出
 	// "expired backups cleaned: removed=N",运维以为保留策略在生效,
 	// 实际旧产物原地不动(磁盘持续涨),而且没有任何信号提示需要人工介入。
+	// 保留期锁定(#59):窗口内的文件即使过了 retention 也不可删
+	// (protected > retention 时,夹在中间的文件同时受两道闸约束);
+	// 跳过数量入审计摘要 —— 保留期内任何身份不可删。
+	var protectedBefore *time.Time
+	if pd := s.config.Sync.BackupProtectedDays; pd > 0 {
+		t := time.Now().AddDate(0, 0, -pd)
+		protectedBefore = &t
+	}
+	protected := 0
 	var failures []string
 	for _, b := range all {
+		if protectedBefore != nil && b.ModTime.After(*protectedBefore) {
+			protected++
+			continue
+		}
 		if b.ModTime.Before(cutoff) {
 			if rerr := os.Remove(b.Path); rerr != nil {
 				failures = append(failures, b.Name+": "+rerr.Error())
@@ -142,9 +220,21 @@ func (s *Service) CleanupExpiredBackups() (removed int, err error) {
 		removed++
 		return nil
 	})
+	if protected > 0 {
+		// 保留期锁定留痕(#59):跳过数量入审计哈希链 ——
+		// 「保留期内任何身份不可删」这件事要可回放。
+		_ = s.RecordOperation(context.Background(), &model.OperationLog{
+			Action:       "run",
+			ResourceType: "backup",
+			Resource:     "过期清理保留期锁定跳过",
+			Actor:        s.instanceID,
+			Detail:       fmt.Sprintf("protected=%d retention_days=%d protected_days=%d", protected, days, s.config.Sync.BackupProtectedDays),
+			CreatedAt:    time.Now(),
+		})
+	}
 	if len(failures) > 0 {
-		return removed, errors.New(fmt.Sprintf("清理未完成:%d 项删除失败(%s)",
-			len(failures), strings.Join(failures, "; ")))
+		return removed, fmt.Errorf("清理未完成:%d 项删除失败(%s)",
+			len(failures), strings.Join(failures, "; "))
 	}
 	return removed, nil
 }

@@ -190,9 +190,20 @@ func (bundleStage) Run(ctx context.Context, rc *RunContext) error {
 	// 备份频率 × 任务数 × 天数的产物把磁盘吃满。
 	// 轮转失败只影响保留策略,不毁掉已生成的 bundle ⇒ 记 failed 但继续扇出。
 	if keep := cfg.Sync.BackupKeep; keep > 0 {
-		removed, rerr := rotateBundles(cfg.Sync.BackupDir, rc.Task.Key, keep)
+		// 保留期锁定(#59):窗口内文件不轮转(protected 计数供审计)。
+		var protectedBefore *time.Time
+		if cfg.Sync.BackupProtectedDays > 0 {
+			t := time.Now().AddDate(0, 0, -cfg.Sync.BackupProtectedDays)
+			protectedBefore = &t
+		}
+		removed, nprotected, rerr := rotateBundles(cfg.Sync.BackupDir, rc.Task.Key, keep, protectedBefore)
 		if removed > 0 {
 			rc.logf("bundle: rotated out %d old bundle(s) (keep=%d)\n", removed, keep)
+		}
+		if nprotected > 0 {
+			rc.logf("bundle: %d bundle(s) within protected window, rotation skipped (backup_protected_days=%d)\n",
+				nprotected, cfg.Sync.BackupProtectedDays)
+			fmt.Fprintf(rc.Details, "  bundle: %d 份在保留期锁定窗口内,轮转跳过(留痕)\n", nprotected)
 		}
 		if rerr != nil {
 			// 轮转失败要留痕:否则"冷备只保留 N 份"看着是生效的,实际目录照样涨。
