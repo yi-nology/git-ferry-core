@@ -10,6 +10,10 @@ const OutboxTopicRunCompleted = "run.completed"
 // 告警链路,壳层 SubscribeDrillFailures 消费转 octopus。
 const OutboxTopicDrillFailed = "dr.drill_failed"
 
+// OutboxTopicRPOViolated 「RPO 违约」事件主题(#76):备份时效超标进告警
+// 链路,壳层 SubscribeRPORViolations 消费转通知渠道。
+const OutboxTopicRPOViolated = "dr.rpo_violated"
+
 // OutboxEvent 事务外发盒(outbox)事件:与业务写入同一事务落库,
 // 由后台派发器在提交后投递 —— 保证「运行记录落库」与「通知可恢复」
 // 之间的持久性,修掉「落库后、回调前崩溃 ⇒ 通知与自动补偿丢失」(P1)。

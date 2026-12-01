@@ -367,3 +367,12 @@ func (s *Service) ListJobAttempts(ctx context.Context, jobID uint) ([]model.Exec
 	}
 	return s.attempts.ListByJob(ctx, jobID)
 }
+
+// ListRunAttempts 按 run 反查尝试历史(#77):壳层只有 run 维度,
+// 经 execution_jobs.run_id 两跳定位。直跑/毒丸路径返回空集(见 repo 注)。
+func (s *Service) ListRunAttempts(ctx context.Context, runID uint) ([]model.ExecutionAttempt, error) {
+	if s.attempts == nil {
+		return nil, nil
+	}
+	return s.attempts.ListByRun(ctx, runID)
+}

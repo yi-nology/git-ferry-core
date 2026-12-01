@@ -162,3 +162,30 @@ func TestExecutionAttempt_CleanupOlderThan(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, rows, 1)
 }
+
+// TestExecutionAttempt_ListByRun 按 run 反查(#77):两跳 JOIN;run=0 或无 job 返回空集。
+func TestExecutionAttempt_ListByRun(t *testing.T) {
+	d := setupAttemptTestDB(t)
+	// 该测试库没有 execution_jobs 表:补建并造一条 job(run_id=9) + 两行尝试
+	require.NoError(t, d.db.Exec(`CREATE TABLE execution_jobs (id INTEGER PRIMARY KEY, run_id INTEGER)`).Error)
+	require.NoError(t, d.db.Exec(`INSERT INTO execution_jobs (id, run_id) VALUES (42, 9)`).Error)
+	require.NoError(t, d.Start(context.Background(), 42, 1, "worker-a"))
+	require.NoError(t, d.Finish(context.Background(), 42, 1, model.AttemptSucceeded, ""))
+	require.NoError(t, d.Start(context.Background(), 42, 2, "worker-b"))
+	require.NoError(t, d.Finish(context.Background(), 42, 2, model.AttemptLost, "reclaimed"))
+
+	rows, err := d.ListByRun(context.Background(), 9)
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	assert.Equal(t, 1, rows[0].AttemptNo)
+	assert.Equal(t, "worker-a", rows[0].WorkerID)
+	assert.Equal(t, model.AttemptSucceeded, rows[0].Result)
+	assert.Equal(t, model.AttemptLost, rows[1].Result)
+
+	empty, err := d.ListByRun(context.Background(), 0)
+	require.NoError(t, err)
+	assert.Empty(t, empty, "run=0 必须空集")
+	empty, err = d.ListByRun(context.Background(), 999)
+	require.NoError(t, err)
+	assert.Empty(t, empty, "无 job 的 run 空集")
+}

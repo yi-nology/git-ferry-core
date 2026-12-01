@@ -110,6 +110,22 @@ func (d *ExecutionAttemptRepository) ListByJob(ctx context.Context, jobID uint) 
 	return rows, err
 }
 
+// ListByRun 按 run 反查尝试历史(#77):经 execution_jobs.run_id 两跳定位
+// 该 run 的全部尝试行。直跑(非队列)路径无 job ⇒ 空集;毒丸路径
+// RunID 为空 ⇒ 同样查不到(已知边界,调用方按「无队列执行记录」呈现)。
+func (d *ExecutionAttemptRepository) ListByRun(ctx context.Context, runID uint) ([]model.ExecutionAttempt, error) {
+	if runID == 0 {
+		return nil, nil
+	}
+	var rows []model.ExecutionAttempt
+	err := d.db.WithContext(ctx).
+		Joins("JOIN execution_jobs j ON j.id = execution_attempts.job_id").
+		Where("j.run_id = ?", runID).
+		Order("execution_attempts.attempt_no").
+		Find(&rows).Error
+	return rows, err
+}
+
 // CleanupOlderThan 清理超过保留期的尝试历史(作业本体 7 天后清理,
 // 尝试历史保留更久供审计,默认由调用方给 30 天)。
 func (d *ExecutionAttemptRepository) CleanupOlderThan(ctx context.Context, olderThan time.Duration) (int64, error) {

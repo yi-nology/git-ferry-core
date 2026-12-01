@@ -127,6 +127,11 @@ func (s *Service) deliverOutboxEvent(ev model.OutboxEvent) (publishable bool, er
 		d, a := s.deliverDrillFailureEvent(ev)
 		return d || a, nil
 	}
+	// RPO 违约告警(#76):同构。
+	if ev.Topic == model.OutboxTopicRPOViolated {
+		d, a := s.deliverRPOViolationEvent(ev)
+		return d || a, nil
+	}
 	subs := s.snapshotRunSubs()
 	// 持久消费者投递(与 legacy 并行,互不阻塞):重投不带 run 快照,
 	// 状态以库为准 —— 与 legacy 重投契约一致。
