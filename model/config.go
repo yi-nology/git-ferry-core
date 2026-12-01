@@ -132,6 +132,12 @@ type SyncConfig struct {
 	// 0 = 不锁定(轮转/清理按原语义)。与 LegalHold(全量冻结)互补:
 	// LegalHold 是全停,本项是时间窗。
 	BackupProtectedDays int `yaml:"backup_protected_days" env:"GIT_SYNC_BACKUP_PROTECTED_DAYS"`
+	// BackupRequireManifest 恢复门 fail-closed(TD-1,#78):开启后清单缺失
+	// 直接拒绝恢复 —— 关闭时「删清单再换包」可一次绕过验签+完整性两道闸。
+	// 默认 false(存量兼容):升级路径 = 先 BuildBackupManifest 全量生成清单
+	// 再开开关;下一破坏性版本默认值翻转。清单存在时无论开关如何都走
+	// 签名+哈希闸(开关只管「缺清单」这一态)。
+	BackupRequireManifest bool `yaml:"backup_require_manifest" env:"GIT_SYNC_BACKUP_REQUIRE_MANIFEST"`
 	// DrillCron 全局 DR 演练计划(#58):cron 表达式,到点自动演练备份目录
 	// 全部 bundle 并落哈希链历史;演练失败进告警链路(outbox dr.drill_failed)。
 	// 空 = 不配置全局计划(任务级计划经 UpsertDrillSchedule 管理)。

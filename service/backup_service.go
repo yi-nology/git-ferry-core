@@ -90,13 +90,21 @@ func (s *Service) RestoreBundle(ctx context.Context, name, destDir string) error
 // checkRestoreGate 恢复验签门(#59,见 RestoreBundle 注)。
 // 加密文件的哈希对不上清单条目:密文入库后未被改动的前提下才会匹配
 // ——加密文件直接比密文哈希。
+//
+// TD-1(#78):清单缺失的语义由 BackupRequireManifest 决定——
+// 开启 ⇒ fail-closed 拒绝(删清单再换包的绕过路径闭合);
+// 关闭 ⇒ 存量兼容放行(升级路径:先全量生成清单再开开关)。
+// 「读取失败但清单文件存在」两种取态下都报错(损坏 ≠ 缺失)。
 func (s *Service) checkRestoreGate(dir, name string) error {
 	manifest, err := executor.LoadManifest(dir)
 	if err != nil {
-		// 无清单:存量兼容放行(调用方已留痕「未过清单门」的注释;
-		// 这里只对「清单读取失败但文件存在」的异常报错。
 		if !errors.Is(err, fs.ErrNotExist) {
 			return oekiterrors.Wrap(err, "load backup manifest")
+		}
+		// 无清单
+		if s.config.Sync.BackupRequireManifest {
+			return oekiterrors.New("备份完整性清单缺失,BackupRequireManifest 已开启,拒绝恢复" +
+				":先执行清单生成(BuildBackupManifest)后再恢复")
 		}
 		return nil
 	}

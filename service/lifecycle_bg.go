@@ -18,7 +18,10 @@ import (
 func (s *Service) startLifecycleJobs() {
 	interval := s.config.Sync.AutoDiscoverIntervalMinutes
 	retention := s.config.Sync.BackupRetentionDays
-	if interval <= 0 && retention <= 0 {
+	// RPO 告警(#76)也挂本循环:只配了 backup_dir 的部署同样要有周期面
+	// (此前 interval/retention 双零直接 return,RPO 检查会死)。
+	rpoWatch := s.config.Sync.BackupDir != ""
+	if interval <= 0 && retention <= 0 && !rpoWatch {
 		return
 	}
 	// 清理周期:与发现同周期,至少 30 分钟
@@ -59,6 +62,10 @@ func (s *Service) runLifecycleOnce() {
 
 	// 2) 策略评估留痕保留期清理(#60;留痕面大,随生命周期任务周期清)
 	s.CleanupPolicyEvaluations(ctx)
+
+	// 3) RPO 违约告警检查(#76):超标任务经节流写 outbox;生命周期循环
+	//    未启动(未配 backup_dir/retention)时 CheckRPOAlerts 自行短路。
+	s.CheckRPOAlerts()
 
 	// 3) 平台自动发现
 	if s.config.Sync.AutoDiscoverIntervalMinutes <= 0 {

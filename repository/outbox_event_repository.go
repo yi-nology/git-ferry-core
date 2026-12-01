@@ -72,6 +72,17 @@ func (d *OutboxEventRepository) FindIDByRun(ctx context.Context, runID uint) (ui
 	return ev.ID, nil
 }
 
+// ExistsRecentTopicTask 去重查询:同 topic+task_key 在窗口内是否已有事件
+// (RPO 告警节流用,#76——同一任务一个窗口最多告警一次;at-least-once 下
+// 两实例并发首报可能双发,窗口查询把概率压到忽略不计)。
+func (d *OutboxEventRepository) ExistsRecentTopicTask(ctx context.Context, topic, taskKey string, window time.Duration) (bool, error) {
+	var n int64
+	err := d.db.WithContext(ctx).Model(&model.OutboxEvent{}).
+		Where("topic = ? AND task_key = ? AND created_at > ?", topic, taskKey, time.Now().Add(-window)).
+		Count(&n).Error
+	return n > 0, err
+}
+
 // CleanupPublished 删除已发布且超过保留期的事件,防表无限增长。
 func (d *OutboxEventRepository) CleanupPublished(ctx context.Context, olderThan time.Duration) (int64, error) {
 	cutoff := time.Now().Add(-olderThan)
