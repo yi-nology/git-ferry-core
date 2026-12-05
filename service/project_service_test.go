@@ -196,3 +196,43 @@ func TestRepoProjectScope(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(2), total, "未指定项目时保持全量视图")
 }
+
+// MoveResource：资源只能从源项目搬出；目标必须存在且未归档。
+func TestMoveResource(t *testing.T) {
+	db := newProjectTestDB(t)
+	ctx := context.Background()
+	require.NoError(t, db.AutoMigrate(&model.SyncTask{}, &model.Repo{}))
+	svc := NewProjectService(db)
+
+	src, err := svc.CreateProject(ctx, CreateProjectInput{Key: "move-src"}, 0)
+	require.NoError(t, err)
+	dst, err := svc.CreateProject(ctx, CreateProjectInput{Key: "move-dst"}, 0)
+	require.NoError(t, err)
+	require.NoError(t, db.Create(&model.SyncTask{
+		Key: "move-task", Name: "move", ProjectID: src.ID, WebhookToken: "wt-move-1",
+	}).Error)
+	require.NoError(t, db.Create(&model.Repo{
+		Key: "move/repo", Name: "move", Platform: "github", ProjectID: src.ID,
+	}).Error)
+
+	require.NoError(t, svc.MoveResource(ctx, "task", "move-task", src.ID, dst.ID))
+	var task model.SyncTask
+	require.NoError(t, db.Where("`key` = ?", "move-task").First(&task).Error)
+	require.Equal(t, dst.ID, task.ProjectID)
+
+	require.NoError(t, svc.MoveResource(ctx, "repo", "move/repo", src.ID, dst.ID))
+
+	// 源项目不匹配：不能靠猜 key 把别人的资源搬走。
+	require.ErrorIs(t, svc.MoveResource(ctx, "task", "move-task", src.ID, dst.ID), repository.ErrNotFound)
+
+	// 目标归档：拒绝作为搬迁目标。
+	archived := model.ProjectStatusArchived
+	_, err = svc.UpdateProject(ctx, dst.ID, UpdateProjectInput{Status: &archived})
+	require.NoError(t, err)
+	require.NoError(t, db.Create(&model.SyncTask{
+		Key: "move-task-2", Name: "move2", ProjectID: src.ID, WebhookToken: "wt-move-2",
+	}).Error)
+	err = svc.MoveResource(ctx, "task", "move-task-2", src.ID, dst.ID)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "archived")
+}

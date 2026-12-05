@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/yi-nology/git-ferry-core/model"
@@ -233,6 +234,66 @@ func (s *ProjectService) DeleteGrant(ctx context.Context, id uint) error {
 		return err
 	}
 	if !ok {
+		return repository.ErrNotFound
+	}
+	return nil
+}
+
+// MoveResource 把项目内资源搬迁到另一个项目（E2 后续）。
+//
+// 只允许从 sourceProjectID 搬出：调用方可能知道资源 key 但没有源项目权限，
+// 条件里带 project_id 保证越权猜测只会返回 not found。
+// 目标项目必须存在且未归档（归档项目冻结写，不能作为搬迁目标）。
+func (s *ProjectService) MoveResource(ctx context.Context, resourceType, identifier string, sourceProjectID, targetProjectID uint) error {
+	if identifier == "" {
+		return errors.New("resource identifier is required")
+	}
+	if sourceProjectID == 0 || targetProjectID == 0 {
+		return errors.New("source/target project is required")
+	}
+	if sourceProjectID == targetProjectID {
+		return errors.New("source and target project are the same")
+	}
+	target, err := s.projects.GetByID(ctx, targetProjectID)
+	if err != nil {
+		return err
+	}
+	if target.Status == model.ProjectStatusArchived {
+		return errors.New("target project is archived")
+	}
+
+	var q *gorm.DB
+	switch resourceType {
+	case "task":
+		q = s.db.WithContext(ctx).Model(&model.SyncTask{}).
+			Where("`key` = ? AND project_id = ?", identifier, sourceProjectID)
+	case "repo":
+		q = s.db.WithContext(ctx).Model(&model.Repo{}).
+			Where("`key` = ? AND project_id = ?", identifier, sourceProjectID)
+	case "mirror_channel", "history_channel", "webhook_rule":
+		id, perr := strconv.ParseUint(identifier, 10, 64)
+		if perr != nil || id == 0 {
+			return errors.New("invalid resource id")
+		}
+		var m any
+		switch resourceType {
+		case "mirror_channel":
+			m = &model.MirrorChannel{}
+		case "history_channel":
+			m = &model.HistoryChannel{}
+		default:
+			m = &model.WebhookRule{}
+		}
+		q = s.db.WithContext(ctx).Model(m).
+			Where("id = ? AND project_id = ?", uint(id), sourceProjectID)
+	default:
+		return errors.New("unsupported resource_type")
+	}
+	res := q.Update("project_id", targetProjectID)
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
 		return repository.ErrNotFound
 	}
 	return nil

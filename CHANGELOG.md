@@ -16,6 +16,8 @@
     任务/仓库列表支持按 `project_id` 过滤。
   - `HistoryChannelDTO` 下发 `project_id`；新增 `GetHistoryTarget` / `GetMirrorTarget` /
     `GetHistoryOverride` 读取器，供壳层/MCP 工具按资源解析项目归属。
+  - `ProjectService.MoveResource`：资源搬迁（源项目条件更新 + 目标项目必须 active）；
+    `Service.GetProject` 供壳层/工具做归档写冻结检查。
 
 ### Compatibility
 
