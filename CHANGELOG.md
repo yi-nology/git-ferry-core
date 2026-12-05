@@ -19,9 +19,16 @@
   - `ProjectService.MoveResource`：资源搬迁（源项目条件更新 + 目标项目必须 active）；
     `Service.GetProject` 供壳层/工具做归档写冻结检查。
 
+- **审批职责分离（企业化 E3，migration v22）**：
+  - `force_push_approvals` 新增 `requested_by`；强推审批记录申请人。
+  - `ForcePushStore.Request` 接收申请人；执行器自动请求记为 `system:executor`。
+  - `ForcePushStore.Approve` 拒绝申请人自批（`ErrForcePushSelfApproval`），
+    已批准请求的幂等短路保持原语义。
+
 ### Compatibility
 
 - 全部为加法；未指定项目的旧调用方仍落到 default，行为不变。
+- v22 为加列迁移，存量强推审批记录 `requested_by` 为空，不追溯。
 
 ## [v0.68.0] - 2026-12-05
 

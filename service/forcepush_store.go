@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -10,6 +11,9 @@ import (
 	"github.com/yi-nology/git-ferry-core/model"
 	"github.com/yi-nology/git-ferry-core/repository"
 )
+
+// ErrForcePushSelfApproval 申请人不能批准自己的强推申请（E3 职责分离）。
+var ErrForcePushSelfApproval = errors.New("requester cannot approve their own force-push request")
 
 // ===== force-push 审批（gitea-mirror block-and-approve 模式） =====
 //
@@ -55,16 +59,17 @@ func (st *ForcePushStore) PendingCount() int {
 }
 
 // Request 追加一条 pending 审批（HTTP 端点语义：不幂等，调用方校验入参）。
-func (st *ForcePushStore) Request(taskKey, branch, reason, targetRef string) (ForcePushApproval, error) {
+func (st *ForcePushStore) Request(taskKey, branch, reason, targetRef, requestedBy string) (ForcePushApproval, error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	item := ForcePushApproval{
-		ID:        fmt.Sprintf("fp-%d", time.Now().UnixNano()),
-		TaskKey:   taskKey,
-		Branch:    branch,
-		Reason:    reason,
-		TargetRef: targetRef,
-		CreatedAt: time.Now().UTC(),
+		ID:          fmt.Sprintf("fp-%d", time.Now().UnixNano()),
+		TaskKey:     taskKey,
+		Branch:      branch,
+		Reason:      reason,
+		TargetRef:   targetRef,
+		RequestedBy: requestedBy,
+		CreatedAt:   time.Now().UTC(),
 	}
 	if err := st.repo.Create(&item); err != nil {
 		return ForcePushApproval{}, err
@@ -98,12 +103,13 @@ func (st *ForcePushStore) RequestApproval(taskKey, branch, reason, targetRef str
 		return
 	}
 	_ = st.repo.Create(&ForcePushApproval{
-		ID:        fmt.Sprintf("fp-%d", time.Now().UnixNano()),
-		TaskKey:   taskKey,
-		Branch:    branch,
-		Reason:    reason,
-		TargetRef: targetRef,
-		CreatedAt: time.Now().UTC(),
+		ID:          fmt.Sprintf("fp-%d", time.Now().UnixNano()),
+		TaskKey:     taskKey,
+		Branch:      branch,
+		Reason:      reason,
+		TargetRef:   targetRef,
+		RequestedBy: "system:executor",
+		CreatedAt:   time.Now().UTC(),
 	})
 }
 
@@ -117,6 +123,12 @@ func (st *ForcePushStore) Approve(id, actor string) (found bool, err error) {
 			return false, nil
 		}
 		return false, gerr
+	}
+	if a.Approved {
+		return true, nil
+	}
+	if a.RequestedBy != "" && actor != "" && a.RequestedBy == actor {
+		return true, ErrForcePushSelfApproval
 	}
 	now := time.Now().UTC()
 	a.Approved = true

@@ -301,6 +301,11 @@ var migrations = []Migration{
 			}
 			return nil
 		}},
+	// v22 (2026-12-06, E3):force-push 审批职责分离——记录申请人。
+	{Version: 22, Name: "force push approval requested_by",
+		Apply: func(tx *gorm.DB) error {
+			return tx.AutoMigrate(&ForcePushApproval{})
+		}},
 }
 
 // hotPathIndex 一条热路径复合索引定义。
