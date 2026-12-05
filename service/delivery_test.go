@@ -303,7 +303,7 @@ func TestDurableConsumer_DeliveryRowIDNotEventID(t *testing.T) {
 		Key: "dl-id-two", Name: "delivery-two", Enabled: true,
 		WebhookToken:  "wh-dl-id-two",
 		SourceRepoKey: "missing/src", TargetRepoKey: "missing/tgt",
-		SourceBranch:  "main", TargetBranch: "main",
+		SourceBranch: "main", TargetBranch: "main",
 	}))
 
 	cancelA := svc.SubscribeRunsDurable("notify:a", func(RunEvent) error { return nil })
