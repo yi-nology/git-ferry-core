@@ -60,13 +60,18 @@ func (s *Service) CheckRPOAlerts() {
 // emitRPOViolation 落一条 RPO 违约告警事件(payload 与 DrillFailure 同形,
 // 订阅方按 errors 前缀区分告警级别)。
 func (s *Service) emitRPOViolation(m *RPOMetric) {
+	lastBackup := ""
+	if !m.NoRecoveryPoint {
+		lastBackup = m.LastBackupAt.UTC().Format(time.RFC3339)
+	}
 	payload, _ := json.Marshal(map[string]any{
-		"task_key":    m.TaskKey,
-		"rpo_seconds": m.RPOSeconds,
-		"rpo_human":   m.RPOHuman,
-		"max_seconds": rpoWindowSeconds,
-		"last_backup": m.LastBackupAt.UTC().Format(time.RFC3339),
-		"checked_at":  time.Now().UTC().Format(time.RFC3339),
+		"task_key":          m.TaskKey,
+		"rpo_seconds":       m.RPOSeconds,
+		"rpo_human":         m.RPOHuman,
+		"max_seconds":       rpoWindowSeconds,
+		"last_backup":       lastBackup,
+		"no_recovery_point": m.NoRecoveryPoint,
+		"checked_at":        time.Now().UTC().Format(time.RFC3339),
 	})
 	ev := &model.OutboxEvent{
 		Topic:   model.OutboxTopicRPOViolated,
@@ -86,12 +91,13 @@ func (s *Service) emitRPOViolation(m *RPOMetric) {
 
 // RPOViolation 一次 RPO 违约(已从 outbox payload 解析)。
 type RPOViolation struct {
-	TaskKey    string    `json:"task_key"`
-	RPOSeconds int64     `json:"rpo_seconds"`
-	RPOHuman   string    `json:"rpo_human"`
-	MaxSeconds int64     `json:"max_seconds"`
-	LastBackup string    `json:"last_backup"`
-	At         time.Time `json:"checked_at"`
+	TaskKey         string    `json:"task_key"`
+	RPOSeconds      int64     `json:"rpo_seconds"`
+	RPOHuman        string    `json:"rpo_human"`
+	MaxSeconds      int64     `json:"max_seconds"`
+	LastBackup      string    `json:"last_backup"`
+	NoRecoveryPoint bool      `json:"no_recovery_point"`
+	At              time.Time `json:"checked_at"`
 }
 
 type rpoViolationSubscriber struct {

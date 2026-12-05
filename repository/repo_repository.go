@@ -211,8 +211,10 @@ type RepoFilter struct {
 	Search   string // search by name or clone_url (LIKE)
 	Platform string // exact match on platform
 	Status   string // exact match on status
-	SortBy   string // column to sort by (default: created_at)
-	OrderBy  string // sort direction: asc or desc (default: desc)
+	// ProjectID 非 0 时只返回归属该项目的仓库（E2 项目作用域）。
+	ProjectID uint
+	SortBy    string // column to sort by (default: created_at)
+	OrderBy   string // sort direction: asc or desc (default: desc)
 }
 
 // allowedRepoSortColumns 是允许用于排序的列白名单。
@@ -247,6 +249,9 @@ func (d *RepoRepository) ListWithFilter(ctx context.Context, page Pagination, fi
 	}
 	if filter.Status != "" {
 		query = query.Where("status = ?", filter.Status)
+	}
+	if filter.ProjectID != 0 {
+		query = query.Where("project_id = ?", filter.ProjectID)
 	}
 
 	// Count total matching records

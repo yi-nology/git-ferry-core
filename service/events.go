@@ -133,10 +133,23 @@ func (s *Service) deliverOutboxEvent(ev model.OutboxEvent) (publishable bool, er
 		return d || a, nil
 	}
 	subs := s.snapshotRunSubs()
-	// 持久消费者投递(与 legacy 并行,互不阻塞):重投不带 run 快照,
-	// 状态以库为准 —— 与 legacy 重投契约一致。
+	// run 快照对两路受众同等重要:持久消费者重投也必须带
+	// status/run_id/error —— 否则崩溃恢复后的通知没有完成态(P0)。
+	// 先按 RunID 从库恢复;run 过保留期被清理时,用 outbox 行持久化的
+	// 冗余字段构造最小快照兜底。
+	run, gerr := s.tasks.runRepository.FindRunSummary(context.Background(), ev.TaskKey, ev.RunID)
+	if gerr != nil && !errors.Is(gerr, repository.ErrNotFound) {
+		// 查询失败(DB 瞬断/超时):本轮不投递,事件保留下一轮 ——
+		// 不拿空快照发通知。
+		return false, gerr
+	}
+	payloadRun := run
+	if payloadRun == nil {
+		payloadRun = runSnapshotFromOutbox(ev)
+	}
+	// 持久消费者投递(与 legacy 并行,互不阻塞):payload 带完整快照。
 	audience, durableTerminal, derr := s.deliverDurableOnEvent(context.Background(), ev,
-		RunEvent{TaskKey: ev.TaskKey, Trigger: ev.Trigger})
+		RunEvent{TaskKey: ev.TaskKey, Run: payloadRun, Trigger: ev.Trigger, At: time.Now()})
 	if derr != nil {
 		// 确认行操作失败:本轮按「不可发布」处理,事件保留重试。
 		logx.Warn("outbox: consumer 投递失败,事件保留待下轮", "event_id", ev.ID, "error", derr)
@@ -148,22 +161,35 @@ func (s *Service) deliverOutboxEvent(ev model.OutboxEvent) (publishable bool, er
 		}
 		return durableTerminal, nil // 仅持久消费者:由其终态决定
 	}
-	run, gerr := s.tasks.runRepository.FindRunSummary(context.Background(), ev.TaskKey, ev.RunID)
-	if gerr != nil {
-		if errors.Is(gerr, repository.ErrNotFound) {
-			// run 记录已被清理(保留期) ⇒ legacy 侧失去意义,按已闭环处理;
-			// 持久消费者侧不受影响,仍由其终态决定发布。
-			logx.Warn("outbox: 重投时 run 记录不存在,legacy 跳过并闭环", "run_id", ev.RunID, "task", ev.TaskKey)
-			return durableTerminal, nil
-		}
-		return false, gerr
-	}
 	if run == nil {
-		logx.Warn("outbox: 重投时 run 记录为空,legacy 跳过并闭环", "run_id", ev.RunID, "task", ev.TaskKey)
+		// legacy 侧原契约:run 记录不在库 ⇒ 视为失去意义(不重复告警);
+		// 持久消费者已用事件快照投递。
+		logx.Warn("outbox: 重投时 run 记录不存在,legacy 跳过并闭环", "run_id", ev.RunID, "task", ev.TaskKey)
 		return durableTerminal, nil
 	}
 	s.dispatchRunEvent(subs, RunEvent{TaskKey: ev.TaskKey, Run: run, Trigger: ev.Trigger, At: time.Now()})
 	return durableTerminal, nil
+}
+
+// runSnapshotFromOutbox 用 outbox 行持久化的冗余字段构造最小 run 快照。
+// run 记录过保留期被清理后,重投仍需带 run_id/status/error —— 否则壳层
+// 通知会以空状态发出(P0)。ErrorMessage 从 payload 解出。
+func runSnapshotFromOutbox(ev model.OutboxEvent) *model.SyncRun {
+	run := &model.SyncRun{
+		ID:            ev.RunID,
+		TaskKey:       ev.TaskKey,
+		TriggerSource: ev.Trigger,
+		Status:        ev.Status,
+	}
+	if ev.Payload != "" {
+		var p struct {
+			ErrorMessage string `json:"error_message"`
+		}
+		if err := json.Unmarshal([]byte(ev.Payload), &p); err == nil {
+			run.ErrorMessage = p.ErrorMessage
+		}
+	}
+	return run
 }
 
 // publishDueOutbox 派发「已过宽限期仍未标记已发布」的 outbox 事件,

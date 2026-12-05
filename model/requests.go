@@ -1,6 +1,7 @@
 package model
 
 type CreateRepoRequest struct {
+	ProjectID  uint   `json:"project_id"`
 	Name       string `json:"name"`
 	RemoteURL  string `json:"remoteUrl"`
 	PlatformID uint   `json:"platformId"`

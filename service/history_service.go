@@ -116,6 +116,7 @@ func jsonString(v any) string {
 
 // HistoryChannelInput 通道的创建/更新入参。
 type HistoryChannelInput struct {
+	ProjectID uint `json:"project_id"`
 	// Name 通道名(唯一)。
 	Name string `json:"name"`
 	//
@@ -168,10 +169,14 @@ type HistoryChannelInput struct {
 // HistoryChannelDTO 是通道的响应视图。
 type HistoryChannelDTO struct {
 	ID        uint   `json:"id"`
+	ProjectID uint   `json:"project_id"`
 	Name      string `json:"name"`
 	Enabled   bool   `json:"enabled"`
-	CreatedAt string `json:"created_at"`
-	UpdatedAt string `json:"updated_at"`
+	// SourceRepoKey / TargetRepoKey 两侧仓库 key（项目交叉引用校验用）。
+	SourceRepoKey string `json:"source_repo_key,omitempty"`
+	TargetRepoKey string `json:"target_repo_key,omitempty"`
+	CreatedAt     string `json:"created_at"`
+	UpdatedAt     string `json:"updated_at"`
 	// Targets 推送目标(顺序 = 优先级:先留底后发布)。
 	Targets []*HistoryTargetDTO `json:"targets,omitempty"`
 }
@@ -291,11 +296,14 @@ type HistoryRollbackDTO struct {
 // toDTO 把通道转成响应视图。
 func toDTO(ch *model.HistoryChannel) *HistoryChannelDTO {
 	return &HistoryChannelDTO{
-		ID:        ch.ID,
-		Name:      ch.Name,
-		Enabled:   ch.Enabled,
-		CreatedAt: ch.CreatedAt.Format("2006-01-02 15:04:05"),
-		UpdatedAt: ch.UpdatedAt.Format("2006-01-02 15:04:05"),
+		ID:            ch.ID,
+		ProjectID:     ch.ProjectID,
+		Name:          ch.Name,
+		Enabled:       ch.Enabled,
+		SourceRepoKey: ch.SourceRepoKey,
+		TargetRepoKey: ch.TargetRepoKey,
+		CreatedAt:     ch.CreatedAt.Format("2006-01-02 15:04:05"),
+		UpdatedAt:     ch.UpdatedAt.Format("2006-01-02 15:04:05"),
 	}
 }
 
@@ -372,6 +380,11 @@ func (s *Service) UpdateHistoryChannel(ctx context.Context, id uint, in HistoryC
 // GetHistoryChannel 取历史同步通道详情。
 func (s *Service) GetHistoryChannel(ctx context.Context, id uint) (*HistoryChannelDTO, error) {
 	return s.history.GetHistoryChannel(ctx, id)
+}
+
+// GetHistoryTarget 按 ID 取推送目标（项目鉴权需要先拿到 channel id）。
+func (s *Service) GetHistoryTarget(ctx context.Context, id uint) (*model.HistoryTarget, error) {
+	return s.history.GetHistoryTarget(id)
 }
 
 // DeleteHistoryChannel 删除历史同步通道。

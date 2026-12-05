@@ -253,10 +253,11 @@ type MirrorScrubRuleInput struct {
 }
 
 type CreateMirrorChannelInput struct {
-	Name    string              `json:"name"`
-	Mode    string              `json:"mode"`
-	RepoKey string              `json:"repoKey"`
-	Targets []MirrorTargetInput `json:"targets"`
+	ProjectID uint                `json:"project_id"`
+	Name      string              `json:"name"`
+	Mode      string              `json:"mode"`
+	RepoKey   string              `json:"repoKey"`
+	Targets   []MirrorTargetInput `json:"targets"`
 	// ScrubRules 痕迹清理规则:发布前把内容里的内网痕迹清掉。
 	//
 	// 身份改写只管 module path;内网 registry / 部署代号 / 令牌
@@ -341,10 +342,15 @@ func (m *MirrorService) CreateMirrorChannel(ctx context.Context, in CreateMirror
 		}
 	}
 
+	projectID := in.ProjectID
+	if projectID == 0 {
+		projectID = model.DefaultProjectID
+	}
 	ch := &model.MirrorChannel{
-		Name:    in.Name,
-		Mode:    in.Mode,
-		RepoKey: in.RepoKey,
+		ProjectID: projectID,
+		Name:      in.Name,
+		Mode:      in.Mode,
+		RepoKey:   in.RepoKey,
 	}
 	if len(in.ScrubRules) > 0 {
 		// 规则在**创建时**就要校验(正则编不过就别落库),
@@ -498,6 +504,15 @@ func (m *MirrorService) UpdateMirrorTarget(ctx context.Context, targetID uint, i
 
 func (m *MirrorService) DeleteMirrorTarget(targetID uint) error {
 	return m.channels.DeleteTarget(targetID)
+}
+
+// GetMirrorTarget 按 ID 取推送目标(项目鉴权需要先拿到 channel id)。
+func (m *MirrorService) GetMirrorTarget(targetID uint) (*model.MirrorTarget, error) {
+	t, err := m.channels.FindTargetByID(targetID)
+	if err != nil {
+		return nil, oekiterrors.New(fmt.Sprintf("目标不存在: %d", targetID))
+	}
+	return t, nil
 }
 
 func (m *MirrorService) ListMirrorChannels(page repository.Pagination) ([]*model.MirrorChannel, int64, error) {

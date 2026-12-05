@@ -96,8 +96,9 @@ func (s *Service) snapshotDurableConsumers() []durableConsumer {
 //   - 返回 (audience, allTerminal):audience=消费者行数(含历史 pending),
 //     allTerminal=没有 pending 行(全部 succeeded/exhausted)。
 //
-// payload 是投给消费者的 RunEvent:快速路径带 run 快照;派发器重投路径
-// Run=nil(状态以库为准,与 legacy 重投契约一致)。
+// payload 是投给消费者的 RunEvent:快速路径带执行内存快照;派发器重投
+// 路径带按 RunID 从库恢复的 run 快照(run 已清理时用 outbox 冗余字段
+// 构造的最小快照)—— 两条路径都必须带完成态,不得发空通知。
 //
 // fn 缺失(消费者未注册)的 pending 行跳过:不消耗预算、不动时间,
 // 注册恢复后自动续投;长时间停滞由 DeliveryCounts 捕获。
@@ -141,7 +142,7 @@ func (s *Service) deliverDurableOnEvent(ctx context.Context, ev model.OutboxEven
 		if !claimed {
 			continue // 未到点 / 被其它实例抢先
 		}
-		s.deliverOnce(ctx, ev.ID, row.ConsumerName, row.Attempt+1, fn, payload)
+		s.deliverOnce(ctx, row.ID, ev.ID, row.ConsumerName, row.Attempt+1, fn, payload)
 		deliveredAny = true
 	}
 	// 本轮处理过的行可能已到终态:重读收口判定(行数小,代价可忽略)。
@@ -161,8 +162,9 @@ func (s *Service) deliverDurableOnEvent(ctx context.Context, ev model.OutboxEven
 }
 
 // deliverOnce 执行一次投递并写结果。attempt 为本次(claim 后)的尝试序号。
+// deliveryID 是 event_deliveries.id(结果确认的 CAS 定位),eventID 仅用于日志。
 // 回调 panic 视为投递失败(派发循环必须存活)。
-func (s *Service) deliverOnce(ctx context.Context, eventID uint, consumer string, attempt int, fn func(RunEvent) error, payload RunEvent) {
+func (s *Service) deliverOnce(ctx context.Context, deliveryID, eventID uint, consumer string, attempt int, fn func(RunEvent) error, payload RunEvent) {
 	err := func() (err error) {
 		defer func() {
 			if r := recover(); r != nil {
@@ -176,14 +178,15 @@ func (s *Service) deliverOnce(ctx context.Context, eventID uint, consumer string
 		return fn(payload)
 	}()
 	if err == nil {
-		if merr := s.deliveries.MarkResult(ctx, eventID, attempt, true, ""); merr != nil {
+		if merr := s.deliveries.MarkResult(ctx, deliveryID, attempt, true, ""); merr != nil {
 			logx.Warn("delivery: 确认落库失败(下轮可能重复投递,消费方需幂等)",
-				"event", eventID, "consumer", consumer, "error", merr)
+				"event", eventID, "delivery", deliveryID, "consumer", consumer, "error", merr)
 		}
 		return
 	}
-	if merr := s.deliveries.MarkResult(ctx, eventID, attempt, false, err.Error()); merr != nil {
-		logx.Warn("delivery: 失败结果落库失败", "event", eventID, "consumer", consumer, "error", merr)
+	if merr := s.deliveries.MarkResult(ctx, deliveryID, attempt, false, err.Error()); merr != nil {
+		logx.Warn("delivery: 失败结果落库失败",
+			"event", eventID, "delivery", deliveryID, "consumer", consumer, "error", merr)
 	}
 	if attempt >= model.MaxDeliveryAttempts {
 		logx.Error("delivery: 投递超预算,进入人工可见终态(exhausted)",

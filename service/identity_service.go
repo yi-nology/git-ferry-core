@@ -49,6 +49,7 @@ type AuthService struct {
 	roles    *repository.RoleBindingRepository
 	sessions *repository.AuthSessionRepository
 	keys     *repository.APIKeyRepository
+	groups   *repository.GroupRepository
 
 	minPasswordLen int
 	maxPasswordLen int
@@ -61,6 +62,7 @@ func NewAuthService(db *gorm.DB) *AuthService {
 		roles:    repository.NewRoleBindingRepository(db),
 		sessions: repository.NewAuthSessionRepository(db),
 		keys:     repository.NewAPIKeyRepository(db),
+		groups:   repository.NewGroupRepository(db),
 
 		minPasswordLen: 12,
 		maxPasswordLen: 128,
@@ -404,4 +406,34 @@ func (s *AuthService) EnsureExternalUser(ctx context.Context, source, issuer, su
 func (s *AuthService) FindBootstrapUser(ctx context.Context) (*model.User, error) {
 	u, err := s.users.FindBootstrapUser(ctx)
 	return u, mapUserErr(err)
+}
+
+// EffectiveAccess 聚合用户直接绑定与所属组绑定：全局角色 + 各项目最高角色（E2）。
+// 全局角色缺省 readonly（兼容 E1）；项目角色只含 project_id>0 的绑定。
+func (s *AuthService) EffectiveAccess(ctx context.Context, userID uint) (string, map[uint]string, error) {
+	groupIDs, err := s.groups.GroupIDsForUser(ctx, userID)
+	if err != nil {
+		return "", nil, err
+	}
+	bindings, err := s.roles.ListForUserAndGroups(ctx, userID, groupIDs)
+	if err != nil {
+		return "", nil, err
+	}
+	global := model.RoleReadonly
+	projects := map[uint]string{}
+	for _, b := range bindings {
+		if model.RoleRank(b.Role) == 0 {
+			continue
+		}
+		if b.ProjectID == 0 {
+			if model.RoleRank(b.Role) > model.RoleRank(global) {
+				global = b.Role
+			}
+			continue
+		}
+		if cur := projects[b.ProjectID]; model.RoleRank(b.Role) > model.RoleRank(cur) {
+			projects[b.ProjectID] = b.Role
+		}
+	}
+	return global, projects, nil
 }

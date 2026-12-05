@@ -10,6 +10,11 @@ import (
 	"gorm.io/gorm/clause"
 )
 
+// ErrDeliveryResultConflict 结果写入未命中预期行:行不存在 / 已终态 /
+// attempt 已被更新的认领推进(过期回调)。调用方据此留痕 —— 不得当作
+// 成功,否则事件可能永远停在 pending。
+var ErrDeliveryResultConflict = errors.New("event delivery result conflict: row not pending at expected attempt")
+
 // EventDeliveryRepository outbox 事件的 consumer 级投递确认(见 model.EventDelivery)。
 //
 // 重试协议(两步,CAS 单胜者):
@@ -83,6 +88,12 @@ func (d *EventDeliveryRepository) ClaimDue(ctx context.Context, id uint, now tim
 
 // MarkResult 写投递结果。success ⇒ succeeded;失败 ⇒ last_error,
 // 且本次是最后一次预算(attempt 已达 Max)⇒ exhausted。
+//
+// id 是 **event_deliveries.id**(不是 outbox_events.id)。CAS 条件 =
+// id + attempt + status=pending:
+//   - attempt 相等性拦截过期回调(上一轮 claim 的结果不得覆盖新一轮);
+//   - RowsAffected==0 返回 ErrDeliveryResultConflict —— 静默更新 0 行
+//     会让调用方误以为结果已落库,事件却永远停在 pending。
 func (d *EventDeliveryRepository) MarkResult(ctx context.Context, id uint, attempt int, success bool, errMsg string) error {
 	updates := map[string]any{"updated_at": time.Now()}
 	if success {
@@ -94,9 +105,16 @@ func (d *EventDeliveryRepository) MarkResult(ctx context.Context, id uint, attem
 			updates["status"] = model.DeliveryExhausted
 		}
 	}
-	return d.db.WithContext(ctx).Model(&model.EventDelivery{}).
-		Where("id = ? AND status = ?", id, model.DeliveryPending).
-		Updates(updates).Error
+	res := d.db.WithContext(ctx).Model(&model.EventDelivery{}).
+		Where("id = ? AND attempt = ? AND status = ?", id, attempt, model.DeliveryPending).
+		Updates(updates)
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return errors.Wrapf(ErrDeliveryResultConflict, "id=%d attempt=%d", id, attempt)
+	}
+	return nil
 }
 
 // ListByEvent 事件的全部消费者投递行。

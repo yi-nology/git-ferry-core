@@ -142,7 +142,8 @@ func TestEventDelivery_ClaimDueSingleWinner(t *testing.T) {
 }
 
 // TestEventDelivery_MarkResultTerminalOnly 成功确认只写 pending 行:
-// 终态行(succeeded)不被后续 MarkResult 复写。
+// 终态行(succeeded)不被后续 MarkResult 复写;迟到的重复确认必须显式
+// 报冲突(不能静默更新 0 行 —— 否则调用方会误以为结果已落库)。
 func TestEventDelivery_MarkResultTerminalOnly(t *testing.T) {
 	d := setupDeliveryTestDB(t)
 	ctx := context.Background()
@@ -153,11 +154,54 @@ func TestEventDelivery_MarkResultTerminalOnly(t *testing.T) {
 	_, err := d.ClaimDue(ctx, id, time.Now(), time.Second)
 	require.NoError(t, err)
 	require.NoError(t, d.MarkResult(ctx, id, 1, true, ""))
-	// 迟到的重复确认(另一实例)不得把终态打回
-	require.NoError(t, d.MarkResult(ctx, id, 1, false, "late duplicate"))
+	// 迟到的重复确认(另一实例)不得把终态打回,且必须报冲突
+	err = d.MarkResult(ctx, id, 1, false, "late duplicate")
+	require.ErrorIs(t, err, ErrDeliveryResultConflict)
 
 	rows, _ = d.ListByEvent(ctx, 3)
 	assert.Equal(t, model.DeliverySucceeded, rows[0].Status)
+}
+
+// TestEventDelivery_MarkResultAttemptCAS attempt 是结果写入 CAS 条件:
+// 过期回调(上一轮 claim)不得覆盖新一轮认领后的状态。
+func TestEventDelivery_MarkResultAttemptCAS(t *testing.T) {
+	d := setupDeliveryTestDB(t)
+	ctx := context.Background()
+	require.NoError(t, d.EnsureRows(ctx, 1, []string{"notify:x"}))
+	rows, _ := d.ListByEvent(ctx, 1)
+	id := rows[0].ID
+
+	// 两轮认领:模拟上一轮回调未归、另一实例已把 attempt 推进到 2
+	claimed, err := d.ClaimDue(ctx, id, time.Now(), 0)
+	require.NoError(t, err)
+	require.True(t, claimed)
+	claimed, err = d.ClaimDue(ctx, id, time.Now(), 0)
+	require.NoError(t, err)
+	require.True(t, claimed)
+
+	// 第 1 轮的迟到回调:必须报冲突,且不改状态
+	err = d.MarkResult(ctx, id, 1, true, "")
+	require.ErrorIs(t, err, ErrDeliveryResultConflict)
+
+	rows, _ = d.ListByEvent(ctx, 1)
+	assert.Equal(t, model.DeliveryPending, rows[0].Status)
+	assert.Equal(t, 2, rows[0].Attempt)
+
+	// 当前轮(attempt=2)可正常落结果
+	require.NoError(t, d.MarkResult(ctx, id, 2, true, ""))
+	rows, _ = d.ListByEvent(ctx, 1)
+	assert.Equal(t, model.DeliverySucceeded, rows[0].Status)
+}
+
+// TestEventDelivery_MarkResultUnknownRow 不存在的投递行必须显式报冲突:
+// 防止把 outbox event id 误当 delivery id 时「投递成功却永不确认」。
+func TestEventDelivery_MarkResultUnknownRow(t *testing.T) {
+	d := setupDeliveryTestDB(t)
+	ctx := context.Background()
+	require.NoError(t, d.EnsureRows(ctx, 1, []string{"notify:x"}))
+
+	err := d.MarkResult(ctx, 999999, 1, true, "")
+	require.ErrorIs(t, err, ErrDeliveryResultConflict)
 }
 
 // TestEventDelivery_DeliveryCounts 观测计数:pending / exhausted / stalled。
@@ -171,11 +215,10 @@ func TestEventDelivery_DeliveryCounts(t *testing.T) {
 	_, err := d.ClaimDue(ctx, rows[0].ID, time.Now(), time.Second)
 	require.NoError(t, err)
 	require.NoError(t, d.MarkResult(ctx, rows[0].ID, 1, true, ""))
-	_, err = d.ClaimDue(ctx, rows[1].ID, time.Now(), time.Second)
-	require.NoError(t, err)
 	for i := 1; i <= model.MaxDeliveryAttempts; i++ {
-		_, err := d.ClaimDue(ctx, rows[1].ID, time.Now().Add(time.Hour), time.Second)
+		claimed, err := d.ClaimDue(ctx, rows[1].ID, time.Now().Add(time.Hour), 0)
 		require.NoError(t, err)
+		require.True(t, claimed, "attempt %d 应可认领", i)
 		require.NoError(t, d.MarkResult(ctx, rows[1].ID, i, false, "down"))
 	}
 	// 事件 2 的行拨老 ⇒ stalled

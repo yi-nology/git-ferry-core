@@ -184,6 +184,11 @@ func (s *Service) applyRules(ctx context.Context, repoKey string, event *model.W
 	}
 }
 
+// FindEventByID 按 ID 取 webhook 事件（项目鉴权需要先拿到 repo key）。
+func (s *Service) FindEventByID(id uint) (*model.WebhookEvent, error) {
+	return s.webhooks.FindEventByID(id)
+}
+
 func (s *Service) RetryEvent(ctx context.Context, eventID uint) error {
 	event, err := s.webhooks.MarkEventProcessing(ctx, eventID)
 	if err != nil {

@@ -32,7 +32,7 @@ func TestForcePushStore_RoundTrip(t *testing.T) {
 	assert.False(t, st.IsForcePushApproved("t1", "main", ""))
 	assert.Equal(t, 0, st.PendingCount())
 
-	item, err := st.Request("t1", "main", "divergent", "")
+	item, err := st.Request("t1", "main", "divergent", "", "alice")
 	require.NoError(t, err)
 	require.NotEmpty(t, item.ID)
 	assert.True(t, len(item.ID) > 3 && item.ID[:3] == "fp-", "id 应为 fp- 前缀: %s", item.ID)
@@ -53,6 +53,28 @@ func TestForcePushStore_RoundTrip(t *testing.T) {
 	found, err = st.Approve("nope", "admin")
 	require.NoError(t, err)
 	assert.False(t, found)
+}
+
+// TestForcePushStore_SelfApprovalDenied 申请人不能批准自己的申请（E3 职责分离）。
+func TestForcePushStore_SelfApprovalDenied(t *testing.T) {
+	st := NewForcePushStore(repository.NewForcePushApprovalRepository(newApprovalDB(t)))
+	item, err := st.Request("t1", "main", "divergent", "sha-1", "Alice@alice")
+	require.NoError(t, err)
+
+	found, err := st.Approve(item.ID, "Alice@alice")
+	require.ErrorIs(t, err, ErrForcePushSelfApproval)
+	require.True(t, found)
+	assert.False(t, st.IsForcePushApproved("t1", "main", "sha-1"), "自批不得生效")
+
+	// 另一个人批准即可。
+	found, err = st.Approve(item.ID, "Bob@bob")
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.True(t, st.IsForcePushApproved("t1", "main", "sha-1"))
+	list := st.List()
+	require.Len(t, list, 1)
+	assert.Equal(t, "Alice@alice", list[0].RequestedBy)
+	assert.Equal(t, "Bob@bob", list[0].ApprovedBy)
 }
 
 // TestForcePushStore_ApproverInterface 审批存储即执行器默认 approver（幂等 pending）。
@@ -82,14 +104,14 @@ func TestForcePushStore_ApproverInterface(t *testing.T) {
 func TestForcePushStore_JSONContract(t *testing.T) {
 	at := time.Date(2026, 1, 2, 3, 5, 0, 0, time.UTC)
 	b, err := json.Marshal(ForcePushApproval{
-		ID: "fp-1", TaskKey: "t", Branch: "b", Reason: "r",
+		ID: "fp-1", TaskKey: "t", Branch: "b", Reason: "r", RequestedBy: "Alice@alice",
 		CreatedAt: time.Date(2026, 1, 2, 3, 4, 0, 0, time.UTC),
 		Approved:  true, ApprovedBy: "admin", ApprovedAt: &at,
 	})
 	require.NoError(t, err)
 	var m map[string]any
 	require.NoError(t, json.Unmarshal(b, &m))
-	for _, k := range []string{"id", "task_key", "branch", "reason", "created_at", "approved", "approved_by", "approved_at"} {
+	for _, k := range []string{"id", "task_key", "branch", "reason", "requested_by", "created_at", "approved", "approved_by", "approved_at"} {
 		assert.Contains(t, m, k, "缺少字段 %s", k)
 	}
 	// omitempty：未填 approved_by 不应出现

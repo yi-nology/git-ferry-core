@@ -271,6 +271,11 @@ func (d *HistoryOverrideRepository) Upsert(o *model.HistoryOverride) error {
 	return d.create(context.Background(), o)
 }
 
+// FindByID 按 ID 取裁决。
+func (d *HistoryOverrideRepository) FindByID(id uint) (*model.HistoryOverride, error) {
+	return d.getByID(context.Background(), id)
+}
+
 // FindByChannel 列出通道的全部裁决。
 func (d *HistoryOverrideRepository) FindByChannel(channelID uint) ([]*model.HistoryOverride, error) {
 	var list []*model.HistoryOverride

@@ -62,15 +62,17 @@ func (ts *TaskService) ListTasks(ctx context.Context, repoKey string, offset, li
 	return ts.taskRepository.FindAll(ctx, page)
 }
 
-// ListTasksFiltered 按仓库、最近一次执行状态与名称关键字过滤任务。
+// ListTasksFiltered 按仓库、最近一次执行状态、名称关键字与项目过滤任务。
 //
-// 三个过滤参数空串 = 该维度不过滤。
-func (ts *TaskService) ListTasksFiltered(ctx context.Context, repoKey, status, search string, offset, limit int) ([]*model.SyncTask, int64, error) {
-	if repoKey == "" && status == "" && search == "" {
+// 过滤参数为空/0 = 该维度不过滤。
+func (ts *TaskService) ListTasksFiltered(ctx context.Context, repoKey, status, search string, projectID uint, offset, limit int) ([]*model.SyncTask, int64, error) {
+	if repoKey == "" && status == "" && search == "" && projectID == 0 {
 		return ts.ListTasks(ctx, repoKey, offset, limit)
 	}
 	page := repository.DefaultPagination(offset, limit)
-	return ts.taskRepository.FindFiltered(ctx, repoKey, status, search, page)
+	return ts.taskRepository.FindWithFilter(ctx, repository.TaskFilter{
+		RepoKey: repoKey, Status: status, Search: search, ProjectID: projectID,
+	}, page)
 }
 
 // CountTasksByStatus returns task counts grouped by last_status (key "total" = overall).
@@ -107,8 +109,13 @@ func (ts *TaskService) CreateTask(ctx context.Context, req *model.CreateTaskRequ
 	} else if !validTaskKey(key) {
 		return nil, errors.New(fmt.Sprintf("invalid task key %q: only [a-zA-Z0-9-]{1,64}", key))
 	}
+	projectID := req.ProjectID
+	if projectID == 0 {
+		projectID = model.DefaultProjectID
+	}
 	task := &model.SyncTask{
 		Key:                key,
+		ProjectID:          projectID,
 		Name:               req.Name,
 		SourceRepoKey:      req.SourceRepoKey,
 		SourceBranch:       req.SourceBranch,

@@ -7,7 +7,9 @@ import (
 )
 
 type SyncTask struct {
-	ID            uint   `json:"id" gorm:"primaryKey"`
+	ID uint `json:"id" gorm:"primaryKey"`
+	// ProjectID 资源归属项目(E2)；0=未归属(迁移后应为 default=1)。
+	ProjectID     uint   `json:"project_id" gorm:"not null;default:0;index"`
 	Key           string `json:"key" gorm:"uniqueIndex;size:64;not null;default:''"`
 	Name          string `json:"name" gorm:"size:100;not null;default:''"`
 	SourceRepoKey string `json:"source_repo_key" gorm:"size:255;not null;index;default:''"`
@@ -59,6 +61,7 @@ func (SyncTask) TableName() string {
 }
 
 type CreateTaskRequest struct {
+	ProjectID uint `json:"project_id"`
 	// Key 可选:显式指定任务 key(策略回放用,保持策略文件与环境间
 	// 同一身份);空 = 生成 UUID(普通创建路径)。
 	// 非空时须为 [a-zA-Z0-9-]{1,64}(防注入怪 key)。

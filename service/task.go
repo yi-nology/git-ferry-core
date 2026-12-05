@@ -24,8 +24,8 @@ func (s *Service) ListTasks(ctx context.Context, repoKey string, offset, limit i
 // 存在的理由:CLI 的 `task +list --status` 一直在发这个过滤条件,
 // 但服务端没有对应能力 ⇒ hertz 静默忽略未知 query 参数 ⇒
 // 用户拿到全量却以为筛过了(契约漂移表现成"过滤没用")。
-func (s *Service) ListTasksFiltered(ctx context.Context, repoKey, status, search string, offset, limit int) ([]*model.SyncTask, int64, error) {
-	return s.tasks.ListTasksFiltered(ctx, repoKey, status, search, offset, limit)
+func (s *Service) ListTasksFiltered(ctx context.Context, repoKey, status, search string, projectID uint, offset, limit int) ([]*model.SyncTask, int64, error) {
+	return s.tasks.ListTasksFiltered(ctx, repoKey, status, search, projectID, offset, limit)
 }
 
 // GetTask returns a sync task by key.

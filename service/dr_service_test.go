@@ -7,10 +7,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 
 	"github.com/yi-nology/git-ferry-core/executor"
+	"github.com/yi-nology/git-ferry-core/model"
+	"github.com/yi-nology/git-ferry-core/repository"
 )
 
 // TestRPOReport 冷备新鲜度聚合：超标标记、排序、整体指标与边界防护。
@@ -59,6 +63,45 @@ func TestRPOReport(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, empty.Metrics)
 	assert.EqualValues(t, -1, empty.OverallRPOSec)
+}
+
+// TestRPOReport_IncludesTasksWithoutRecoveryPoint 启用备份(GitBundle)但
+// 从未产出 bundle 的任务必须进入 RPO 统计全集,标记 no_recovery_point,
+// 而不是从 Metrics 中消失。
+func TestRPOReport_IncludesTasksWithoutRecoveryPoint(t *testing.T) {
+	dir := t.TempDir()
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&model.SyncTask{}))
+
+	taskRepo := repository.NewSyncTaskRepository(db)
+	require.NoError(t, taskRepo.Create(&model.SyncTask{
+		Key: "never-backed-up", Name: "n1", GitBundle: true, Enabled: true,
+		WebhookToken: "wh-rpo-1",
+	}))
+	require.NoError(t, taskRepo.Create(&model.SyncTask{
+		Key: "no-backup", Name: "n2", GitBundle: false, Enabled: true,
+		WebhookToken: "wh-rpo-2",
+	}))
+	// 两小时前创建、从未备份 ⇒ 已超过 1 小时 RPO 窗口
+	created := time.Now().Add(-2 * time.Hour)
+	require.NoError(t, db.Model(&model.SyncTask{}).
+		Where("key = ?", "never-backed-up").Update("created_at", created).Error)
+
+	s := newBackupService(dir, 0, false)
+	s.tasks = &TaskService{taskRepository: taskRepo}
+
+	rep, err := s.RPOReport(3600)
+	require.NoError(t, err)
+	require.Len(t, rep.Metrics, 1, "GitBundle 任务即使无 bundle 也必须进入统计")
+	m := rep.Metrics[0]
+	assert.Equal(t, "never-backed-up", m.TaskKey)
+	assert.True(t, m.NoRecoveryPoint)
+	assert.Zero(t, m.BundleCount)
+	assert.GreaterOrEqual(t, m.RPOSeconds, int64(7100))
+	assert.True(t, m.RPOViolated, "超过 RPO 窗口仍无恢复点 ⇒ 违约")
+	assert.Equal(t, 1, rep.Violations)
+	assert.Equal(t, "never-backed-up", rep.WorstTask)
 }
 
 // TestDrillHistoryChain 演练历史 JSONL 读取、limit、哈希链校验与篡改检测。
