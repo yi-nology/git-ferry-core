@@ -9,7 +9,7 @@ require (
 	github.com/oekit/concurrency v0.40.0
 	github.com/oekit/core v0.18.0
 	github.com/oekit/gormx v0.15.3
-	github.com/oekit/logx v0.12.1
+	github.com/oekit/logx v0.14.0
 	github.com/oekit/metrics v0.4.3
 	github.com/oekit/pkg v0.61.5
 	github.com/oekit/redisx v0.16.8
@@ -19,6 +19,7 @@ require (
 	github.com/sergi/go-diff v1.4.5
 	github.com/stretchr/testify v1.12.1
 	github.com/yi-nology/go-git-platform v1.2.0
+	golang.org/x/crypto v0.59.0
 	golang.org/x/mod v0.43.0
 	golang.org/x/tools v0.53.0
 	gorm.io/driver/mysql v1.6.0
@@ -102,7 +103,6 @@ require (
 	go.opentelemetry.io/otel/trace v1.47.0 // indirect
 	go.uber.org/atomic v1.12.0 // indirect
 	go.yaml.in/yaml/v3 v3.0.6 // indirect
-	golang.org/x/crypto v0.59.0 // indirect
 	golang.org/x/net v0.63.0 // indirect
 	golang.org/x/oauth2 v0.38.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
