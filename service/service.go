@@ -97,6 +97,8 @@ type Service struct {
 	webhooks  *WebhookService
 	platforms *PlatformService
 	opLogs    *OperationLogService
+	// auth 身份与会话服务(users/role_bindings/auth_sessions/api_keys)。
+	auth *AuthService
 	// cron 共享调度状态:DB 的 sync_tasks.next_fire_at 是唯一事实源,
 	// 本地只保留「循环是否已启动」与取消函数(#40)。
 	cronStarted     bool
@@ -165,6 +167,7 @@ func NewService(cfg *Config, opts ...Option) (*Service, error) {
 	webhookService := NewWebhookService(repositories.rule, repositories.event, repositories.repo)
 	platformService := NewPlatformService(repositories.platform, repositories.repo, repositories.provider)
 	opLogService := NewOperationLogService(repositories.opLog)
+	authService := NewAuthService(db)
 	// provider 生命周期钩子随实例走(WithProviderHooks),构造 provider 时带上。
 	repoService.hooks = so.providerHooks
 	platformService.hooks = so.providerHooks
@@ -183,6 +186,7 @@ func NewService(cfg *Config, opts ...Option) (*Service, error) {
 		webhooks:          webhookService,
 		platforms:         platformService,
 		opLogs:            opLogService,
+		auth:              authService,
 		bgCtx:             bgCtx,
 		bgCancel:          bgCancel,
 		pending:           repositories.pending,
@@ -207,6 +211,7 @@ func NewService(cfg *Config, opts ...Option) (*Service, error) {
 	if sqlDB, err := db.DB(); err == nil {
 		svc.sqlDB = sqlDB
 	}
+	svc.startAuthJanitor(bgCtx)
 
 	guard, err := newGuard(cfg.Redis.Addr, cfg.Redis.Password, cfg.Redis.DB, cfg.Sync.MaxConcurrent, lock.RedisPoolOptions{
 		PoolSize:        cfg.Redis.PoolSize,

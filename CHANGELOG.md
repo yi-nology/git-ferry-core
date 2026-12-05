@@ -2,6 +2,25 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [v0.68.0] - 2026-12-05
+
+### Added
+
+- **身份与会话（企业化 E1）**：`users` / `role_bindings` / `auth_sessions` /
+  `api_keys` 四张表与 `AuthService`（migration v20）。
+  - 本地密码 Argon2id（PHC）、全局角色绑定、bootstrap 首管理员。
+  - 服务端会话：32B token 只存 SHA-256、滑动/绝对过期、单条/全量吊销、
+    每日 janitor 清理。
+  - API Key：归属用户、role 钳制（不高于 owner）、过期/吊销/last-used。
+  - OIDC JIT：按 `issuer|sub` 幂等建/查用户（issuer 可空），角色以本地绑定为准。
+- 审计真实身份：`operation_logs` 增加 `actor_user_id` / `actor_source` /
+  `request_id`；`ComputeEntryHash` 条件扩展，旧行哈希链仍可验证。
+
+### Compatibility
+
+- 全部为加法；旧壳不读写新表，可先升级 core。
+- 环境变量 API Key / scoped key / 内网自定义鉴权不受影响。
+
 ## [v0.67.1] - 2026-12-01
 
 ### Fixed

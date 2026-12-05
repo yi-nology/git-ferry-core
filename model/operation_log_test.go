@@ -1,6 +1,9 @@
 package model
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"testing"
 	"time"
 )
@@ -63,5 +66,50 @@ func TestOperationLog_Fields(t *testing.T) {
 
 	if l.Status != "success" {
 		t.Errorf("expected status 'success', got '%s'", l.Status)
+	}
+}
+
+// TestComputeEntryHash_LegacyCompatibility v16 条件扩展：旧行（三列零值）
+// 重算必须与旧算法逐字节一致，新行被额外字段覆盖且可检出篡改。
+func TestComputeEntryHash_LegacyCompatibility(t *testing.T) {
+	old := &OperationLog{
+		Action: "create", ResourceType: "repo", ResourceKey: "r1", Resource: "创建 r1",
+		Actor: "admin", IP: "127.0.0.1", Status: "success",
+		CreatedAt: time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC),
+	}
+	legacy := func(e *OperationLog) string {
+		payload, _ := json.Marshal(map[string]any{
+			"action": e.Action, "resource_type": e.ResourceType, "resource_key": e.ResourceKey,
+			"resource": e.Resource, "actor": e.Actor, "ip": e.IP, "status": e.Status,
+			"detail": e.Detail, "created_at": e.CreatedAt.UTC().Format(time.RFC3339Nano),
+		})
+		h := sha256.Sum256(payload)
+		return hex.EncodeToString(h[:])
+	}
+	old.EntryHash = legacy(old)
+
+	neo := &OperationLog{
+		Action: "login", ResourceType: "user", ResourceKey: "alice", Resource: "登录",
+		Actor: "Alice@alice", IP: "10.0.0.1", Status: "success",
+		ActorUserID: 7, ActorSource: "session", RequestID: "req-1",
+		CreatedAt: time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC),
+	}
+	neo.PrevHash = old.EntryHash
+	neo.EntryHash = ComputeEntryHash(old.EntryHash, neo)
+
+	prev := ""
+	for _, e := range []*OperationLog{old, neo} {
+		if e.PrevHash != prev {
+			t.Fatalf("prev mismatch at %s", e.Action)
+		}
+		if got := ComputeEntryHash(e.PrevHash, e); got != e.EntryHash {
+			t.Fatalf("hash mismatch at %s", e.Action)
+		}
+		prev = e.EntryHash
+	}
+
+	neo.ActorUserID = 99
+	if ComputeEntryHash(neo.PrevHash, neo) == neo.EntryHash {
+		t.Fatal("tampered actor_user_id must change hash")
 	}
 }

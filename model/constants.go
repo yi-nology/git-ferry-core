@@ -154,6 +154,10 @@ const (
 	TablePolicySets          = "policy_sets"
 	TablePolicyEvaluations   = "policy_evaluations"
 	TableDistributionGroups  = "distribution_groups"
+	TableUsers               = "users"
+	TableRoleBindings        = "role_bindings"
+	TableAuthSessions        = "auth_sessions"
+	TableAPIKeys             = "api_keys"
 )
 
 // Model default value constants

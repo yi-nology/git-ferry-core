@@ -230,6 +230,28 @@ var migrations = []Migration{
 			}
 			return nil
 		}},
+	// v20 (2026-12-05, E1):身份与会话——用户、全局角色绑定、服务端会话、
+	// DB API Key；operation_logs 补真实身份三列（旧行默认值，哈希链条件兼容）。
+	{Version: 20, Name: "identity and sessions (users, roles, sessions, api keys)",
+		Apply: func(tx *gorm.DB) error {
+			if err := tx.AutoMigrate(&User{}, &RoleBinding{}, &AuthSession{}, &APIKey{}); err != nil {
+				return err
+			}
+			if err := addTableColumnsIfMissing(tx, TableOperationLogs, &OperationLog{}, map[string]string{
+				"actor_user_id": "integer NOT NULL DEFAULT 0",
+				"actor_source":  "varchar(16) NOT NULL DEFAULT ''",
+				"request_id":    "varchar(64) NOT NULL DEFAULT ''",
+			}); err != nil {
+				return err
+			}
+			if !tx.Migrator().HasIndex(&OperationLog{}, "idx_operation_logs_actor_user_id") {
+				if err := tx.Exec("CREATE INDEX idx_operation_logs_actor_user_id ON " +
+					TableOperationLogs + " (actor_user_id)").Error; err != nil {
+					return err
+				}
+			}
+			return nil
+		}},
 }
 
 // hotPathIndex 一条热路径复合索引定义。

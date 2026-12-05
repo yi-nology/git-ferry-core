@@ -19,6 +19,12 @@ type OperationLog struct {
 	IP           string `json:"ip" gorm:"size:64"`
 	Status       string `json:"status" gorm:"size:16;default:success"` // success/failed
 	Detail       string `json:"detail" gorm:"type:text"`
+	// ActorUserID 稳定人员 id（0=旧数据/无用户行）。
+	ActorUserID uint `json:"actor_user_id" gorm:"not null;default:0;index"`
+	// ActorSource session|oidc|api_key|env_key|external|legacy。
+	ActorSource string `json:"actor_source" gorm:"size:16;not null;default:''"`
+	// RequestID 请求链路 id（X-Request-ID）。
+	RequestID string `json:"request_id" gorm:"size:64;not null;default:''"`
 	// PrevHash 上一条审计的 EntryHash(首条为空)
 	PrevHash string `json:"prev_hash" gorm:"size:64;index"`
 	// EntryHash 本条哈希链值
@@ -31,8 +37,11 @@ func (OperationLog) TableName() string {
 }
 
 // ComputeEntryHash 计算审计条目哈希(prev 可为空)。
+//
+// v16 条件扩展：只有真实身份三列非零/非空时才加入 payload，
+// 旧行三列为零值 ⇒ 重算结果与旧算法逐字节一致，历史链仍可验证。
 func ComputeEntryHash(prev string, e *OperationLog) string {
-	payload, _ := json.Marshal(map[string]any{
+	payload := map[string]any{
 		"action":        e.Action,
 		"resource_type": e.ResourceType,
 		"resource_key":  e.ResourceKey,
@@ -42,7 +51,13 @@ func ComputeEntryHash(prev string, e *OperationLog) string {
 		"status":        e.Status,
 		"detail":        e.Detail,
 		"created_at":    e.CreatedAt.UTC().Format(time.RFC3339Nano),
-	})
-	h := sha256.Sum256(append([]byte(prev), payload...))
+	}
+	if e.ActorUserID != 0 || e.ActorSource != "" || e.RequestID != "" {
+		payload["actor_user_id"] = e.ActorUserID
+		payload["actor_source"] = e.ActorSource
+		payload["request_id"] = e.RequestID
+	}
+	raw, _ := json.Marshal(payload)
+	h := sha256.Sum256(append([]byte(prev), raw...))
 	return hex.EncodeToString(h[:])
 }
