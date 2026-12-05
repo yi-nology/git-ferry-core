@@ -36,6 +36,8 @@ const (
 type HistoryChannel struct {
 	ID   uint   `gorm:"primaryKey" json:"id"`
 	Name string `gorm:"size:128;not null;uniqueIndex" json:"name"`
+	// ProjectID 资源归属项目(E2)。
+	ProjectID uint `gorm:"not null;default:0;index" json:"projectId"`
 
 	// SourceRepoKey / TargetRepoKey:两侧仓库的 key(取自 Repo 表)。
 	// 为空则退回 SourceDir / TargetDir(本机已有克隆时直连)。

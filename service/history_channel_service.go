@@ -232,7 +232,12 @@ func (h *HistoryService) CreateHistoryChannel(_ context.Context, in HistoryChann
 		return nil, err
 	}
 
+	projectID := in.ProjectID
+	if projectID == 0 {
+		projectID = model.DefaultProjectID
+	}
 	ch := &model.HistoryChannel{
+		ProjectID:     projectID,
 		Name:          strings.TrimSpace(in.Name),
 		SourceRepoKey: ptrx.Deref(in.SourceRepoKey, ""),
 		TargetRepoKey: ptrx.Deref(in.TargetRepoKey, ""),

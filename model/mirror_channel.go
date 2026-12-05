@@ -36,10 +36,12 @@ const (
 
 // MirrorChannel 镜像通道:源仓库 → N 个远端目标的配置。
 type MirrorChannel struct {
-	ID      uint   `gorm:"primaryKey" json:"id"`
-	Name    string `gorm:"size:128;not null" json:"name"`
-	Mode    string `gorm:"size:16;not null;default:publish" json:"mode"`
-	RepoKey string `gorm:"size:128;not null;index" json:"repoKey"`
+	ID   uint   `gorm:"primaryKey" json:"id"`
+	Name string `gorm:"size:128;not null" json:"name"`
+	// ProjectID 资源归属项目(E2)。
+	ProjectID uint   `gorm:"not null;default:0;index" json:"projectId"`
+	Mode      string `gorm:"size:16;not null;default:publish" json:"mode"`
+	RepoKey   string `gorm:"size:128;not null;index" json:"repoKey"`
 	// Module 是源 module 身份(publish 模式,创建时从 go.mod 读出)。
 	Module string `gorm:"size:255" json:"module"`
 	// ScrubRules 痕迹清理规则(JSON 串):发布前把内容里的内网痕迹清掉。

@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"time"
@@ -248,6 +249,54 @@ var migrations = []Migration{
 				if err := tx.Exec("CREATE INDEX idx_operation_logs_actor_user_id ON " +
 					TableOperationLogs + " (actor_user_id)").Error; err != nil {
 					return err
+				}
+			}
+			return nil
+		}},
+	// v21 (2026-12-05, E2):项目作用域——projects/groups/group_members；
+	// 五类资源配置加 project_id（存量全部归 default 项目 id=1）。
+	{Version: 21, Name: "projects, groups and resource project scope",
+		Apply: func(tx *gorm.DB) error {
+			if err := tx.AutoMigrate(&Project{}, &Group{}, &GroupMember{}); err != nil {
+				return err
+			}
+			var p Project
+			err := tx.Where("id = ?", DefaultProjectID).First(&p).Error
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				if err := tx.Create(&Project{
+					ID: DefaultProjectID, Key: DefaultProjectKey, Name: "Default",
+					Status: ProjectStatusActive,
+				}).Error; err != nil {
+					return err
+				}
+			} else if err != nil {
+				return err
+			}
+			targets := []struct {
+				table string
+				model any
+			}{
+				{TableSyncTasks, &SyncTask{}},
+				{TableRepos, &Repo{}},
+				{"mirror_channels", &MirrorChannel{}},
+				{"history_channels", &HistoryChannel{}},
+				{TableWebhookRules, &WebhookRule{}},
+			}
+			for _, t := range targets {
+				if err := addTableColumnsIfMissing(tx, t.table, t.model, map[string]string{
+					"project_id": "integer NOT NULL DEFAULT 0",
+				}); err != nil {
+					return err
+				}
+				if err := tx.Model(t.model).Where("project_id = 0").
+					UpdateColumn("project_id", DefaultProjectID).Error; err != nil {
+					return err
+				}
+				idx := "idx_" + t.table + "_project_id"
+				if !tx.Migrator().HasIndex(t.model, idx) {
+					if err := tx.Exec("CREATE INDEX " + idx + " ON " + t.table + " (project_id)").Error; err != nil {
+						return err
+					}
 				}
 			}
 			return nil

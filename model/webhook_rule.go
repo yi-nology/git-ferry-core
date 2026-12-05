@@ -7,8 +7,10 @@ import (
 )
 
 type WebhookRule struct {
-	ID            uint              `json:"id" gorm:"primaryKey"`
-	Name          string            `json:"name" gorm:"size:100;not null"`
+	ID   uint   `json:"id" gorm:"primaryKey"`
+	Name string `json:"name" gorm:"size:100;not null"`
+	// ProjectID 资源归属项目(E2)。
+	ProjectID     uint              `json:"project_id" gorm:"not null;default:0;index"`
 	RepoKey       string            `json:"repoKey" gorm:"size:255;not null;index"`
 	EventType     string            `json:"eventType" gorm:"size:100;default:push"`
 	BranchPattern string            `json:"branchPattern" gorm:"size:255"`
@@ -38,6 +40,7 @@ func (WebhookRuleTask) TableName() string {
 }
 
 type CreateRuleRequest struct {
+	ProjectID     uint     `json:"project_id"`
 	Name          string   `json:"name"`
 	RepoKey       string   `json:"repoKey"`
 	EventType     string   `json:"eventType"`

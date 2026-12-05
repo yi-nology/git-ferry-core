@@ -142,16 +142,33 @@ func (d *SyncTaskRepository) FindAllForExport(ctx context.Context) ([]*model.Syn
 // 之前 CLI 的 --status 传过来但服务端没有这个能力 ⇒ 静默返回全量,
 // 用户以为筛过了。search 同理:契约里有、这里不实现就是"搜索没反应"。
 func (d *SyncTaskRepository) FindFiltered(ctx context.Context, repoKey, status, search string, page Pagination) ([]*model.SyncTask, int64, error) {
+	return d.FindWithFilter(ctx, TaskFilter{RepoKey: repoKey, Status: status, Search: search}, page)
+}
+
+// TaskFilter 任务列表过滤条件；零值字段 = 该维度不过滤。
+type TaskFilter struct {
+	RepoKey string
+	Status  string
+	Search  string
+	// ProjectID 非 0 时只返回归属该项目的任务（E2 项目作用域）。
+	ProjectID uint
+}
+
+// FindWithFilter 按 TaskFilter 过滤并分页。
+func (d *SyncTaskRepository) FindWithFilter(ctx context.Context, filter TaskFilter, page Pagination) ([]*model.SyncTask, int64, error) {
 	var tasks []*model.SyncTask
 	query := d.db.WithContext(ctx).Model(&model.SyncTask{})
-	if repoKey != "" {
-		query = query.Where("source_repo_key = ? OR target_repo_key = ?", repoKey, repoKey)
+	if filter.RepoKey != "" {
+		query = query.Where("source_repo_key = ? OR target_repo_key = ?", filter.RepoKey, filter.RepoKey)
 	}
-	if status != "" {
-		query = query.Where("last_status = ?", status)
+	if filter.Status != "" {
+		query = query.Where("last_status = ?", filter.Status)
 	}
-	if search != "" {
-		query = query.Where("name LIKE ? ESCAPE '\\'", "%"+escapeLikePattern(search)+"%")
+	if filter.Search != "" {
+		query = query.Where("name LIKE ? ESCAPE '\\'", "%"+escapeLikePattern(filter.Search)+"%")
+	}
+	if filter.ProjectID != 0 {
+		query = query.Where("project_id = ?", filter.ProjectID)
 	}
 	total, err := Paginate(query, page, &tasks)
 	return tasks, total, err

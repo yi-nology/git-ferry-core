@@ -99,6 +99,8 @@ type Service struct {
 	opLogs    *OperationLogService
 	// auth 身份与会话服务(users/role_bindings/auth_sessions/api_keys)。
 	auth *AuthService
+	// projectAdmin 项目/用户组/项目授权管理(E2)。
+	projectAdmin *ProjectService
 	// cron 共享调度状态:DB 的 sync_tasks.next_fire_at 是唯一事实源,
 	// 本地只保留「循环是否已启动」与取消函数(#40)。
 	cronStarted     bool
@@ -168,6 +170,7 @@ func NewService(cfg *Config, opts ...Option) (*Service, error) {
 	platformService := NewPlatformService(repositories.platform, repositories.repo, repositories.provider)
 	opLogService := NewOperationLogService(repositories.opLog)
 	authService := NewAuthService(db)
+	projectService := NewProjectService(db)
 	// provider 生命周期钩子随实例走(WithProviderHooks),构造 provider 时带上。
 	repoService.hooks = so.providerHooks
 	platformService.hooks = so.providerHooks
@@ -187,6 +190,7 @@ func NewService(cfg *Config, opts ...Option) (*Service, error) {
 		platforms:         platformService,
 		opLogs:            opLogService,
 		auth:              authService,
+		projectAdmin:      projectService,
 		bgCtx:             bgCtx,
 		bgCancel:          bgCancel,
 		pending:           repositories.pending,

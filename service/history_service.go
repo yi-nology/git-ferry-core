@@ -116,6 +116,7 @@ func jsonString(v any) string {
 
 // HistoryChannelInput 通道的创建/更新入参。
 type HistoryChannelInput struct {
+	ProjectID uint `json:"project_id"`
 	// Name 通道名(唯一)。
 	Name string `json:"name"`
 	//

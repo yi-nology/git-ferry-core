@@ -58,7 +58,12 @@ const (
 
 // CreateRule creates a new webhook rule.
 func (ws *WebhookService) CreateRule(ctx context.Context, req *model.CreateRuleRequest) (*model.WebhookRule, error) {
+	projectID := req.ProjectID
+	if projectID == 0 {
+		projectID = model.DefaultProjectID
+	}
 	rule := &model.WebhookRule{
+		ProjectID:     projectID,
 		Name:          req.Name,
 		RepoKey:       req.RepoKey,
 		EventType:     req.EventType,

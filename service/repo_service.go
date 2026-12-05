@@ -115,8 +115,13 @@ func (rs *RepoService) CreateRepo(ctx context.Context, req *model.CreateRepoRequ
 		}
 	}
 
+	projectID := req.ProjectID
+	if projectID == 0 {
+		projectID = model.DefaultProjectID
+	}
 	repo := &model.Repo{
 		Key:           stringx.UUIDv4(),
+		ProjectID:     projectID,
 		Name:          req.Name,
 		PlatformID:    req.PlatformID,
 		Platform:      platformType,

@@ -7,7 +7,9 @@ import (
 )
 
 type Repo struct {
-	ID            uint           `json:"id" gorm:"primaryKey"`
+	ID uint `json:"id" gorm:"primaryKey"`
+	// ProjectID 资源归属项目(E2)。
+	ProjectID     uint           `json:"project_id" gorm:"not null;default:0;index"`
 	Key           string         `json:"key" gorm:"uniqueIndex;size:255;not null"`
 	Name          string         `json:"name" gorm:"size:255;not null"`
 	PlatformID    uint           `json:"platform_id" gorm:"index"` // 关联平台 ID
