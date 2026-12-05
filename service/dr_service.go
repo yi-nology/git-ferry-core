@@ -15,8 +15,8 @@ import (
 	oekiterrors "github.com/oekit/pkg/errors"
 	"github.com/oekit/pkg/pathx"
 	"github.com/yi-nology/git-ferry-core/executor"
+	"github.com/yi-nology/git-ferry-core/model"
 	"github.com/yi-nology/git-ferry-core/pkg/strutil"
-	"github.com/yi-nology/git-ferry-core/repository"
 )
 
 // DrillReport = executor.DrillReport(壳层直接使用)
@@ -187,6 +187,9 @@ type RPOMetric struct {
 	RPOHuman     string    `json:"rpo_human"`
 	RPOViolated  bool      `json:"rpo_violated"`
 	EstRTO       string    `json:"est_rto"`
+	// NoRecoveryPoint 启用备份(GitBundle)但从未产出可恢复 bundle:
+	// 以「任务创建至今」作为 RPO 下界,仍按策略参与违约判定。
+	NoRecoveryPoint bool `json:"no_recovery_point"`
 }
 
 // RPOReport 全量 RPO/RTO 观测。
@@ -219,7 +222,12 @@ func (s *Service) RPOReport(rpoMaxSeconds int64) (*RPOReport, error) {
 	// ("prod-eu" / "prod-us"、以及 UUID)反推出来的值要么对不上任何任务,
 	// 要么**两个任务被合成一条指标** —— 停更 3 天的任务被另一个
 	// 5 分钟前刚备份的任务"洗白",超标不报警。
-	known := s.knownTaskPrefixes()
+	tasks, terr := s.allTasksForRPO()
+	if terr != nil {
+		// 任务表不可读:降级为"按文件名归组",观测面不因 DB 抖动变空。
+		logx.Warn("RPO 报告:取任务列表失败,冷备将按文件名归组(可能不精确)", "error", terr)
+	}
+	known := taskPrefixes(tasks)
 	byTask := map[string][]executor.BundleInfo{}
 	for _, b := range all {
 		key := b.TaskKey
@@ -228,6 +236,22 @@ func (s *Service) RPOReport(rpoMaxSeconds int64) (*RPOReport, error) {
 		}
 		byTask[key] = append(byTask[key], b)
 	}
+	// 统计全集 = 启用备份的任务 ∪ 已有 bundle 的任务。
+	// 只遍历 bundle 会让「启用备份但从未成功生成」的任务从报告消失,
+	// RPO 告警永远看不到它(P1)。
+	universe := map[string]*model.SyncTask{}
+	for _, t := range tasks {
+		if t != nil && t.Key != "" && t.GitBundle {
+			universe[t.Key] = t
+		}
+	}
+	keys := make(map[string]struct{}, len(byTask)+len(universe))
+	for k := range byTask {
+		keys[k] = struct{}{}
+	}
+	for k := range universe {
+		keys[k] = struct{}{}
+	}
 	rep := &RPOReport{
 		Generated:     now.UTC(),
 		BackupDir:     dir,
@@ -235,7 +259,34 @@ func (s *Service) RPOReport(rpoMaxSeconds int64) (*RPOReport, error) {
 		Metrics:       []RPOMetric{},
 	}
 	var worstSec int64 = -1
-	for task, bundles := range byTask {
+	for task := range keys {
+		bundles := byTask[task]
+		if len(bundles) == 0 {
+			// 零恢复点:任务创建至今为 RPO 下界(无更早可信起点)。
+			// 超过窗口仍无 bundle ⇒ 按策略违约,不再从统计中消失。
+			rpo := int64(now.Sub(universe[task].CreatedAt).Seconds())
+			if rpo < 0 {
+				rpo = 0
+			}
+			m := RPOMetric{
+				TaskKey:         task,
+				RPOSeconds:      rpo,
+				RPOHuman:        humanSeconds(rpo),
+				NoRecoveryPoint: true,
+			}
+			if rpoMaxSeconds > 0 {
+				m.RPOViolated = rpo > rpoMaxSeconds
+				if m.RPOViolated {
+					rep.Violations++
+				}
+			}
+			if rpo > worstSec {
+				worstSec = rpo
+				rep.WorstTask = task
+			}
+			rep.Metrics = append(rep.Metrics, m)
+			continue
+		}
 		sort.Slice(bundles, func(i, j int) bool { return bundles[i].ModTime.After(bundles[j].ModTime) })
 		latest := bundles[0]
 		rpo := int64(now.Sub(latest.ModTime).Seconds())
@@ -288,17 +339,26 @@ func (s *Service) drillHistoryPath() string {
 // 冷备文件名以 SanitizeFileToken(taskKey) + "-" 开头 ⇒ 用**最长前缀匹配**
 // 就能把文件映射回真实任务,不需要从文件名里"猜"。
 func (s *Service) knownTaskPrefixes() map[string]string {
-	out := map[string]string{}
-	if s == nil || s.tasks == nil {
-		// 没有任务服务(测试/精简装配)⇒ 退回"按文件名归组"。
-		return out
-	}
-	ctx := context.Background()
-	tasks, _, err := s.ListTasks(ctx, "", 0, repository.MaxPageSize)
+	tasks, err := s.allTasksForRPO()
 	if err != nil {
 		logx.Warn("RPO 报告:取任务列表失败,冷备将按文件名归组(可能不精确)", "error", err)
-		return out
+		return map[string]string{}
 	}
+	return taskPrefixes(tasks)
+}
+
+// allTasksForRPO 全量任务(不分页)—— RPO 统计全集不能受列表分页钳制。
+// 没有任务服务(测试/精简装配)时返回空集,调用方退回文件名归组。
+func (s *Service) allTasksForRPO() ([]*model.SyncTask, error) {
+	if s == nil || s.tasks == nil || s.tasks.taskRepository == nil {
+		return nil, nil
+	}
+	return s.tasks.taskRepository.FindAllForExport(context.Background())
+}
+
+// taskPrefixes 把任务表映射为「文件名前缀 → 真实任务 key」。
+func taskPrefixes(tasks []*model.SyncTask) map[string]string {
+	out := make(map[string]string, len(tasks))
 	for _, t := range tasks {
 		if t == nil || t.Key == "" {
 			continue
