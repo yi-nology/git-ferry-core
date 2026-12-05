@@ -506,6 +506,15 @@ func (m *MirrorService) DeleteMirrorTarget(targetID uint) error {
 	return m.channels.DeleteTarget(targetID)
 }
 
+// GetMirrorTarget 按 ID 取推送目标(项目鉴权需要先拿到 channel id)。
+func (m *MirrorService) GetMirrorTarget(targetID uint) (*model.MirrorTarget, error) {
+	t, err := m.channels.FindTargetByID(targetID)
+	if err != nil {
+		return nil, oekiterrors.New(fmt.Sprintf("目标不存在: %d", targetID))
+	}
+	return t, nil
+}
+
 func (m *MirrorService) ListMirrorChannels(page repository.Pagination) ([]*model.MirrorChannel, int64, error) {
 	return m.channels.FindAll(page)
 }

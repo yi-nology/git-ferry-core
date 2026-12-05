@@ -6,7 +6,7 @@
 
 ### Added
 
-- **项目作用域与授权（企业化 E2-P1，migration v21）**：
+- **项目作用域与授权（企业化 E2-P1/P2，migration v21）**：
   - 新表 `projects` / `groups` / `group_members`；迁移保证 `default`（ID=1）存在。
   - `sync_tasks` / `repos` / `mirror_channels` / `history_channels` / `webhook_rules`
     增加 `project_id`（旧数据归入 default）。
@@ -14,6 +14,8 @@
   - `AuthService.EffectiveAccess`：全局角色 + 用户直授 + 用户组绑定聚合（同项目取最高）。
   - 任务/仓库/镜像通道/历史通道/Webhook 规则创建默认归属 default；
     任务/仓库列表支持按 `project_id` 过滤。
+  - `HistoryChannelDTO` 下发 `project_id`；新增 `GetHistoryTarget` / `GetMirrorTarget` /
+    `GetHistoryOverride` 读取器，供壳层/MCP 工具按资源解析项目归属。
 
 ### Compatibility
 

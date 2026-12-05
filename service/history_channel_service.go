@@ -389,6 +389,11 @@ func (h *HistoryService) GetHistoryChannel(_ context.Context, id uint) (*History
 	return dto, nil
 }
 
+// GetHistoryTarget 按 ID 取推送目标(项目鉴权需要先拿到 channel id)。
+func (h *HistoryService) GetHistoryTarget(id uint) (*model.HistoryTarget, error) {
+	return h.targets.FindByID(id)
+}
+
 // DeleteHistoryChannel 删除通道(连同其推送目标)。
 func (h *HistoryService) DeleteHistoryChannel(ctx context.Context, id uint) error {
 	release, err := h.lockChannel(ctx, id)
@@ -1689,6 +1694,15 @@ func (h *HistoryService) ListHistoryOverrides(_ context.Context, channelID uint)
 		out = append(out, toOverrideDTO(ov))
 	}
 	return out, nil
+}
+
+// GetHistoryOverride 按 ID 取裁决(项目鉴权需要先拿到 channel id)。
+func (h *HistoryService) GetHistoryOverride(_ context.Context, id uint) (*HistoryOverrideDTO, error) {
+	ov, err := h.overrides.FindByID(id)
+	if err != nil {
+		return nil, err
+	}
+	return toOverrideDTO(ov), nil
 }
 
 // DeleteHistoryOverride 删除一条裁决(回到自动判定)。

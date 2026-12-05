@@ -169,6 +169,7 @@ type HistoryChannelInput struct {
 // HistoryChannelDTO 是通道的响应视图。
 type HistoryChannelDTO struct {
 	ID        uint   `json:"id"`
+	ProjectID uint   `json:"project_id"`
 	Name      string `json:"name"`
 	Enabled   bool   `json:"enabled"`
 	CreatedAt string `json:"created_at"`
@@ -293,6 +294,7 @@ type HistoryRollbackDTO struct {
 func toDTO(ch *model.HistoryChannel) *HistoryChannelDTO {
 	return &HistoryChannelDTO{
 		ID:        ch.ID,
+		ProjectID: ch.ProjectID,
 		Name:      ch.Name,
 		Enabled:   ch.Enabled,
 		CreatedAt: ch.CreatedAt.Format("2006-01-02 15:04:05"),
@@ -373,6 +375,11 @@ func (s *Service) UpdateHistoryChannel(ctx context.Context, id uint, in HistoryC
 // GetHistoryChannel 取历史同步通道详情。
 func (s *Service) GetHistoryChannel(ctx context.Context, id uint) (*HistoryChannelDTO, error) {
 	return s.history.GetHistoryChannel(ctx, id)
+}
+
+// GetHistoryTarget 按 ID 取推送目标（项目鉴权需要先拿到 channel id）。
+func (s *Service) GetHistoryTarget(ctx context.Context, id uint) (*model.HistoryTarget, error) {
+	return s.history.GetHistoryTarget(id)
 }
 
 // DeleteHistoryChannel 删除历史同步通道。
