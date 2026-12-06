@@ -2,6 +2,17 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### Added
+
+- **跨副本共享登录限流（migration v23）**：新增 `login_throttles` 表与
+  `AuthService.LoginAllowed/LoginFailed/LoginSucceeded`。进程内 map 在多副本
+  部署下可被按副本分摊绕过；改为 DB 共享 IP 分钟失败窗口 + username|ip
+  指数退避（1s→…→60s），不需要额外引入 Redis。键只存 SHA256，不落明文
+  用户名/IP；MySQL 用 `FOR UPDATE` 串行化同键并发失败。失败行由 auth
+  janitor 按 24h 清理。
+
 ## [v0.70.1] - 2026-12-06
 
 ### Added

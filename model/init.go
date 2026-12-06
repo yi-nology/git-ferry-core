@@ -58,6 +58,7 @@ var allModels = []any{
 	&RoleBinding{},
 	&AuthSession{},
 	&APIKey{},
+	&LoginThrottle{},
 	&Project{},
 	&Group{},
 	&GroupMember{},

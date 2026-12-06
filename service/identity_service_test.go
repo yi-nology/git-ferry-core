@@ -16,6 +16,7 @@ func newAuthTestService(t *testing.T) (*AuthService, *gorm.DB) {
 	require.NoError(t, err)
 	require.NoError(t, db.AutoMigrate(
 		&model.User{}, &model.RoleBinding{}, &model.AuthSession{}, &model.APIKey{},
+		&model.LoginThrottle{},
 	))
 	return NewAuthService(db), db
 }
