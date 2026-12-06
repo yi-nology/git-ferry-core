@@ -158,6 +158,7 @@ const (
 	TableRoleBindings        = "role_bindings"
 	TableAuthSessions        = "auth_sessions"
 	TableAPIKeys             = "api_keys"
+	TableLoginThrottles      = "login_throttles"
 )
 
 // Model default value constants

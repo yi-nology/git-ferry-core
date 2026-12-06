@@ -306,6 +306,13 @@ var migrations = []Migration{
 		Apply: func(tx *gorm.DB) error {
 			return tx.AutoMigrate(&ForcePushApproval{})
 		}},
+	// v23 (2026-12-06):login_throttles —— 跨副本共享登录限流(IP 分钟窗口 +
+	// username|ip 指数退避)。替代壳层进程内 map:多副本部署时进程内限流
+	// 可被按副本分摊绕过;DB 是所有副本已有的一致性存储,无需 Redis。
+	{Version: 23, Name: "create login_throttles (shared login rate limiting)",
+		Apply: func(tx *gorm.DB) error {
+			return tx.AutoMigrate(&LoginThrottle{})
+		}},
 }
 
 // hotPathIndex 一条热路径复合索引定义。

@@ -53,6 +53,8 @@ type AuthService struct {
 
 	minPasswordLen int
 	maxPasswordLen int
+	// now 登录限流等判定用的时钟(nil=time.Now);测试注入用。
+	now func() time.Time
 }
 
 func NewAuthService(db *gorm.DB) *AuthService {

@@ -9,6 +9,7 @@ import (
 
 const authJanitorInterval = 24 * time.Hour
 const authSessionRetention = 7 * 24 * time.Hour
+const authThrottleRetention = 24 * time.Hour
 
 // startAuthJanitor 随 Service 生命周期清理过期/已吊销会话。
 func (s *Service) startAuthJanitor(ctx context.Context) {
@@ -29,6 +30,11 @@ func (s *Service) startAuthJanitor(ctx context.Context) {
 					logx.Warn("auth session janitor failed", "error", err)
 				} else if n > 0 {
 					logx.Info("auth session janitor removed sessions", "count", n)
+				}
+				if n, err := s.auth.CleanupLoginThrottles(ctx, authThrottleRetention); err != nil {
+					logx.Warn("login throttle janitor failed", "error", err)
+				} else if n > 0 {
+					logx.Info("login throttle janitor removed rows", "count", n)
 				}
 			}
 		}
