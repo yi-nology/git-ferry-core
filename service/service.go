@@ -627,7 +627,12 @@ func (s *Service) CountReposByPlatform(ctx context.Context, platformKey string) 
 // Operation log (audit) related methods
 
 // RecordOperation 记录一条审计日志。
+// opLogs 未装配(测试/精简组合)时静默跳过:审计是 best-effort 旁路,
+// 不能因精简组合把主流程(如恢复拒绝)打成 panic。
 func (s *Service) RecordOperation(ctx context.Context, entry *model.OperationLog) error {
+	if s == nil || s.opLogs == nil || entry == nil {
+		return nil
+	}
 	return s.opLogs.Record(ctx, entry)
 }
 

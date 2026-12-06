@@ -21,9 +21,18 @@
   MySQL 入队 196–429/s；单 worker Claim p50 1.3–3.0ms / p99 2.9–18ms；
   3/5/10 worker 并发 Claim 1,306–3,157/s；同一作业 10 并发恰好 1 胜者；
   租约过期接管与多实例强杀后旧属主 `Complete`/`AssertLease` 双双失锁；
-  Push 中断(context 取消)原样上抛。Git 本地 bare：100MB
+  Push 中断(context 取消)原样上抛。高 RTT 注入（10/50ms）：入队 7→2/s、
+  Claim p99 90.7→290.3ms（测试内 TCP 延迟代理）。Git 本地 bare：100MB
   push 41.6MB/s / clone 46.4MB/s，1GB push 26.6MB/s / clone 32.0MB/s
   （10GB 未实测，复现命令已写入文档）。
+- **签名恢复演练（端到端）**：真实 bundle + 签名清单 + 分离证据 →
+  `RestoreBundle` 成功并校验恢复仓库 HEAD；篡改包/替换清单/未签名清单
+  三种路径均拒绝。
+
+### Fixed
+
+- `RecordOperation` 对未装配审计仓储（测试/精简组合）nil 安全：恢复被拒绝
+  等 best-effort 审计旁路不再 panic 主流程。
 
 ### Compatibility
 
