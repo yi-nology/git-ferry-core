@@ -162,7 +162,10 @@ func (s *Service) executeJob(job model.ExecutionJob) {
 			// 执行权被占(本实例或跨实例有执行在跑)——良性繁忙:退避重排,
 			// 作业放回 pending 且 attempt 不增(毒丸预算只留给崩溃接管)。
 			logx.Warn("job: 执行权被占,退避重排(不占接管预算)", "id", job.ID, "task", job.TaskKey, "error", err)
-			if rerr := s.jobs.Reschedule(s.bgCtx, job.ID, s.instanceID, job.LeaseVersion, jobBusyBackoff); rerr != nil {
+			wctx, wcancel := s.jobWriteCtx()
+			rerr := s.jobs.Reschedule(wctx, job.ID, s.instanceID, job.LeaseVersion, jobBusyBackoff)
+			wcancel()
+			if rerr != nil {
 				if oekiterrors.Is(rerr, repository.ErrLeaseLost) {
 					logx.Warn("job: 退避重排时已失锁(作业已被其它实例接管),本实例停手", "id", job.ID)
 					s.finishAttempt(job.ID, attemptNo, model.AttemptLost, "reschedule lost lease: job reclaimed by another instance")
@@ -218,7 +221,7 @@ func (s *Service) executeJob(job model.ExecutionJob) {
 			defer close(renewDone)
 			s.renewLeaseLoop(job.ID, job.LeaseVersion, stopRenew, cancelExec)
 		})
-		run, execErr := s.executor.Execute(execCtx, task, job.Trigger, job.WebhookEventID)
+		run, execErr := s.jobRunnerOf().Execute(execCtx, task, job.Trigger, job.WebhookEventID)
 		close(stopRenew)
 		// **等续租协程真正退出再收尾**:否则 Complete 把状态改成 succeeded 后,
 		// 正在进行的那次 RenewLease 会因 status/lease 条件不满足返回 ErrLeaseLost,
@@ -230,7 +233,18 @@ func (s *Service) executeJob(job model.ExecutionJob) {
 		if run != nil {
 			runID = run.ID
 		}
-		if cerr := s.jobs.Complete(s.bgCtx, job.ID, s.instanceID, job.LeaseVersion, runID, execErr); cerr != nil {
+		// 优雅停机(滚动升级):bgCtx 已取消 ⇒ 本次执行被中断,错误结果不具
+		// 权威性,不得写 failed 终态(那会把本次触发在升级窗口内丢掉)。
+		// 作业放回 pending 且立即可认领,由接管实例重跑;本次 run 照常收尾
+		// (审计事实保留),只是作业本身不终结。
+		if execErr != nil && s.bgCtx.Err() != nil {
+			s.releaseJobOnShutdown(job, attemptNo)
+			return
+		}
+		wctx, wcancel := s.jobWriteCtx()
+		cerr := s.jobs.Complete(wctx, job.ID, s.instanceID, job.LeaseVersion, runID, execErr)
+		wcancel()
+		if cerr != nil {
 			if oekiterrors.Is(cerr, repository.ErrLeaseLost) {
 				logx.Error("job: 完成落库时已失锁(执行结果未入终态,作业已被其它实例接管重试)", "id", job.ID)
 				s.finishAttempt(job.ID, attemptNo, model.AttemptLost, "complete lost lease: job reclaimed by another instance")
@@ -249,6 +263,24 @@ func (s *Service) executeJob(job model.ExecutionJob) {
 	})
 }
 
+// releaseJobOnShutdown 优雅停机释放作业:放回 pending 且立即可认领,
+// attempt/defer 不增;由接管实例重跑收敛。写入用独立短 ctx(bgCtx 已取消)。
+func (s *Service) releaseJobOnShutdown(job model.ExecutionJob, attemptNo int) {
+	wctx, wcancel := s.jobWriteCtx()
+	defer wcancel()
+	if err := s.jobs.Release(wctx, job.ID, s.instanceID, job.LeaseVersion); err != nil {
+		if oekiterrors.Is(err, repository.ErrLeaseLost) {
+			logx.Warn("job: 停机释放时已失锁(作业已被其它实例接管),本实例停手", "id", job.ID)
+			s.finishAttempt(job.ID, attemptNo, model.AttemptLost, "shutdown release lost lease: job reclaimed by another instance")
+			return
+		}
+		logx.Error("job: 停机释放失败(作业将在租约过期后被接管)", "id", job.ID, "error", err)
+		return
+	}
+	logx.Info("job: 实例停机,作业已放回队列等待接管", "id", job.ID, "task", job.TaskKey)
+	s.finishAttempt(job.ID, attemptNo, model.AttemptDeferred, "instance shutting down: job released for takeover")
+}
+
 // startAttempt 记录尝试开始(失败只留痕,不阻塞执行主链路)。
 func (s *Service) startAttempt(jobID uint, attemptNo int) {
 	if s.attempts == nil {
@@ -264,7 +296,10 @@ func (s *Service) finishAttempt(jobID uint, attemptNo int, result, note string) 
 	if s.attempts == nil {
 		return
 	}
-	if err := s.attempts.Finish(s.bgCtx, jobID, attemptNo, result, note); err != nil {
+	// 停机路径也会走到这里:bgCtx 已取消,必须用独立短 ctx 才能落库。
+	wctx, wcancel := s.jobWriteCtx()
+	defer wcancel()
+	if err := s.attempts.Finish(wctx, jobID, attemptNo, result, note); err != nil {
 		logx.Warn("job: 尝试收尾写入失败", "job_id", jobID, "attempt", attemptNo, "result", result, "error", err)
 	}
 }
@@ -274,7 +309,10 @@ func (s *Service) finishAttempt(jobID uint, attemptNo int, result, note string) 
 func (s *Service) failJobAndRelease(job model.ExecutionJob, release func(), cause error, attemptNo int) {
 	release()
 	logx.Warn("job: 执行前失败,作业判失败", "id", job.ID, "task", job.TaskKey, "error", cause)
-	if cerr := s.jobs.Complete(s.bgCtx, job.ID, s.instanceID, job.LeaseVersion, 0, cause); cerr != nil {
+	wctx, wcancel := s.jobWriteCtx()
+	cerr := s.jobs.Complete(wctx, job.ID, s.instanceID, job.LeaseVersion, 0, cause)
+	wcancel()
+	if cerr != nil {
 		if oekiterrors.Is(cerr, repository.ErrLeaseLost) {
 			logx.Warn("job: 失败落库时已失锁(作业已被其它实例接管重试)", "id", job.ID)
 			s.finishAttempt(job.ID, attemptNo, model.AttemptLost, "pre-exec complete lost lease: "+cause.Error())

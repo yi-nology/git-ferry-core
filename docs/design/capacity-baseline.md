@@ -80,8 +80,8 @@ GITFERRY_BENCH_MYSQL_DSN='root:benchpass@tcp(127.0.0.1:13306)/gitferry_bench?par
 ```
 
 **已执行**:多 worker 并发/单胜者、租约过期接管、多实例强杀接管、高 RTT。
-**尚未执行**:丢包 / 限速模拟(需 tc/netem 或更强的故障代理)、滚动升级
-(多实例逐个替换)。本节数字只作真实 MySQL 的下界参考,不作生产容量承诺。
+**尚未执行**:丢包 / 限速模拟(需 tc/netem 或更强的故障代理)。滚动升级
+接管已由一之七覆盖。本节数字只作真实 MySQL 的下界参考,不作生产容量承诺。
 
 ## 一之三、Git 仓库规模基线(本地 bare,2026-12-06)
 
@@ -116,23 +116,6 @@ GITFERRY_BENCH_GIT=1 GITFERRY_BENCH_GIT_SIZES=100,1024,10240 \
 
 真实网络(高 RTT/限速/丢包)下的时间还会叠加传输成本,不能直接用本表
 推断生产 push 时长。
-
-## 一之六、MySQL 突发连接中断恢复(2026-12-06)
-
-方法:`service/queue_mysql_fault_test.go`(integration tag)在 MySQL 前挂
-**故障代理**:failing 置位时每 100ms 关闭所有已建立连接(客户端看到
-`connection reset`/`EOF`),n=50+。
-
-结论:
-
-- 故障期间 `Enqueue` 返回错误而不是挂死/panic,调用方可按 at-least-once 重试;
-- 故障移除后,所有失败 key 重试均不报错,且**每个 key 恰好一条 pending
-  作业、可被 Claim**;
-- 重试可能返回 `enqueued=false`:COMMIT 应答在断连中丢失时,服务端可能
-  已提交,重试命中活动槽属于**幂等命中**,任务仍在队列里 —— 调用方不得
-  把 false 当失败再补偿入队(会多算一次代次,只多跑一次,不丢触发);
-- 判据必须是「作业存在且可认领」,不是「第二次返回 true」:孤儿活动槽
-  (`active_job_id` 指向不存在的作业)会让作业数为 0,测试即失败。
 
 ## 一之四、签名恢复演练(端到端,2026-12-06)
 
@@ -171,6 +154,46 @@ GITFERRY_BENCH_GIT=1 GITFERRY_BENCH_GIT_SIZES=100,1024,10240 \
 GITFERRY_BENCH_MYSQL_DSN='...tcp(127.0.0.1:13306)...' GITFERRY_BENCH_RTT_MS=50 \
   go test -tags integration ./service -run TestMySQLQueueRTTBaseline -v -timeout 20m
 ```
+
+## 一之六、MySQL 突发连接中断恢复(2026-12-06)
+
+方法:`service/queue_mysql_fault_test.go`(integration tag)在 MySQL 前挂
+**故障代理**:failing 置位时每 100ms 关闭所有已建立连接(客户端看到
+`connection reset`/`EOF`),n=50+。
+
+结论:
+
+- 故障期间 `Enqueue` 返回错误而不是挂死/panic,调用方可按 at-least-once 重试;
+- 故障移除后,所有失败 key 重试均不报错,且**每个 key 恰好一条 pending
+  作业、可被 Claim**;
+- 重试可能返回 `enqueued=false`:COMMIT 应答在断连中丢失时,服务端可能
+  已提交,重试命中活动槽属于**幂等命中**,任务仍在队列里 —— 调用方不得
+  把 false 当失败再补偿入队(会多算一次代次,只多跑一次,不丢触发);
+- 判据必须是「作业存在且可认领」,不是「第二次返回 true」:孤儿活动槽
+  (`active_job_id` 指向不存在的作业)会让作业数为 0,测试即失败。
+
+## 一之七、滚动升级(优雅停机接管,2026-12-06)
+
+方法:`service/queue_shutdown_test.go`(单测,注入阻塞假执行器精确控制停机时点)
++ `service/queue_mysql_bench_test.go` 的 `TestMySQLQueueRollingUpgradeRelease`
+(真实 MySQL 双连接模拟 A/B 两实例)。
+
+演练序列与结果:
+
+1. A 认领作业开始执行 → A 优雅停机(`Stop` 取消 bgCtx);
+2. **不写 failed 终态**:本次触发若写死 failed 就在升级窗口内丢了;
+3. `Release`:作业回 pending、`lease_until=NULL`、`lease_version+1`,
+   `attempt` 不增(不烧毒丸预算)、`defer_count+1`(非接管重排,推进
+   attempt_no 编号,避免覆盖上一次尝试历史);
+4. B **立即**认领并完成(无需等 5 分钟租约过期),真实 MySQL 实测
+   A(ver=1)释放 → B(ver=3)完成 run=11;A 之后的 `Complete`/`AssertLease`
+   全部 `ErrLeaseLost`,终态与 run_id 不被旧属主覆写。
+
+顺带修掉一个停机缺陷:收尾/退避/尝试历史此前都用已取消的 bgCtx 写库,
+会失败并让作业停在 claimed 等租约过期(升级窗口内重复执行);现统一用
+`WithoutCancel` + 5s 超时的作业写 ctx。边界:被中断的那次执行仍会由
+executor 落一条 failed run(审计事实),随后作业重跑成功 ⇒ 一次升级可能
+出现「failed 后紧跟 success」的通知,但**触发不丢**。
 
 ## 二、口径
 
@@ -218,4 +241,5 @@ GITFERRY_CAPACITY_BASELINE=1 go test ./service/ -run TestCapacityBaseline -count
   [multi-instance-verification.md](multi-instance-verification.md)
 - 2026-12-06 第三轮评审 R1:真实 MySQL 基线(本文一之二)、Push 端到端
   fencing、`RequireSignedManifest` + 分离签名证据。
-- 2026-12-06 R1 补测:Git 10GB 实测(一之三)、MySQL 连接中断恢复(一之六)。
+- 2026-12-06 R1 补测:Git 10GB 实测(一之三)、MySQL 连接中断恢复(一之六)、
+  滚动升级优雅停机接管(一之七)。

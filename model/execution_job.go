@@ -37,8 +37,9 @@ type ExecutionJob struct {
 	// 只记「lease 过期被接管」——崩溃/驱逐的迹象;良性繁忙退避(Reschedule)
 	// 不得烧此预算,否则任务偶尔被占几次就被误判毒丸丢弃。
 	Attempt int `json:"attempt" gorm:"not null;default:0"`
-	// DeferCount 良性繁忙退避次数(Reschedule 每次 +1),与接管次数(Attempt)
-	// 分开记账:执行权被占不是故障,不该进毒丸预算。
+	// DeferCount 非接管重排次数(繁忙退避 Reschedule / 优雅停机释放 Release
+	// 每次 +1),与接管次数(Attempt)分开记账:两者都不是故障,不该进毒丸
+	// 预算;同时推进 attempt_no 编号,保证每次认领的尝试历史行唯一。
 	DeferCount int `json:"deferCount" gorm:"not null;default:0"`
 	// RunID 完成作业对应的运行记录。
 	RunID *uint `json:"runId"`

@@ -234,6 +234,38 @@ func (d *ExecutionJobRepository) Reschedule(ctx context.Context, id uint, owner 
 	return nil
 }
 
+// Release 优雅停机释放(滚动升级):把本人仍持有的 claimed 作业放回 pending
+// 且**立即可认领**(lease_until=NULL),由接管实例重跑。
+//
+// 与 Reschedule 的区别:不增 attempt(不是崩溃接管)、不加退避延迟 ——
+// 停机窗口内作业本就不该等。与 RequeueExpired 的区别:不要求租约过期,
+// 但**要求租约仍有效**:过期属主的执行权存疑(可能已被接管),不得借
+// Release 复活。defer_count +1:与繁忙退避同属「认领了但未执行完整」的
+// 重排,推进 attempt_no 编号(否则下一次认领会复用同一 attempt_no,
+// 覆盖上一次的尝试历史行)。
+//
+// 条件补 status=claimed AND lease_until>now AND lease_version=?(#37);
+// 0 行命中 ⇒ ErrLeaseLost。
+func (d *ExecutionJobRepository) Release(ctx context.Context, id uint, owner string, leaseVersion int64) error {
+	res := d.db.WithContext(ctx).Model(&model.ExecutionJob{}).
+		Where("id = ? AND owner = ? AND status = ? AND lease_until > ? AND lease_version = ?",
+			id, owner, model.JobStatusClaimed, time.Now(), leaseVersion).
+		Updates(map[string]any{
+			"status":        model.JobStatusPending,
+			"owner":         "",
+			"lease_until":   nil,
+			"defer_count":   gorm.Expr("defer_count + 1"),
+			"lease_version": gorm.Expr("lease_version + 1"),
+		})
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return ErrLeaseLost
+	}
+	return nil
+}
+
 // Complete 完成作业:写终态与运行记录 ID,并在**同一事务**里结算代次账本
 // (#36):上推 completed_generation、释放活动槽,若 completed < desired
 // 则再入一个追赶作业 —— 被合并进这次执行的触发不丢。

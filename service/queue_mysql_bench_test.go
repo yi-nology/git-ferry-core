@@ -256,3 +256,78 @@ func TestMySQLQueueBaseline(t *testing.T) {
 	t.Logf("multi-instance kill/takeover: A(ver=%d) lost, B(ver=%d) completed run=%d",
 		verA, verB, *final.RunID)
 }
+
+// TestMySQLQueueRollingUpgradeRelease 滚动升级(真实 MySQL):实例 A 执行中
+// 优雅停机 ⇒ Release 把作业放回 pending 且**立即可认领**(不需要等 5 分钟
+// 租约过期);B 立即接管并完成,旧属主 A 的收尾/fencing 全部失锁。
+func TestMySQLQueueRollingUpgradeRelease(t *testing.T) {
+	dsn := os.Getenv("GITFERRY_BENCH_MYSQL_DSN")
+	if dsn == "" {
+		t.Skip("GITFERRY_BENCH_MYSQL_DSN 未设置,跳过滚动升级接管测试")
+	}
+	dbA, err := gorm.Open(mysql.Open(dsn), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	require.NoError(t, err)
+	sqlA, err := dbA.DB()
+	require.NoError(t, err)
+	sqlA.SetMaxOpenConns(8)
+	require.NoError(t, dbA.AutoMigrate(&model.ExecutionJob{}, &model.ExecutionTaskState{}))
+	require.NoError(t, dbA.Exec("DELETE FROM execution_jobs").Error)
+	require.NoError(t, dbA.Exec("DELETE FROM execution_task_states").Error)
+
+	dbB, err := gorm.Open(mysql.Open(dsn), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	require.NoError(t, err)
+	sqlB, err := dbB.DB()
+	require.NoError(t, err)
+	sqlB.SetMaxOpenConns(8)
+	t.Cleanup(func() { _ = sqlA.Close(); _ = sqlB.Close() })
+
+	dA := repository.NewExecutionJobRepository(dbA)
+	dB := repository.NewExecutionJobRepository(dbB)
+	ctx := context.Background()
+
+	// A 入队并认领(执行中)
+	_, err = dA.Enqueue(ctx, "rolling-upgrade", model.TriggerManual, nil)
+	require.NoError(t, err)
+	ids, err := dA.ListPendingIDs(ctx, 1)
+	require.NoError(t, err)
+	require.Len(t, ids, 1)
+	id := ids[0]
+	claimed, err := dA.Claim(ctx, id, "instance-a", time.Minute)
+	require.NoError(t, err)
+	require.True(t, claimed)
+	jobA, err := dA.FindByID(ctx, id)
+	require.NoError(t, err)
+	verA := jobA.LeaseVersion
+
+	// A 优雅停机:释放而不是写 failed / 等租约过期
+	require.NoError(t, dA.Release(ctx, id, "instance-a", verA))
+	released, err := dA.FindByID(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, model.JobStatusPending, released.Status)
+	require.Nil(t, released.LeaseUntil, "释放后必须立即可认领")
+	require.Equal(t, 0, released.Attempt, "停机释放不烧毒丸预算")
+	require.Equal(t, 1, released.DeferCount)
+
+	// B 立即接管(无需拨租约时钟),完成终态
+	claimed, err = dB.Claim(ctx, id, "instance-b", time.Minute)
+	require.NoError(t, err)
+	require.True(t, claimed, "滚动升级必须立即可接管,不得等租约过期")
+	jobB, err := dB.FindByID(ctx, id)
+	require.NoError(t, err)
+	require.NoError(t, dB.Complete(ctx, id, "instance-b", jobB.LeaseVersion, 11, nil))
+
+	// 旧属主任何收尾都必须失锁,终态不被覆写
+	require.ErrorIs(t, dA.Complete(ctx, id, "instance-a", verA, 99, nil), repository.ErrLeaseLost)
+	require.ErrorIs(t, dA.AssertLease(ctx, id, "instance-a", verA), repository.ErrLeaseLost)
+	final, err := dA.FindByID(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, model.JobStatusSucceeded, final.Status)
+	require.NotNil(t, final.RunID)
+	require.Equal(t, uint(11), *final.RunID)
+	t.Logf("rolling upgrade: A(ver=%d) released; B took over immediately (ver=%d) run=%d",
+		verA, jobB.LeaseVersion, *final.RunID)
+}
