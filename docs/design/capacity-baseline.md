@@ -23,6 +23,49 @@
 | 存储 | sqlite(glebarez,:memory:,单写者,`SetMaxOpenConns(1)`) |
 | 队列配置 | 逐条 Enqueue(不同 task key,活动槽唯一索引生效);派发循环 ListPendingIDs(batch=8)→ Claim → Complete |
 
+## 一之二、真实 MySQL 基线(R1 补测,2026-12-06)
+
+上一节的 SQLite 内存数字补充一档**真实 MySQL**,回答「换成生产存储引擎后队列成本如何」。
+方法:`service/queue_mysql_bench_test.go`(`//go:build integration`,CI 默认不编译)。
+
+环境:
+
+| 项 | 值 |
+|---|---|
+| MySQL | 8.0.46(Linux aarch64 容器 `mysql:8.0`),本机回环 `127.0.0.1:13306` |
+| Go | go1.27.4 darwin/arm64 |
+| 连接池 | MaxOpen=32 / MaxIdle=32(基线本身串行使用) |
+| 表 | `execution_jobs` + `execution_task_states`(全新库) |
+
+结果(3 次运行,2026-12-06):
+
+| 场景 | 吞吐 | 延迟 |
+|---|---|---|
+| 入队 100 | 211–247/s | — |
+| 入队 1,000 | 196–269/s | — |
+| 入队 10,000 | 273–324/s | — |
+| 认领 1,000(单 worker) | 256–676/s | p50 1.3–3.0 ms / p95 2.3–8.6 ms / p99 3.4–18.0 ms / max 14–94 ms |
+
+口径与 SQLite 节一致(串行 Enqueue 含代次 upsert + 活动槽;Claim 逐条),
+但**不能与 SQLite 内存数字直接比较**:引擎、事务/flush 路径、网络往返均不同。
+容器与主机共享磁盘,`fsync` 抖动直接体现在 p99 区间(3.4 ms 与 18 ms 是 IO 竞争,
+不是代码路径变化);本表按串行下界记录。
+
+复现:
+
+```bash
+docker run -d --name gitferry-mysql-bench \
+  -e MYSQL_ROOT_PASSWORD=benchpass -e MYSQL_DATABASE=gitferry_bench \
+  -p 13306:3306 mysql:8.0
+
+GITFERRY_BENCH_MYSQL_DSN='root:benchpass@tcp(127.0.0.1:13306)/gitferry_bench?parseTime=true&loc=Local&charset=utf8mb4' \
+  go test -tags integration ./service -run TestMySQLQueueBaseline -v
+```
+
+**尚未执行**:3/5/10 worker 并发、滚动升级/强杀、100 MB–10 GB 仓库的
+fetch/push、高 RTT/丢包、Push 中断与恢复演练。上述矩阵落地前,本节数字
+只作真实 MySQL 的下界参考,不作生产容量承诺。
+
 ## 二、口径
 
 - **入队吞吐**:连续 Enqueue 不同任务,solo 阶段计时(含每条的代次
@@ -67,3 +110,5 @@ GITFERRY_CAPACITY_BASELINE=1 go test ./service/ -run TestCapacityBaseline -count
 
 - ROADMAP R4.4;issue git-ferry-core#57;矩阵验收见
   [multi-instance-verification.md](multi-instance-verification.md)
+- 2026-12-06 第三轮评审 R1:真实 MySQL 基线(本文一之二)、Push 端到端
+  fencing、`RequireSignedManifest` + 分离签名证据。

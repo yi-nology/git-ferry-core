@@ -214,6 +214,100 @@ func LoadManifest(backupDir string) (*BackupManifest, error) {
 	return &m, nil
 }
 
+// ManifestPath 清单文件的绝对路径(签名证据绑定用)。
+func ManifestPath(backupDir string) string {
+	return filepath.Join(backupDir, manifestFileName)
+}
+
+// signatureEvidenceFileName 分离存储的签名证据文件名。
+const signatureEvidenceFileName = "backup-manifest.sig.json"
+
+// ManifestSignatureEvidence 与备份目录分离存储的签名证据:
+// 绑定「清单文件内容哈希 + 签名块」。备份包与清单一同被替换时,
+// 只要证据目录未被同步篡改,哈希绑定就会失配而拒绝恢复。
+type ManifestSignatureEvidence struct {
+	Version        int               `json:"version"`
+	ManifestSHA256 string            `json:"manifest_sha256"`
+	Signature      ManifestSignature `json:"signature"`
+	RecordedAt     time.Time         `json:"recorded_at"`
+}
+
+// SaveSignatureEvidence 把清单哈希与签名块写入独立证据目录(0600)。
+// signatureDir 为空或清单未签名 ⇒ 报错(fail-closed,不静默跳过)。
+func SaveSignatureEvidence(manifestPath, signatureDir string, sig *ManifestSignature) error {
+	if signatureDir == "" {
+		return oekiterrors.New("signature evidence: directory is empty")
+	}
+	if sig == nil {
+		return oekiterrors.New("signature evidence: manifest is unsigned")
+	}
+	sum, err := fileSHA256(manifestPath)
+	if err != nil {
+		return oekiterrors.Wrap(err, "hash manifest for evidence")
+	}
+	ev := ManifestSignatureEvidence{
+		Version:        1,
+		ManifestSHA256: sum,
+		Signature:      *sig,
+		RecordedAt:     time.Now().UTC(),
+	}
+	data, err := json.MarshalIndent(ev, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(signatureDir, 0o700); err != nil {
+		return oekiterrors.Wrap(err, "create signature evidence dir")
+	}
+	path := filepath.Join(signatureDir, signatureEvidenceFileName)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		return oekiterrors.Wrap(err, "write signature evidence")
+	}
+	return nil
+}
+
+// VerifySignatureEvidence 校验分离签名证据与当前清单/签名一致且验签通过:
+//  1. 证据存在且可解析(缺失/损坏 ⇒ 拒绝);
+//  2. 当前清单文件哈希 == 证据绑定哈希(清单被替换 ⇒ 拒绝);
+//  3. 清单内嵌签名块 == 证据签名块(证据与清单来自同一次签名);
+//  4. HMAC-SHA256 验签通过(无密钥无法伪造)。
+func VerifySignatureEvidence(manifestPath, signatureDir, key string) error {
+	if signatureDir == "" {
+		return oekiterrors.New("signature evidence: directory is empty")
+	}
+	path := filepath.Join(signatureDir, signatureEvidenceFileName)
+	data, err := os.ReadFile(path) //nolint:gosec // 内部路径
+	if err != nil {
+		return oekiterrors.Wrap(err, "load signature evidence")
+	}
+	var ev ManifestSignatureEvidence
+	if err := json.Unmarshal(data, &ev); err != nil {
+		return oekiterrors.Wrap(err, "decode signature evidence")
+	}
+	sum, err := fileSHA256(manifestPath)
+	if err != nil {
+		return oekiterrors.Wrap(err, "hash manifest")
+	}
+	if sum != ev.ManifestSHA256 {
+		return oekiterrors.New("签名证据与当前清单不符(清单可能被替换),拒绝恢复")
+	}
+	m, err := LoadManifest(filepath.Dir(manifestPath))
+	if err != nil {
+		return oekiterrors.Wrap(err, "load manifest for evidence")
+	}
+	if m.Signature == nil {
+		return oekiterrors.New("签名证据存在但清单未签名,拒绝恢复")
+	}
+	if m.Signature.Value != ev.Signature.Value ||
+		m.Signature.Algorithm != ev.Signature.Algorithm ||
+		!m.Signature.SignedAt.Equal(ev.Signature.SignedAt) {
+		return oekiterrors.New("签名证据与清单签名块不一致,拒绝恢复")
+	}
+	if err := m.VerifySignature(key); err != nil {
+		return oekiterrors.Wrap(err, "signature evidence verify")
+	}
+	return nil
+}
+
 // ManifestVerifyResult 清单校验结果。
 type ManifestVerifyResult struct {
 	OK bool `json:"ok"`

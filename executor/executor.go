@@ -910,7 +910,7 @@ func (e *Executor) push(ctx context.Context, dir string, task *model.SyncTask, r
 		}
 	}
 
-	_, err := e.backend.Push(ctx, gitbackend.PushOptions{
+	_, err := e.pushRefs(ctx, gitbackend.PushOptions{
 		RepoPath: dir,
 		Remote:   RemoteTarget,
 		RefSpecs: refSpecs,
@@ -918,6 +918,10 @@ func (e *Executor) push(ctx context.Context, dir string, task *model.SyncTask, r
 		Auth:     e.authConfig(ctx, repo, platform),
 	})
 	if err != nil {
+		// fencing 失败不探测远端:执行权已不归本人,结果由新属主重跑收敛。
+		if oekiterrors.Is(err, ErrPushLeaseLost) {
+			return usedApproval, approvalTargetRef, approvalBranch, err
+		}
 		// 多 refSpec 一次推送可能**部分推进**(部分分支被拒、其余已落地)。
 		// #56:逐 ref 探测目标端,证实部分推进 ⇒ 标记 partialPushError,
 		// 聚合层(AggregateRunStatus)落 run=partial —— 不再一律按 failed,
@@ -1041,7 +1045,7 @@ func (e *Executor) pushTags(ctx context.Context, dir string, task *model.SyncTas
 	auth := e.authConfig(ctx, repo, platform)
 	// 批量推(常见情况一次到位)
 	bulkErr := error(nil)
-	if _, err := e.backend.Push(ctx, gitbackend.PushOptions{
+	if _, err := e.pushRefs(ctx, gitbackend.PushOptions{
 		RepoPath: dir,
 		Remote:   RemoteTarget,
 		RefSpecs: []string{"refs/tags/*:refs/tags/*"},
@@ -1061,7 +1065,7 @@ func (e *Executor) pushTags(ctx context.Context, dir string, task *model.SyncTas
 	}
 	var failed []string
 	for _, t := range tags {
-		if err := e.backend.PushTag(ctx, dir, RemoteTarget, t.Name, auth); err != nil {
+		if err := e.pushTagLeased(ctx, dir, RemoteTarget, t.Name, auth); err != nil {
 			failed = append(failed, t.Name)
 		}
 	}
@@ -1087,7 +1091,7 @@ func (e *Executor) pruneRemoteBranch(ctx context.Context, dir, branch string, re
 		return nil
 	}
 	spec := fmt.Sprintf(":refs/heads/%s", branch)
-	_, err := e.backend.Push(ctx, gitbackend.PushOptions{
+	_, err := e.pushRefs(ctx, gitbackend.PushOptions{
 		RepoPath: dir,
 		Remote:   RemoteTarget,
 		RefSpecs: []string{spec},

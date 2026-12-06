@@ -136,8 +136,20 @@ func (s *Service) BuildBackupManifest() (*executor.BackupManifest, error) {
 			return nil, oekiterrors.Wrap(serr, "sign manifest")
 		}
 	}
-	if _, err := executor.SaveManifest(m); err != nil {
+	path, err := executor.SaveManifest(m)
+	if err != nil {
 		return nil, err
+	}
+	// 分离签名证据(R1):配置证据目录时写「清单哈希 + 签名块」到备份目录
+	// 之外;配置了目录却拿不出签名(未配 BackupSignKey)必须 fail-closed,
+	// 否则恢复侧会以为证据存在而实际缺失。
+	if s.config.Sync.BackupSignatureDir != "" {
+		if m.Signature == nil {
+			return nil, oekiterrors.New("BackupSignatureDir 已配置但清单未签名:请先配置 BackupSignKey")
+		}
+		if serr := executor.SaveSignatureEvidence(path, s.config.Sync.BackupSignatureDir, m.Signature); serr != nil {
+			return nil, oekiterrors.Wrap(serr, "save signature evidence")
+		}
 	}
 	return m, nil
 }

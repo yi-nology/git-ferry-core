@@ -95,6 +95,10 @@ func (s *Service) RestoreBundle(ctx context.Context, name, destDir string) error
 // 开启 ⇒ fail-closed 拒绝(删清单再换包的绕过路径闭合);
 // 关闭 ⇒ 存量兼容放行(升级路径:先全量生成清单再开开关)。
 // 「读取失败但清单文件存在」两种取态下都报错(损坏 ≠ 缺失)。
+//
+// R1:BackupRequireSignedManifest 在清单存在的基础上再要求「已签名 +
+// 密钥已配置 + 分离证据目录已配置且绑定校验通过」——备份包与清单被
+// 同时替换时,证据目录里的清单哈希绑定会失配,拒绝恢复。
 func (s *Service) checkRestoreGate(dir, name string) error {
 	manifest, err := executor.LoadManifest(dir)
 	if err != nil {
@@ -107,6 +111,24 @@ func (s *Service) checkRestoreGate(dir, name string) error {
 				":先执行清单生成(BuildBackupManifest)后再恢复")
 		}
 		return nil
+	}
+	// 闸 0:签名强化(可选,默认关闭)
+	if s.config.Sync.BackupRequireSignedManifest {
+		if s.config.Sync.BackupSignKey == "" {
+			return oekiterrors.New("BackupRequireSignedManifest 已开启但未配置 BackupSignKey,拒绝恢复")
+		}
+		if manifest.Signature == nil {
+			return oekiterrors.New("备份清单未签名,BackupRequireSignedManifest 已开启,拒绝恢复")
+		}
+		if s.config.Sync.BackupSignatureDir == "" {
+			return oekiterrors.New("BackupRequireSignedManifest 已开启但未配置 BackupSignatureDir" +
+				"(签名证据须与备份分离),拒绝恢复")
+		}
+		if verr := executor.VerifySignatureEvidence(
+			executor.ManifestPath(dir), s.config.Sync.BackupSignatureDir,
+			s.config.Sync.BackupSignKey); verr != nil {
+			return oekiterrors.Wrap(verr, "签名证据校验失败,拒绝恢复")
+		}
 	}
 	// 闸 1:签名
 	if manifest.Signature != nil {

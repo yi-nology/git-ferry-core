@@ -187,6 +187,24 @@ func (d *ExecutionJobRepository) RenewLease(ctx context.Context, id uint, owner 
 	return nil
 }
 
+// AssertLease 只读校验本实例仍是作业的当前属主(不续租、不改状态)。
+// 供长耗时的外部副作用(executor 的 Git Push)在写入前后做 fencing 断言:
+// 失锁 ⇒ ErrLeaseLost,旧属主必须在远端写入前停手;写入后才发现失锁
+// 也必须让本次执行以失败告终(结果不具权威性,由新属主重跑收敛)。
+func (d *ExecutionJobRepository) AssertLease(ctx context.Context, id uint, owner string, leaseVersion int64) error {
+	var n int64
+	if err := d.db.WithContext(ctx).Model(&model.ExecutionJob{}).
+		Where("id = ? AND owner = ? AND status = ? AND lease_until > ? AND lease_version = ?",
+			id, owner, model.JobStatusClaimed, time.Now(), leaseVersion).
+		Count(&n).Error; err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrLeaseLost
+	}
+	return nil
+}
+
 // Reschedule 执行权被占(良性繁忙)的退避重排:作业放回 pending,
 // **attempt 不增**(毒丸预算只留给「lease 过期被接管」的崩溃接管场景,
 // 见 RequeueExpired——良性繁忙烧光毒丸预算会把作业误判成毒丸丢弃);
