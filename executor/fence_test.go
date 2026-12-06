@@ -20,6 +20,11 @@ type fencePushBackend struct {
 	tagErr    error
 	// atomicCapable 模拟 native(支持 --atomic)/ gogit(不支持)。
 	atomicCapable bool
+	// atomicUnsupportedOnce 模拟「远端不认识 --atomic」:首次携带 Atomic
+	// 的 Push 返回 ErrAtomicPushUnsupported,其余正常。
+	atomicUnsupportedOnce bool
+	// pushAtoms 记录每次 Push 的 Atomic 取值(降级断言用)。
+	pushAtoms []bool
 	// lastPushOpts 记录最后一次 Push 的选项(原子语义断言用)。
 	lastPushOpts gitbackend.PushOptions
 }
@@ -28,7 +33,11 @@ func (b *fencePushBackend) SupportsAtomicPush() bool { return b.atomicCapable }
 
 func (b *fencePushBackend) Push(_ context.Context, opts gitbackend.PushOptions) (*gitbackend.PushResult, error) {
 	atomic.AddInt32(&b.pushCalls, 1)
+	b.pushAtoms = append(b.pushAtoms, opts.Atomic)
 	b.lastPushOpts = opts
+	if b.atomicUnsupportedOnce && opts.Atomic && len(b.pushAtoms) == 1 {
+		return nil, gitbackend.ErrAtomicPushUnsupported
+	}
 	return &gitbackend.PushResult{}, b.pushErr
 }
 
@@ -152,4 +161,37 @@ func TestPushRefs_GogitNoAtomic(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.False(t, b.lastPushOpts.Atomic)
+}
+
+// TestPushRefs_AtomicFallbackWhenRemoteUnsupported 远端不认识 --atomic:
+// 首次失败后降级重推一次(不把能力缺失当业务失败)。
+func TestPushRefs_AtomicFallbackWhenRemoteUnsupported(t *testing.T) {
+	b := &fencePushBackend{atomicCapable: true, atomicUnsupportedOnce: true}
+	e := &Executor{backend: b}
+	_, err := e.pushRefs(context.Background(), gitbackend.PushOptions{
+		RefSpecs: []string{"refs/heads/a:refs/heads/a", "refs/heads/b:refs/heads/b"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []bool{true, false}, b.pushAtoms, "必须先原子请求、再降级一次")
+	assert.False(t, b.lastPushOpts.Atomic)
+}
+
+// TestForceWithLeaseOptions 强推形态:单分支+已知 SHA ⇒ 条件强推;
+// 多分支/未知 SHA ⇒ 保持 --force(TD-3 第二步边界)。
+func TestForceWithLeaseOptions(t *testing.T) {
+	force, lease := forceWithLeaseOptions(false, false, "main", "abc")
+	assert.False(t, force)
+	assert.Nil(t, lease)
+
+	force, lease = forceWithLeaseOptions(true, false, "main", "abc")
+	assert.False(t, force, "条件强推本身即 force 语义")
+	assert.Equal(t, map[string]string{"refs/heads/main": "abc"}, lease)
+
+	force, lease = forceWithLeaseOptions(true, true, "main", "abc")
+	assert.True(t, force, "多分支暂不适配逐 ref 期望值")
+	assert.Nil(t, lease)
+
+	force, lease = forceWithLeaseOptions(true, false, "main", "")
+	assert.True(t, force, "目标 SHA 未知只能退回 --force")
+	assert.Nil(t, lease)
 }

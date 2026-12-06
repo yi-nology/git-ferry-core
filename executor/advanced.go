@@ -261,6 +261,12 @@ func (e *Executor) checkDivergenceForBranch(ctx context.Context, dir, sourceBran
 		return false, "", nil
 	}
 	if behind == 0 {
+		// 无分歧也返回目标端当前 SHA(TD-3 第二步):调用方用它做
+		// --force-with-lease 的目标端 CAS,覆盖「检查后到 push 前被推进」
+		// 的窗口。解析失败退回空(与历史行为一致,不阻塞非分歧强推)。
+		if sha, serr := e.backend.RevParse(ctx, dir, targetRef); serr == nil {
+			return false, sha, nil
+		}
 		return false, "", nil
 	}
 	count := fmt.Sprintf("%d", behind)
@@ -273,6 +279,10 @@ func (e *Executor) checkDivergenceForBranch(ctx context.Context, dir, sourceBran
 			fmt.Sprintf("predemote-%s-%s.bundle", strutil.SanitizeFileToken(targetBranch), time.Now().Format("20060102-150405")))
 		if _, berr := e.gitOutput(ctx, dir, "bundle", "create", snap, targetRef); berr != nil {
 			return false, "", oekiterrors.Wrap(berr, "backup_on_demand snapshot failed; refusing to overwrite divergent branch")
+		}
+		// 返回快照对应的目标 SHA,供 push 侧做 --force-with-lease。
+		if sha, serr := e.backend.RevParse(ctx, dir, targetRef); serr == nil {
+			return false, sha, nil
 		}
 		return false, "", nil
 	}
