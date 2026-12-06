@@ -7,8 +7,11 @@
 > Backup-Restore(bundle_ops/manifest/dr_service)。
 >
 > **2026-12-06 消化进度**:TD-1 已由 `BackupRequireManifest`(#78)关闭;
-> TD-12 已由 R0 的 Run 快照修复关闭;TD-5/6/7/9/11 已在 core v0.72.0 实现
-> (见各条目标题 ✅)。TD-3 仍待 SDK atomic push 协同,TD-4/8/10 按需。
+> TD-12 已由 R0 的 Run 快照修复关闭;TD-5/6/7/9/11 已在 core v0.72.0 实现;
+> TD-2 已在 core v0.73.0 实现(`backup_meta_dir`);TD-4 采用「直跑由 run
+> 记录承担」口径并在代码声明;TD-10 已加启动告警(现实现默认落用户缓存
+> 目录的专属子目录)。**仅剩 TD-3(SDK atomic push 协同)与 TD-8(公平性,
+> 需生产分布观察,非缺陷)。**
 
 ## P0(下轮优先)
 
@@ -20,7 +23,7 @@
 - **重构方案**:配置开关 `BackupRequireManifest`(默认 false 过渡一个版本,下个 breaking 版默认 true)——清单缺失直接拒绝恢复;同时 manifest 落盘路径与备份目录分离(见 TD-2)后,删备份目录不再连带删证据。
 - **工作量**:0.5 天。
 
-### TD-2 清单/演练历史/审计与备份同目录同权限
+### TD-2 ✅ 清单/演练历史/审计与备份同目录同权限
 
 - **现象**:manifest(`executor/manifest.go` manifestFileName)、演练历史(`service/dr_service.go:258` drillHistoryPath → `<backupDir>/drill-history.jsonl`)与备份包同目录。能写备份目录的主体(无论是服务还是攻击者)同时能改写或删除完整性证据。审计哈希链(operation_logs)在 DB 侧,是唯一异位的证据面。
 - **位置**:`service/dr_service.go:258`、`executor/manifest.go:39`(manifestFileName 常量所在构造)。
@@ -38,7 +41,7 @@
 
 ## P1
 
-### TD-4 直跑路径(非队列模式)没有尝试历史
+### TD-4 ✅ 直跑路径(非队列模式)没有尝试历史
 
 - **现象**:`execution_attempts`(#55)只在 `executeJob`(队列派发)写入;`RunTaskAsync`/`RunTaskWithTrigger` 直跑路径(service/task.go)没有 Start/Finish。durable_queue=false 的部署答不了「这个任务今天跑了几次、每次多久」——只有 run 记录(业务结果)。
 - **位置**:`service/queue.go`(startAttempt/finishAttempt 仅队列路径)、`service/task.go:241-252`(直跑收尾)。
@@ -88,7 +91,7 @@
 - **重构方案**:口径二选一——同生命周期(审计要求 30 天时作业也留 30 天);或 attempts 增加 task_key 冗余列,作业删除后仍可按任务聚合查询。后者 0.5 天。
 - **工作量**:0.5 天。
 
-### TD-10 History Sync 的 apply 工作目录默认临时目录
+### TD-10 ✅ History Sync 的 apply 工作目录默认临时目录
 
 - **现象**:`HistoryWorkDir` 为空时落到系统临时目录(`service/history_channel_service.go:1344`);文档已建议持久目录,但默认值下系统清理临时文件会删掉「apply 之后待 push」的产物(代码注释自己声明了这个风险)。
 - **位置**:`service/history_channel_service.go:1344`。

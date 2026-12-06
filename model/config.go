@@ -152,6 +152,13 @@ type SyncConfig struct {
 	// BuildBackupManifest 写入 backup-manifest.sig.json(清单 SHA256 + 签名块);
 	// 空 = 不落分离证据。RequireSignedManifest 开启时本项必须配置。
 	BackupSignatureDir string `yaml:"backup_signature_dir" env:"GIT_SYNC_BACKUP_SIGNATURE_DIR"`
+	// BackupMetaDir 备份元数据目录(TD-2):清单(backup-manifest.json)与
+	// 演练历史(drill-history.jsonl)写到这里,与备份包分离 —— 能写备份目录
+	// 的主体不能连带改写/删除完整性证据(配合 BackupSignatureDir 的签名证据,
+	// 三层证据异位)。空 = 仍写 BackupDir(存量兼容)。
+	// 注意:分离后恢复/校验需要同时提供元数据目录;异地恢复时备份包与
+	// 元数据目录必须分别恢复。
+	BackupMetaDir string `yaml:"backup_meta_dir" env:"GIT_SYNC_BACKUP_META_DIR"`
 	// DrillCron 全局 DR 演练计划(#58):cron 表达式,到点自动演练备份目录
 	// 全部 bundle 并落哈希链历史;演练失败进告警链路(outbox dr.drill_failed)。
 	// 空 = 不配置全局计划(任务级计划经 UpsertDrillSchedule 管理)。

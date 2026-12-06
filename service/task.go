@@ -172,6 +172,9 @@ func (s *Service) RunTaskAsync(taskKey, trigger string, webhookEventID *uint) er
 			return
 		}
 		run, err := s.executor.Execute(s.bgCtx, task, trigger, webhookEventID)
+		// 直跑路径不写 execution_attempts(TD-4 口径):单实例模式的观测
+		// 由 run 记录 + task.last_status 承担;逐次尝试历史是队列(多实例)
+		// 语义。durable_queue=true 时入口已改走 executeJob,自动具备 attempt。
 		if err != nil {
 			// 结果已落 run 记录,这里仅留痕
 			logx.Warn("async task run failed", "task", taskKey, "error", err)

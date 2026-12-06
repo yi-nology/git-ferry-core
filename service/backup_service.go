@@ -100,7 +100,8 @@ func (s *Service) RestoreBundle(ctx context.Context, name, destDir string) error
 // 密钥已配置 + 分离证据目录已配置且绑定校验通过」——备份包与清单被
 // 同时替换时,证据目录里的清单哈希绑定会失配,拒绝恢复。
 func (s *Service) checkRestoreGate(dir, name string) error {
-	manifest, err := executor.LoadManifest(dir)
+	metaDir := s.backupMetaDir()
+	manifest, err := executor.LoadManifest(metaDir)
 	if err != nil {
 		if !errors.Is(err, fs.ErrNotExist) {
 			return oekiterrors.Wrap(err, "load backup manifest")
@@ -129,7 +130,7 @@ func (s *Service) checkRestoreGate(dir, name string) error {
 				"(签名证据须与备份分离),拒绝恢复")
 		}
 		if verr := executor.VerifySignatureEvidence(
-			executor.ManifestPath(dir), s.config.Sync.BackupSignatureDir,
+			executor.ManifestPath(metaDir), s.config.Sync.BackupSignatureDir,
 			signKey); verr != nil {
 			return oekiterrors.Wrap(verr, "签名证据校验失败,拒绝恢复")
 		}

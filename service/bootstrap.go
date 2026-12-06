@@ -99,3 +99,11 @@ func ensureTempDir(dir string) error {
 	}
 	return nil
 }
+
+// ensureDir 创建目录(备份元数据目录等,TD-2 独立目录)。
+func ensureDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return oekiterrors.Wrap(err, "create dir failed")
+	}
+	return nil
+}

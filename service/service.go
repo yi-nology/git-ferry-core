@@ -193,6 +193,17 @@ func NewService(cfg *Config, opts ...Option) (*Service, error) {
 	if err := ensureTempDir(cfg.Git.TempDir); err != nil {
 		return nil, err
 	}
+	// 备份元数据目录(TD-2):清单/演练历史写这里,启动时确保存在。
+	if metaDir := cfg.Sync.BackupMetaDir; metaDir != "" {
+		if err := ensureDir(metaDir); err != nil {
+			return nil, err
+		}
+	}
+	// TD-10:历史同步产物未配持久目录时落在用户缓存目录,系统清理可能
+	// 删掉「apply 之后待 push」的产物;生产部署应显式配置。
+	if cfg.Sync.HistoryWorkDir == "" {
+		logx.Warn("sync.history_work_dir 未配置:历史同步产物将落在用户缓存目录,系统清理可能删除待推送产物;生产建议配持久目录")
+	}
 	repositories, err := initRepositories(db)
 	if err != nil {
 		return nil, err
