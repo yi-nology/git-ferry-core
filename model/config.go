@@ -138,6 +138,15 @@ type SyncConfig struct {
 	// 再开开关;下一破坏性版本默认值翻转。清单存在时无论开关如何都走
 	// 签名+哈希闸(开关只管「缺清单」这一态)。
 	BackupRequireManifest bool `yaml:"backup_require_manifest" env:"GIT_SYNC_BACKUP_REQUIRE_MANIFEST"`
+	// BackupRequireSignedManifest 恢复门签名强化(R1):开启后清单必须带
+	// 签名、BackupSignKey 必须配置,且 BackupSignatureDir 必须配置并校验
+	// 分离证据 —— 「备份包 + 清单同时被替换」在证据目录未被同步篡改时
+	// 由哈希绑定拦下。仅管签名面;缺清单仍由 BackupRequireManifest 决定。
+	BackupRequireSignedManifest bool `yaml:"backup_require_signed_manifest" env:"GIT_SYNC_BACKUP_REQUIRE_SIGNED_MANIFEST"`
+	// BackupSignatureDir 签名证据目录(与 BackupDir 分离):
+	// BuildBackupManifest 写入 backup-manifest.sig.json(清单 SHA256 + 签名块);
+	// 空 = 不落分离证据。RequireSignedManifest 开启时本项必须配置。
+	BackupSignatureDir string `yaml:"backup_signature_dir" env:"GIT_SYNC_BACKUP_SIGNATURE_DIR"`
 	// DrillCron 全局 DR 演练计划(#58):cron 表达式,到点自动演练备份目录
 	// 全部 bundle 并落哈希链历史;演练失败进告警链路(outbox dr.drill_failed)。
 	// 空 = 不配置全局计划(任务级计划经 UpsertDrillSchedule 管理)。

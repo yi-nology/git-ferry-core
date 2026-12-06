@@ -2,6 +2,29 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### Added
+
+- **Push 端到端 fencing（R1）**：`ExecutionJobRepository.AssertLease` 只读校验
+  owner/status/lease_until/lease_version；队列 worker 把租约断言注入执行 ctx，
+  executor 在所有远端 ref/tag 写入前后各断言一次。写前失锁不触碰远端；写后
+  失锁即使 push 成功也判本次执行失败，由新属主重跑收敛。非队列直跑无租约 ⇒
+  fence 为 no-op。残余边界：go-git 无 force-with-lease，pre 断言到 push 完成
+  之间不存在目标端原子 CAS。
+- **RequireSignedManifest + 分离签名证据（R1）**：新增
+  `backup_require_signed_manifest` 与 `backup_signature_dir`；开启后恢复要求
+  清单已签名、密钥已配置、证据目录已配置且「清单哈希 + 签名块」绑定校验通过。
+  备份包与清单被同时替换时证据哈希失配即拒绝；配了证据目录但未配签名密钥时
+  清单生成 fail-closed。
+- **真实 MySQL 队列基线**：`queue_mysql_bench_test.go`（integration tag）与
+  `docs/design/capacity-baseline.md` 新增实测档位（入队 196–324/s，Claim
+  p50 1.3–3.0ms / p99 3.4–18ms）。
+
+### Compatibility
+
+- 两个开关默认关闭，存量行为不变；`backup_signature_dir` 为可选项。
+
 ## [v0.69.0] - 2026-12-06
 
 ### Added

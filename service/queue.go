@@ -12,6 +12,7 @@ import (
 	"github.com/oekit/concurrency/loop"
 	oekiterrors "github.com/oekit/pkg/errors"
 	"github.com/oekit/pkg/stringx"
+	"github.com/yi-nology/git-ferry-core/executor"
 	"github.com/yi-nology/git-ferry-core/model"
 	"github.com/yi-nology/git-ferry-core/repository"
 )
@@ -202,6 +203,15 @@ func (s *Service) executeJob(job model.ExecutionJob) {
 		// 覆写、续租中的作业不被 reaper 重放。
 		execCtx, cancelExec := context.WithCancel(s.bgCtx)
 		defer cancelExec()
+		// Push 端到端 fencing:把「仍是当前属主」的断言随 ctx 注入 executor,
+		// 每次远端写入前后各校验一次。失锁时 execCtx 可能已被续租协程取消,
+		// 断言必须用 WithoutCancel 的派生 ctx 查库 —— 否则看到的只会是
+		// context canceled,而不是真实的租约状态。
+		execCtx = executor.WithFence(execCtx, func(ctx context.Context) error {
+			qctx, qcancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer qcancel()
+			return s.jobs.AssertLease(qctx, job.ID, s.instanceID, job.LeaseVersion)
+		})
 		stopRenew := make(chan struct{})
 		renewDone := make(chan struct{})
 		async.GoSafe(func() {

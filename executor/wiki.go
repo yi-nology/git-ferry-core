@@ -162,7 +162,7 @@ func (e *Executor) syncWiki(ctx context.Context, workDir string, task *model.Syn
 	}
 	var failed []string
 	for _, b := range branches {
-		_, perr := e.backend.Push(ctx, gitbackend.PushOptions{
+		_, perr := e.pushRefs(ctx, gitbackend.PushOptions{
 			RepoPath: wikiDir,
 			Remote:   RemoteTarget,
 			RefSpecs: []string{"refs/heads/" + b + ":refs/heads/" + b},

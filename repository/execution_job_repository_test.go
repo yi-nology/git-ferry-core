@@ -352,6 +352,35 @@ func TestExecutionJob_CompleteRejectedAfterPoison(t *testing.T) {
 	assert.Nil(t, job.RunID, "旧属主的 run_id 不得写入")
 }
 
+// TestExecutionJob_AssertLeaseFencing Push 前的租约断言:本人 + 纪元一致
+// 才放行;被接管(纪元推进)/ 换 owner / 租约过期都必须 ErrLeaseLost。
+func TestExecutionJob_AssertLeaseFencing(t *testing.T) {
+	d := setupJobTestDB(t)
+	ctx := context.Background()
+	enq, err := d.Enqueue(ctx, "task-assert", model.TriggerManual, nil)
+	require.NoError(t, err)
+	require.True(t, enq)
+	ids, err := d.ListPendingIDs(ctx, 10)
+	require.NoError(t, err)
+	require.NotEmpty(t, ids)
+	id := ids[0]
+	claimed, err := d.Claim(ctx, id, "worker-a", time.Minute)
+	require.NoError(t, err)
+	require.True(t, claimed)
+	ver := leaseVersion(t, d, id)
+
+	require.NoError(t, d.AssertLease(ctx, id, "worker-a", ver))
+
+	// 旧纪元(同 owner 字符串的上一轮认领)不得放行
+	require.ErrorIs(t, d.AssertLease(ctx, id, "worker-a", ver-1), ErrLeaseLost)
+	// 其他实例不得放行
+	require.ErrorIs(t, d.AssertLease(ctx, id, "worker-b", ver), ErrLeaseLost)
+	// 租约过期后不得放行
+	require.NoError(t, d.db.Model(&model.ExecutionJob{}).Where("id = ?", id).
+		Update("lease_until", time.Now().Add(-time.Second)).Error)
+	require.ErrorIs(t, d.AssertLease(ctx, id, "worker-a", ver), ErrLeaseLost)
+}
+
 // TestExecutionJob_CompleteRejectedAfterLeaseExpired 租约过期后 Complete 必须
 // 失锁(#37):旧实现不校验 lease_until>now——租约已过期的属主仍能写终态,
 // 而该作业随时可能被 reaper 放回、被其它实例认领 ⇒ 双属主并发执行窗口。

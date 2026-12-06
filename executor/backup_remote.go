@@ -48,7 +48,7 @@ func (e *Executor) pushBackupRemotes(ctx context.Context, dir string, task *mode
 			refSpecs = append(refSpecs, "refs/tags/*:refs/tags/*")
 		}
 		// 走 backend 推送才能带上仓库凭证(原裸 git 只能靠本机 credential helper)。
-		if _, err := e.backend.Push(ctx, gitbackend.PushOptions{
+		if _, err := e.pushRefs(ctx, gitbackend.PushOptions{
 			RepoPath: dir,
 			Remote:   remoteName,
 			RefSpecs: refSpecs,
