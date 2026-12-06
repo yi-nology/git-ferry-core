@@ -106,6 +106,44 @@ GITFERRY_BENCH_GIT=1 GITFERRY_BENCH_GIT_SIZES=100,1024,10240 \
 真实网络(高 RTT/限速/丢包)下的时间还会叠加传输成本,不能直接用本表
 推断生产 push 时长。
 
+## 一之四、签名恢复演练(端到端,2026-12-06)
+
+测试:`service/backup_restore_signed_test.go`(普通测试,CI 直接跑)。
+
+流程:真实 git bundle(branch `main`)→ `BuildBackupManifest` 签名 + 分离
+证据 → `Service.RestoreBundle`。四个场景:
+
+| 场景 | 结果 |
+|---|---|
+| 签名 + 证据齐备 | 恢复成功,恢复目录有有效 HEAD |
+| 备份包被追加字节 | 清单哈希闸拒绝(错误含「哈希」) |
+| 清单被替换(证据仍绑旧哈希) | 分离证据哈希绑定失配,拒绝 |
+| `RequireSignedManifest` + 未签名清单 | 拒绝(「未签名」) |
+
+注:`RestoreBundle` 内部用 git CLI 完成 clone,恢复后的仓库由 go-git
+校验 HEAD;这覆盖的是「验签 → 恢复 → 可用仓库」整链,不是只测门函数。
+
+## 一之五、高 RTT 网络下的 MySQL 队列(2026-12-06)
+
+方法:`service/queue_mysql_rtt_test.go`(integration tag)在 MySQL 前挂一个
+**测试内 TCP 延迟代理**(每个方向每次 Read 延迟 RTT/2,真实内核 TCP),
+不依赖 toxiproxy/tc;同一容器 MySQL,n=300、单 worker。
+
+| 注入 RTT | 入队 | Claim | Claim p50 / p99 |
+|---|---|---|---|
+| 10 ms | 7/s(300 条 44.4s) | 17/s | 56.7 ms / 90.7 ms |
+| 50 ms | 2/s(300 条 3m10s) | 4/s | 239.0 ms / 290.3 ms |
+
+解读:入队路径的事务/代次更新包含多个数据库往返,RTT 是主导成本
+(10→50ms 时入队吞吐降到约 1/3);跨区部署应把 API/Worker 与 MySQL 放在
+同区,或用批量合并减少往返。**丢包/限速未模拟**(需 tc/netem 或故障代理);
+这里的数字是「延迟」维度,不是丢包重传后的结果。
+
+```bash
+GITFERRY_BENCH_MYSQL_DSN='...tcp(127.0.0.1:13306)...' GITFERRY_BENCH_RTT_MS=50 \
+  go test -tags integration ./service -run TestMySQLQueueRTTBaseline -v -timeout 20m
+```
+
 ## 二、口径
 
 - **入队吞吐**:连续 Enqueue 不同任务,solo 阶段计时(含每条的代次
