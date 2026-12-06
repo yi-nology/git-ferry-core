@@ -113,6 +113,11 @@ type Service struct {
 	mirror          *MirrorService
 	history         *HistoryService
 	lastTriggerTime sync.Map
+	// rpoCacheMu/rpoCache RPO 报告的 bundle 列表短 TTL 缓存(TD-5):
+	// ListBundles 要全量 stat,10k bundle 时每请求 O(N)。缓存只存目录快照,
+	// 备份写入/清理后由 invalidateRPOCache 主动失效,TTL 兜底。
+	rpoCacheMu sync.Mutex
+	rpoCache   *rpoBundleCache
 	// guard 统一封装”同 taskKey 互斥 + 全局并发上限”;配 redis 时为分布式,否则进程内。
 	guard    concurrencyGuard
 	shutdown *lifecycle.Manager
@@ -581,6 +586,25 @@ func (s *Service) HealthCheck() map[string]string {
 		providerCacheMisses.Set(float64(st.Misses))
 		providerCacheEvictions.Set(float64(st.Evictions))
 		providerCacheSize.Set(float64(st.Size))
+	}
+
+	// DB 时钟偏差观测(TD-11):lease/调度以 DB 时钟为唯一基准,漂移没有
+	// 现成观测面。只记指标 + 超阈值告警,**不改变 /health 结果** —— 时钟
+	// 偏差不是重启能修复的状态,把 pod 打成 unready 只会引发重启风暴。
+	if status["database"] == "ok" {
+		skewCtx, skewCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		skew, serr := s.dbClockSkew(skewCtx)
+		skewCancel()
+		if serr != nil {
+			logx.Debug("healthcheck: db clock skew probe failed", "error", serr)
+		} else {
+			dbClockSkewSeconds.Set(skew.Seconds())
+			const warnThreshold = 5 * time.Second
+			if skew > warnThreshold || skew < -warnThreshold {
+				logx.Warn("healthcheck: db clock skew exceeds 5s(lease/调度以 DB 时钟为基准)",
+					"skew", skew.Round(time.Millisecond).String())
+			}
+		}
 	}
 
 	return status

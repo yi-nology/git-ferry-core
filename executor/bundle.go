@@ -111,12 +111,13 @@ func (e *Executor) expandBundleRefs(ctx context.Context, repoDir string, task *m
 	return refs, nil
 }
 
-// rotateBundles 每任务保留最近 keep 份,按文件名时间戳排序删除旧的。
-// 借鉴 gickup tar keep N:防冷备目录无限膨胀。
+// rotateBundles 每任务保留最近 keep 份(TD-6:判据统一走 RetentionPolicy)。
+// 候选按 **ModTime 降序**排名(与清理路径同一时间判据;文件名时间戳只作
+// 排序 tie-break),超出 keep 且超出 retention(若配置)才删。
 // protectedBefore 非 nil(#59 保留期锁定):晚于该时刻的文件不可删,
 // 计入 protected 返回值供调用方留痕审计 —— 轮转也不得越过保留期。
-func rotateBundles(backupDir, taskKey string, keep int, protectedBefore *time.Time) (removed, protected int, err error) {
-	if keep <= 0 {
+func rotateBundles(backupDir, taskKey string, policy RetentionPolicy) (removed, protected int, err error) {
+	if policy.Keep <= 0 {
 		return 0, 0, nil
 	}
 	prefix := strutil.SanitizeFileToken(taskKey) + "-"
@@ -124,37 +125,48 @@ func rotateBundles(backupDir, taskKey string, keep int, protectedBefore *time.Ti
 	if rerr != nil {
 		return 0, 0, rerr
 	}
-	var names []string
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasPrefix(e.Name(), prefix) {
-			continue
-		}
-		if !strings.HasSuffix(e.Name(), ".bundle") && !strings.HasSuffix(e.Name(), ".tar") &&
-			!strings.HasSuffix(e.Name(), ".bundle.enc") && !strings.HasSuffix(e.Name(), ".tar.enc") {
-			continue
-		}
-		names = append(names, e.Name())
+	type candidate struct {
+		name    string
+		modTime time.Time
 	}
-	// 文件名含时间戳 yyyyMMdd-HHmmss,字典序即时间序
-	if len(names) <= keep {
+	var candidates []candidate
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasPrefix(e.Name(), prefix) || !IsBackupProduct(e.Name()) {
+			continue
+		}
+		fi, ierr := e.Info()
+		if ierr != nil {
+			continue
+		}
+		candidates = append(candidates, candidate{name: e.Name(), modTime: fi.ModTime()})
+	}
+	if len(candidates) <= policy.Keep {
 		return 0, 0, nil
 	}
-	// 升序:最早在前(文件名含时间戳,字典序即时间序)
-	sort.Strings(names)
-	var failures []string
-	for _, name := range names[:len(names)-keep] {
-		// 保留期锁定(#59):窗口内文件跳过轮转,不消耗 keep 名额语义
-		// ——宁可超 keep,不可破保留期。
-		if protectedBefore != nil {
-			if fi, serr := os.Stat(filepath.Join(backupDir, name)); serr == nil && fi.ModTime().After(*protectedBefore) {
-				protected++
-				continue
-			}
+	// 最新在前;ModTime 相同时按文件名降序(文件名含时间戳)保证确定性。
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].modTime.Equal(candidates[j].modTime) {
+			return candidates[i].name > candidates[j].name
 		}
-		if rerr := os.Remove(filepath.Join(backupDir, name)); rerr != nil {
+		return candidates[i].modTime.After(candidates[j].modTime)
+	})
+	now := time.Now()
+	var failures []string
+	for rank, c := range candidates {
+		if rank < policy.Keep {
+			continue // 最新 keep 份不在候选集
+		}
+		del, reason := policy.DeleteDecision(rank, c.modTime, now)
+		if !del {
+			if reason == "protected" {
+				protected++
+			}
+			continue
+		}
+		if rerr := os.Remove(filepath.Join(backupDir, c.name)); rerr != nil {
 			// 删除失败**不计数也不沉默**:否则"轮转在生效"是假的,
 			// 冷备目录照样无限涨(而运维以为有上限)。
-			failures = append(failures, name+": "+rerr.Error())
+			failures = append(failures, c.name+": "+rerr.Error())
 			continue
 		}
 		removed++

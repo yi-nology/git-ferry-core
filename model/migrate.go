@@ -313,6 +313,20 @@ var migrations = []Migration{
 		Apply: func(tx *gorm.DB) error {
 			return tx.AutoMigrate(&LoginThrottle{})
 		}},
+	// v24 (2026-12-06, TD-9):execution_attempts.task_key —— 尝试历史冗余任务
+	// key。作业本体 7 天清理、尝试历史保留 30 天;没有该列时作业删除后无法
+	// 按任务聚合(毒丸路径 run_id 为空,连 run 反查都没有)。存量行按
+	// execution_jobs 回填(关联不到作业的留空,不阻塞迁移)。
+	{Version: 24, Name: "add task_key to execution_attempts",
+		Apply: func(tx *gorm.DB) error {
+			if err := tx.AutoMigrate(&ExecutionAttempt{}); err != nil {
+				return err
+			}
+			return tx.Exec(`UPDATE execution_attempts SET task_key = COALESCE(
+				(SELECT execution_jobs.task_key FROM execution_jobs
+				 WHERE execution_jobs.id = execution_attempts.job_id), '')
+				WHERE task_key IS NULL OR task_key = ''`).Error
+		}},
 }
 
 // hotPathIndex 一条热路径复合索引定义。

@@ -27,7 +27,7 @@ func NewExecutionAttemptRepository(db *gorm.DB) *ExecutionAttemptRepository {
 // Start 记录一次尝试的开始(队列 Claim 成功后调用)。
 // 幂等:(job_id, attempt_no) 唯一索引 + OnConflict DoNothing,
 // 同一认领被重复记录时静默跳过。
-func (d *ExecutionAttemptRepository) Start(ctx context.Context, jobID uint, attemptNo int, workerID string) error {
+func (d *ExecutionAttemptRepository) Start(ctx context.Context, jobID uint, attemptNo int, workerID, taskKey string) error {
 	if jobID == 0 || attemptNo <= 0 {
 		return errors.New("execution attempt: invalid jobID/attemptNo")
 	}
@@ -35,6 +35,7 @@ func (d *ExecutionAttemptRepository) Start(ctx context.Context, jobID uint, atte
 		Create(&model.ExecutionAttempt{
 			JobID:     jobID,
 			AttemptNo: attemptNo,
+			TaskKey:   taskKey,
 			WorkerID:  workerID,
 			StartedAt: time.Now(),
 			Result:    model.AttemptRunning,
@@ -123,6 +124,21 @@ func (d *ExecutionAttemptRepository) ListByRun(ctx context.Context, runID uint) 
 		Where("j.run_id = ?", runID).
 		Order("execution_attempts.attempt_no").
 		Find(&rows).Error
+	return rows, err
+}
+
+// ListByTask 按任务聚合尝试历史(TD-9):作业本体清理后仍可查。
+// limit<=0 按 200 截断(防单任务历史过大拖垮查询)。
+func (d *ExecutionAttemptRepository) ListByTask(ctx context.Context, taskKey string, limit int) ([]model.ExecutionAttempt, error) {
+	if taskKey == "" {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 1000 {
+		limit = 200
+	}
+	var rows []model.ExecutionAttempt
+	err := d.db.WithContext(ctx).Where("task_key = ?", taskKey).
+		Order("started_at DESC, id DESC").Limit(limit).Find(&rows).Error
 	return rows, err
 }
 

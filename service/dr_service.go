@@ -129,9 +129,14 @@ func (s *Service) BuildBackupManifest() (*executor.BackupManifest, error) {
 	for i := range m.Entries {
 		m.Entries[i].TaskKey = resolveBundleTaskKey(m.Entries[i].Name, known)
 	}
-	// 签名(#59):配置 BackupSignKey 时对清单做 HMAC-SHA256 —— 恢复侧
-	// 验签通过才放行 restore;签名密钥独立于加密密钥(泄露不互相影响)。
-	if key := s.config.Sync.BackupSignKey; key != "" {
+	// 签名(#59):配置 BackupSignKey 或 BackupSignKeyFile 时对清单做
+	// HMAC-SHA256 —— 恢复侧验签通过才放行 restore;签名密钥独立于加密密钥
+	// (泄露不互相影响)。密钥文件读取失败 fail-closed(TD-7)。
+	key, kerr := s.backupSigningKey()
+	if kerr != nil {
+		return nil, oekiterrors.Wrap(kerr, "resolve backup signing key")
+	}
+	if key != "" {
 		if serr := m.SignManifest(key, s.instanceID); serr != nil {
 			return nil, oekiterrors.Wrap(serr, "sign manifest")
 		}
@@ -145,7 +150,7 @@ func (s *Service) BuildBackupManifest() (*executor.BackupManifest, error) {
 	// 否则恢复侧会以为证据存在而实际缺失。
 	if s.config.Sync.BackupSignatureDir != "" {
 		if m.Signature == nil {
-			return nil, oekiterrors.New("BackupSignatureDir 已配置但清单未签名:请先配置 BackupSignKey")
+			return nil, oekiterrors.New("BackupSignatureDir 已配置但清单未签名:请先配置 BackupSignKey 或 BackupSignKeyFile")
 		}
 		if serr := executor.SaveSignatureEvidence(path, s.config.Sync.BackupSignatureDir, m.Signature); serr != nil {
 			return nil, oekiterrors.Wrap(serr, "save signature evidence")
@@ -176,7 +181,14 @@ func (s *Service) VerifyBackupManifest() (*executor.ManifestVerifyResult, error)
 	// 签名核验(#59):Merkle 之上再验 HMAC —— 有签名验不了/验签失败都
 	// 判不通过(fail-closed);未签名清单照常 Merkle 校验,消息里注明。
 	if stored, lerr := executor.LoadManifest(dir); lerr == nil && stored.Signature != nil {
-		if verr := stored.VerifySignature(s.config.Sync.BackupSignKey); verr != nil {
+		key, kerr := s.backupSigningKey()
+		if kerr != nil {
+			res.OK = false
+			res.Message = "签名密钥不可用:" + kerr.Error()
+			res.SignatureVerified = false
+			return res, nil
+		}
+		if verr := stored.VerifySignature(key); verr != nil {
 			res.OK = false
 			res.Message = "清单签名核验未通过:" + verr.Error()
 			res.SignatureVerified = false
@@ -216,6 +228,41 @@ type RPOReport struct {
 	Metrics         []RPOMetric `json:"metrics"`
 }
 
+// rpoBundleCacheTTL RPO bundle 列表缓存有效期:备份写入没有统一 hook
+// (executor 直接落盘),TTL 是防陈旧的上限;主动失效用于清理/恢复路径。
+const rpoBundleCacheTTL = 10 * time.Second
+
+type rpoBundleCache struct {
+	dir     string
+	at      time.Time
+	bundles []executor.BundleInfo
+}
+
+// listBundlesForRPO 带短 TTL 的 ListBundles(TD-5):RPO Dashboard 每次渲染
+// 都要列目录 + stat,10k bundle 时是 O(N) 系统调用;并发请求共用一次快照
+// (持锁期间执行,顺带防缓存击穿)。
+func (s *Service) listBundlesForRPO(dir string) ([]executor.BundleInfo, error) {
+	now := time.Now()
+	s.rpoCacheMu.Lock()
+	defer s.rpoCacheMu.Unlock()
+	if s.rpoCache != nil && s.rpoCache.dir == dir && now.Sub(s.rpoCache.at) < rpoBundleCacheTTL {
+		return s.rpoCache.bundles, nil
+	}
+	all, err := executor.ListBundles(dir, "")
+	if err != nil {
+		return nil, err
+	}
+	s.rpoCache = &rpoBundleCache{dir: dir, at: now, bundles: all}
+	return all, nil
+}
+
+// invalidateRPOCache 备份目录内容变化后主动失效(清理/恢复等已知写路径)。
+func (s *Service) invalidateRPOCache() {
+	s.rpoCacheMu.Lock()
+	s.rpoCache = nil
+	s.rpoCacheMu.Unlock()
+}
+
 // RPOReport 按冷备目录聚合每个任务的备份新鲜度(RPO)与估算恢复时间(RTO)。
 // rpoMaxSeconds>0 时标记超标任务。
 func (s *Service) RPOReport(rpoMaxSeconds int64) (*RPOReport, error) {
@@ -223,7 +270,7 @@ func (s *Service) RPOReport(rpoMaxSeconds int64) (*RPOReport, error) {
 	if dir == "" {
 		return nil, ErrBackupDisabled
 	}
-	all, err := executor.ListBundles(dir, "")
+	all, err := s.listBundlesForRPO(dir)
 	if err != nil {
 		return nil, err
 	}

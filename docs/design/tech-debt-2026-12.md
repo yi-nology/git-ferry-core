@@ -5,10 +5,14 @@
 > 审查范围:Sync Engine(executor + execution_job)/ 调度与恢复
 > (scheduler/retry/runwatch)/ History Sync(mirror/history)/
 > Backup-Restore(bundle_ops/manifest/dr_service)。
+>
+> **2026-12-06 消化进度**:TD-1 已由 `BackupRequireManifest`(#78)关闭;
+> TD-12 已由 R0 的 Run 快照修复关闭;TD-5/6/7/9/11 已在 core v0.72.0 实现
+> (见各条目标题 ✅)。TD-3 仍待 SDK atomic push 协同,TD-4/8/10 按需。
 
 ## P0(下轮优先)
 
-### TD-1 manifest 验签门在「清单缺失」时放行 —— 删除清单即绕过验签
+### TD-1 ✅ manifest 验签门在「清单缺失」时放行 —— 删除清单即绕过验签
 
 - **现象**:`RestoreBundle` 的恢复门(`service/backup_service.go:92` checkRestoreGate)在 `backup-manifest.json` 不存在时放行(存量兼容注释)。攻击者拿到写权限后**先删清单再换包**,验签门形同虚设;Merkle 完整性与 HMAC 签名两道防线都被同一次删除绕过。
 - **位置**:`service/backup_service.go:93-101`(ErrNotExist 分支 return nil)。
@@ -42,7 +46,7 @@
 - **重构方案**:直跑路径引入轻量「attempt 记录」——或明确定位:直跑是单实例模式,attempt 历史由 run 记录 + last_status 承担,文档声明口径(0.5 天);或给直跑补 attempt 写入,job_id 用 run_id 复用(1 天)。
 - **工作量**:0.5-1 天。
 
-### TD-5 RPOReport / ListBundles 每请求全量列目录
+### TD-5 ✅ RPOReport / ListBundles 每请求全量列目录
 
 - **现象**:`RPOReport`(`service/dr_service.go:206`)每次调用 `executor.ListBundles(dir, "")` 全量列目录 + stat;DR Dashboard(#58)每次渲染都跑。10k bundle 时每请求 O(N) stat;`knownTaskPrefixes` 每次全量拉任务表(上层有 MaxPageSize 截断,任务超上限时前缀映射不完整)。
 - **位置**:`service/dr_service.go:206-253`、`service/dr_service.go:288`(knownTaskPrefixes)。
@@ -50,7 +54,7 @@
 - **重构方案**:ListBundles 结果做 TTL 缓存(备份写入路径主动失效);knownTaskPrefixes 分页拉全(key 游标)。合计 1 天。
 - **工作量**:1 天。
 
-### TD-6 cleanup 三路径(BackupKeep 轮转 / retention 清理 / protected 锁定)口径分散
+### TD-6 ✅ cleanup 三路径(BackupKeep 轮转 / retention 清理 / protected 锁定)口径分散
 
 - **现象**:轮转在 `executor/bundle.go`(rotateBundles,按文件名时间戳排序)、retention 清理在 `service/backup_service.go`(CleanupExpiredBackups,按 ModTime)、metadata/metadata-restore 清理在同函数内另行 WalkDir。三处对「什么算旧」用了两种判据(文件名字典序 vs ModTime),且 metadata 子树没有 BackupKeep 概念。
 - **位置**:`executor/bundle.go:118-168`、`service/backup_service.go:136-240`。
@@ -58,7 +62,7 @@
 - **重构方案**:统一删除决策器(single decision function):输入 (name, modTime, keep, retention, protected, legalHold) 输出 (delete/skip+reason),三处调用同一函数,理由进审计。1.5 天。
 - **工作量**:1.5 天。
 
-### TD-7 签名密钥与备份同权限可见(config 内)
+### TD-7 ✅ 签名密钥与备份同权限可见(config 内)
 
 - **现象**:`BackupSignKey`(#59)存在 config;能读 config 的主体能重签篡改后的 manifest。评审威胁模型「GitFerry 本身被攻击」下,HMAC 签名把「篡改可检测」升级为「可拒止」,但对持有 config 的攻击者仍可绕过。
 - **位置**:`model/config.go`(BackupSignKey)、`service/backup_service.go`(checkRestoreGate 消费)。
@@ -76,7 +80,7 @@
 - **重构方案**:ListPendingIDs 支持按 trigger 权重排序(SQL ORDER BY CASE);观察生产分布后再决定是否引入。0.5 天(排序)+ 持续观察。
 - **工作量**:0.5 天。
 
-### TD-9 execution_attempts 与作业清理的生命周期错位
+### TD-9 ✅ execution_attempts 与作业清理的生命周期错位
 
 - **现象**:作业本体 7 天清理(`jobFinishedRetention`),尝试历史 30 天(`jobAttemptRetention`)——**孤儿尝试行**:作业删除后 ListJobAttempts 仍可查(按 job_id),但 job 本体(结果、代次)已不可查,「这次尝试属于哪次同步」需要靠 run_id 反查,而毒丸路径 run_id 为空。
 - **位置**:`service/queue.go`(两个 retention 常量)、`repository/execution_attempt_repository.go`。
@@ -92,7 +96,7 @@
 - **重构方案**:默认值改为工作目录下子目录(如 `<dataDir>/history-work`),或启动时检测临时目录配置并告警。0.5 天。
 - **工作量**:0.5 天。
 
-### TD-11 时钟源单点:lease/调度全依赖 DB 服务器时钟
+### TD-11 ✅ 时钟源单点:lease/调度全依赖 DB 服务器时钟
 
 - **现象**:lease_until / next_fire_at / retry not-before 全部以 **DB 服务器时钟**为唯一时间基准(各实例把本地 now 写入 DB)。#57 验证了 ±30s 偏差安全,但 DB 时钟本身漂移(VM 暂停/NTP 失步)没有监控面——所有实体会一致地做出错误判断。
 - **位置**:全租赁面(lease/CAS 调度/退避)。
@@ -100,7 +104,7 @@
 - **重构方案**:健康检查加 DB-vs-local 时钟偏差探测(>5s 告警);1 天。
 - **工作量**:1 天。
 
-### TD-12 outbox 快速路径投递与派发器重复投递窗口
+### TD-12 ✅ outbox 快速路径投递与派发器重复投递窗口
 
 - **现象**:finishDirectRun 快速路径投递成功后标记 published;崩溃在「投递后、标记前」⇒ 派发器 30s 宽限期后重投(at-least-once 契约)。#55 的 consumer 级确认把重投语义做得更细,但 legacy 订阅者(SubscribeRuns)在重投时会收到**无 Run 快照**的事件(派发器路径 Run=nil),快速路径有快照——同事件两次投递形态不一致,订阅方必须按 run_id 自取。
 - **位置**:`service/events.go`(deliverOutboxEvent 重投路径注释已声明)、`service/delivery.go`。

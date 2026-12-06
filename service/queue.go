@@ -152,7 +152,7 @@ func (s *Service) dispatchOnce() {
 func (s *Service) executeJob(job model.ExecutionJob) {
 	// attempt_no = 接管计数 + 退避计数 + 1(认领时点快照,见 model.ExecutionAttempt 注)。
 	attemptNo := int(job.Attempt) + job.DeferCount + 1
-	s.startAttempt(job.ID, attemptNo)
+	s.startAttempt(job.ID, job.TaskKey, attemptNo)
 	s.wg.Add(1)
 	async.GoSafe(func() {
 		defer s.wg.Done()
@@ -282,11 +282,11 @@ func (s *Service) releaseJobOnShutdown(job model.ExecutionJob, attemptNo int) {
 }
 
 // startAttempt 记录尝试开始(失败只留痕,不阻塞执行主链路)。
-func (s *Service) startAttempt(jobID uint, attemptNo int) {
+func (s *Service) startAttempt(jobID uint, taskKey string, attemptNo int) {
 	if s.attempts == nil {
 		return
 	}
-	if err := s.attempts.Start(s.bgCtx, jobID, attemptNo, s.instanceID); err != nil {
+	if err := s.attempts.Start(s.bgCtx, jobID, attemptNo, s.instanceID, taskKey); err != nil {
 		logx.Warn("job: 尝试记录写入失败", "job_id", jobID, "attempt", attemptNo, "error", err)
 	}
 }

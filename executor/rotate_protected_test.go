@@ -24,7 +24,7 @@ func TestRotateBundles_ProtectedWindow(t *testing.T) {
 	}
 
 	// 无锁定:keep=1 ⇒ 删 2 份
-	removed, protected, err := rotateBundles(dir, "t1", 1, nil)
+	removed, protected, err := rotateBundles(dir, "t1", RetentionPolicy{Keep: 1})
 	require.NoError(t, err)
 	assert.Equal(t, 2, removed)
 	assert.Equal(t, 0, protected)
@@ -51,7 +51,7 @@ func TestRotateBundles_ProtectedSkipsWithinWindow(t *testing.T) {
 	writeBundle(t, dir, "t1-main-"+now.AddDate(0, 0, -2).Format("20060102-150405")+".bundle", now.AddDate(0, 0, -2))
 	writeBundle(t, dir, "t1-main-"+now.AddDate(0, 0, -1).Format("20060102-150405")+".bundle", now.AddDate(0, 0, -1))
 	prot := now.AddDate(0, 0, -7)
-	removed, protected, err := rotateBundles(dir, "t1", 1, &prot)
+	removed, protected, err := rotateBundles(dir, "t1", RetentionPolicy{Keep: 1, ProtectedSince: &prot})
 	require.NoError(t, err)
 	assert.Equal(t, 2, removed, "窗口外的最旧两份照常删")
 	assert.Equal(t, 1, protected, "窗口内文件成为候选时必须跳过")
