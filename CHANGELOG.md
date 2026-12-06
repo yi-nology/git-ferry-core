@@ -2,7 +2,7 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [v0.69.0] - 2026-12-06
 
 ### Added
 
@@ -24,6 +24,28 @@
   - `ForcePushStore.Request` 接收申请人；执行器自动请求记为 `system:executor`。
   - `ForcePushStore.Approve` 拒绝申请人自批（`ErrForcePushSelfApproval`），
     已批准请求的幂等短路保持原语义。
+
+### Fixed
+
+- **投递确认改用 `event_deliveries.id`**：此前把 outbox 事件 id 传给
+  `MarkResult`，多事件/多消费者交错时确认会落到错误的行（或静默更新
+  0 行），事件永远停在 pending。结果写入的 CAS 增加 `attempt` 相等性，
+  拦截过期回调覆盖新一轮认领；未命中返回 `ErrDeliveryResultConflict`，
+  不再静默成功。
+- **outbox 重投携带完整 run 快照**：持久消费者重投此前 `Run=nil`，崩溃
+  恢复后的通知缺 run_id/status/error。现在按 RunID 从库恢复；run 记录已过
+  保留期时用 outbox 行的 `run_id/status/error_message` 构造最小快照。
+- **RPO 统计纳入零恢复点任务**：统计全集改为启用备份（`GitBundle`）的
+  任务 ∪ 已有 bundle 的任务；从未产出 bundle 的任务标记
+  `no_recovery_point`，以任务创建至今为 RPO 下界参与违约判定，不再从报告
+  与告警中消失。RPO 违约告警 payload 同步带该标记。
+
+### Changed
+
+- 依赖升级：oekit 矩阵（core v0.22、pkg v0.70、concurrency v0.43.1、
+  gormx v0.16.2、logx v0.14.0、redisx v0.19.0、tracing v0.5.1 及拆分出的
+  `tracing/gormotel` / `tracing/redisotel` 子模块）；`go-git-platform`
+  v1.3.0。
 
 ### Compatibility
 
