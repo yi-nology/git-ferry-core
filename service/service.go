@@ -103,10 +103,13 @@ type Service struct {
 	projectAdmin *ProjectService
 	// cron 共享调度状态:DB 的 sync_tasks.next_fire_at 是唯一事实源,
 	// 本地只保留「循环是否已启动」与取消函数(#40)。
-	cronStarted     bool
-	cronCancel      context.CancelFunc
-	cronMu          sync.Mutex
-	executor        *executor.Executor
+	cronStarted bool
+	cronCancel  context.CancelFunc
+	cronMu      sync.Mutex
+	executor    *executor.Executor
+	// runner 执行器的最小能力面:默认回退到 executor;队列/停机测试可注入
+	// 假实现(executor 是具体类型,无法直接 fake)。
+	runner          jobRunner
 	mirror          *MirrorService
 	history         *HistoryService
 	lastTriggerTime sync.Map
@@ -117,6 +120,32 @@ type Service struct {
 	bgCtx    context.Context
 	bgCancel context.CancelFunc
 	wg       sync.WaitGroup
+}
+
+// jobRunner 是执行一条同步任务所需的最小能力面(签名与
+// *executor.Executor.Execute 一致)。完整执行器仍保存在 executor 字段
+// (外壳注入 Approver/Recovery 用);未注入 runner 时自动回退。
+type jobRunner interface {
+	Execute(ctx context.Context, task *model.SyncTask, trigger string, webhookEventID *uint) (*model.SyncRun, error)
+}
+
+// jobRunnerOf 返回当前执行器:优先显式注入(测试),否则完整 executor。
+func (s *Service) jobRunnerOf() jobRunner {
+	if s.runner != nil {
+		return s.runner
+	}
+	if s.executor == nil {
+		return nil
+	}
+	return s.executor
+}
+
+// jobWriteCtx 作业状态写入用的短超时 ctx。**必须**用 WithoutCancel 派生:
+// Stop() 先取消 bgCtx,若收尾/释放/退避仍用 bgCtx,写入会因 context canceled
+// 失败 —— 作业停在 claimed,要等 5 分钟租约过期才被接管(升级窗口内重复
+// 执行),滚动升级因此不平滑。
+func (s *Service) jobWriteCtx() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(s.bgCtx), 5*time.Second)
 }
 
 func NewService(cfg *Config, opts ...Option) (*Service, error) {

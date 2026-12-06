@@ -45,6 +45,11 @@ func (s *Service) runPendingWebhook(taskKey string) {
 	if s.pending == nil {
 		return
 	}
+	// 停机中:bgCtx 已取消,认领必然失败;把待补跑留在库里由接管实例消费,
+	// 不刷错误日志(作业本身也已放回队列,不会丢触发)。
+	if s.bgCtx.Err() != nil {
+		return
+	}
 	claimed, err := s.pending.Claim(s.bgCtx, taskKey)
 	if err != nil {
 		logx.Error("待补跑认领失败", "taskKey", taskKey, "error", err)

@@ -14,11 +14,25 @@
   MySQL 前挂故障代理，每 100ms 关闭全部连接；验证故障期 Enqueue 报错不挂死，
   故障移除后每个失败 key 恰好一条 pending 作业且可 Claim。重试
   `enqueued=false` 是 COMMIT 应答丢失后的幂等命中，判据改为「作业存在且可认领」。
+- **优雅停机释放（滚动升级）**：`ExecutionJobRepository.Release` 把仍持租约的
+  claimed 作业放回 pending 且立即可认领（不增 attempt、不烧毒丸预算，
+  defer_count+1 推进 attempt_no）；`executeJob` 在 bgCtx 已取消的中断路径
+  改走释放，不再把本次触发写成 failed 终态。真实 MySQL 双实例演练：
+  A(ver=1) 停机释放 → B(ver=3) 立即可认领并完成 run=11，A 的
+  `Complete`/`AssertLease` 全部 `ErrLeaseLost`。
+
+### Fixed
+
+- **停机时作业收尾写库失败**：`Complete`/`Reschedule`/尝试历史此前使用已被
+  `Stop()` 取消的 bgCtx，写入报 `context canceled`，作业停在 claimed 等 5 分钟
+  租约过期（升级窗口内重复执行）。现统一用 `WithoutCancel` + 5s 超时的作业
+  写 ctx，停机期间收尾/释放/退避都能落库。
 
 ### Changed
 
 - `docs/design/capacity-baseline.md`：10GB 由外推改为实测；新增「一之六、
-  MySQL 突发连接中断恢复」；「尚未执行」收敛为丢包/限速模拟与滚动升级。
+  MySQL 突发连接中断恢复」「一之七、滚动升级（优雅停机接管）」；「尚未执行」
+  收敛为仅丢包/限速模拟。
 
 ## [v0.70.0] - 2026-12-06
 

@@ -694,3 +694,48 @@ func TestExecutionJob_CleanupFinished(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), n)
 }
+
+// TestExecutionJob_ReleaseOnShutdown 优雅停机释放(滚动升级):claimed → pending
+// 且**立即可认领**,attempt/defer 计数不增(既不是崩溃接管,也不是繁忙退避);
+// 旧纪元/错误属主/租约已过期 ⇒ ErrLeaseLost(执行权不可被过期属主放回)。
+func TestExecutionJob_ReleaseOnShutdown(t *testing.T) {
+	d := setupJobTestDB(t)
+	ctx := context.Background()
+
+	_, err := d.Enqueue(ctx, "task-release", model.TriggerManual, nil)
+	require.NoError(t, err)
+	var job model.ExecutionJob
+	require.NoError(t, d.db.Where("task_key = ?", "task-release").First(&job).Error)
+
+	claimed, err := d.Claim(ctx, job.ID, "worker-A", time.Minute)
+	require.NoError(t, err)
+	require.True(t, claimed)
+	version := leaseVersion(t, d, job.ID)
+
+	require.NoError(t, d.Release(ctx, job.ID, "worker-A", version))
+	released, err := d.FindByID(ctx, job.ID)
+	require.NoError(t, err)
+	assert.Equal(t, model.JobStatusPending, released.Status)
+	assert.Empty(t, released.Owner)
+	assert.Nil(t, released.LeaseUntil, "释放后必须立即可认领,不得留 not-before")
+	assert.Equal(t, 0, released.Attempt, "优雅停机不是崩溃接管,不烧毒丸预算")
+	assert.Equal(t, 1, released.DeferCount, "停机释放按非接管重排记账,推进 attempt_no")
+	assert.Greater(t, released.LeaseVersion, version, "释放关闭本租约纪元")
+
+	// 接管方无需等租约过期即可认领。
+	ok, err := d.Claim(ctx, job.ID, "worker-B", time.Minute)
+	require.NoError(t, err)
+	assert.True(t, ok, "释放后的作业必须立即可被新实例认领")
+
+	// 旧纪元重复释放 ⇒ 失锁。
+	require.ErrorIs(t, d.Release(ctx, job.ID, "worker-A", version), ErrLeaseLost)
+	// 当前属主用错纪元同样失锁(纪元 fencing 不可绕过)。
+	require.ErrorIs(t, d.Release(ctx, job.ID, "worker-B", version), ErrLeaseLost)
+
+	// 租约已过期的属主不得借 Release 复活执行权。
+	current, err := d.FindByID(ctx, job.ID)
+	require.NoError(t, err)
+	require.NoError(t, d.db.Model(&model.ExecutionJob{}).Where("id = ?", job.ID).
+		Update("lease_until", time.Now().Add(-time.Second)).Error)
+	require.ErrorIs(t, d.Release(ctx, job.ID, "worker-B", current.LeaseVersion), ErrLeaseLost)
+}
