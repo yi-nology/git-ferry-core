@@ -79,14 +79,20 @@ GITFERRY_BENCH_MYSQL_DSN='root:benchpass@tcp(127.0.0.1:13306)/gitferry_bench?par
   go test -tags integration ./service -run TestMySQLQueueBaseline -v
 ```
 
-**尚未执行**:滚动升级 / 强杀 worker、高 RTT/丢包、Push 中断与恢复演练。
-上述矩阵落地前,本节数字只作真实 MySQL 的下界参考,不作生产容量承诺。
+**已执行**:多 worker 并发/单胜者、租约过期接管、多实例强杀接管、高 RTT。
+**尚未执行**:丢包 / 限速模拟(需 tc/netem 或更强的故障代理)、滚动升级
+(多实例逐个替换)。本节数字只作真实 MySQL 的下界参考,不作生产容量承诺。
 
 ## 一之三、Git 仓库规模基线(本地 bare,2026-12-06)
 
 方法:`executor/git_bench_test.go`(`//go:build integration`,CI 默认不编译)。
 数据为**随机字节**(不可压缩),经 go-git backend 在本机 `file` 传输上
-push 到 bare 仓库、再 clone 回来;不含网络 RTT/限速,是网络场景的偏乐观值。
+push 到 bare 仓库、再取回;不含网络 RTT/限速,是网络场景的偏乐观值。
+
+- 100MB / 1GB 档:工作树 commit → push → 工作树 clone(对应仓库 clone)。
+- ≥4GB 档:`git fast-import` 直接写 **bare 源仓库**(无工作树)→ push →
+  删源 → **bare fetch**(只拉对象)。这样 10GB 档峰值磁盘约 20GB,可在
+  普通工作机跑;fetch 对应生产的 source_fetch,不覆盖工作树检出成本。
 
 ```bash
 GITFERRY_BENCH_GIT=1 go test -tags integration ./executor \
@@ -96,15 +102,37 @@ GITFERRY_BENCH_GIT=1 GITFERRY_BENCH_GIT_SIZES=100,1024,10240 \
   go test -tags integration ./executor -run TestGitRepoSMBaseline -v -timeout 60m
 ```
 
-| 仓库大小 | push | clone |
+| 仓库大小 | push | 取回 |
 |---|---|---|
-| 100 MB | 2.40 s(41.6 MB/s) | 2.15 s(46.4 MB/s) |
-| 1,024 MB | 38.45 s(26.6 MB/s) | 32.04 s(32.0 MB/s) |
+| 100 MB | 2.40 s(41.6 MB/s) | clone 2.15 s(46.4 MB/s) |
+| 1,024 MB | 38.45 s(26.6 MB/s) | clone 32.04 s(32.0 MB/s) |
+| 4,096 MB | ≈4 min 53 s(14.0 MB/s) | bare-fetch ≈2 min 35 s(26.5 MB/s) |
+| 10,240 MB | 17 min 56 s(9.5 MB/s) | bare-fetch 6 min 13 s(27.4 MB/s) |
 
-**10 GB 未实测**:按 1GB 档线性外推约 push 6.4 min / clone 5.3 min,
-但外推不是测量;需要时用上面的 `GITFERRY_BENCH_GIT_SIZES=10240` 跑。
+10GB 实测比 1GB 线性外推(push ≈6.4 min)慢得多:push 侧随仓库规模明显
+超线性(可能与 pack 编码/内存有关,未单独剖析),是当前实现的真实上限;
+**fetch 侧 27.4 MB/s 基本与 1GB 档持平**(线性)。生产 10GB 级仓库应按
+小时级窗口规划,并优先排查 push 侧内存与 pack 窗口。
+
 真实网络(高 RTT/限速/丢包)下的时间还会叠加传输成本,不能直接用本表
 推断生产 push 时长。
+
+## 一之六、MySQL 突发连接中断恢复(2026-12-06)
+
+方法:`service/queue_mysql_fault_test.go`(integration tag)在 MySQL 前挂
+**故障代理**:failing 置位时每 100ms 关闭所有已建立连接(客户端看到
+`connection reset`/`EOF`),n=50+。
+
+结论:
+
+- 故障期间 `Enqueue` 返回错误而不是挂死/panic,调用方可按 at-least-once 重试;
+- 故障移除后,所有失败 key 重试均不报错,且**每个 key 恰好一条 pending
+  作业、可被 Claim**;
+- 重试可能返回 `enqueued=false`:COMMIT 应答在断连中丢失时,服务端可能
+  已提交,重试命中活动槽属于**幂等命中**,任务仍在队列里 —— 调用方不得
+  把 false 当失败再补偿入队(会多算一次代次,只多跑一次,不丢触发);
+- 判据必须是「作业存在且可认领」,不是「第二次返回 true」:孤儿活动槽
+  (`active_job_id` 指向不存在的作业)会让作业数为 0,测试即失败。
 
 ## 一之四、签名恢复演练(端到端,2026-12-06)
 
@@ -190,3 +218,4 @@ GITFERRY_CAPACITY_BASELINE=1 go test ./service/ -run TestCapacityBaseline -count
   [multi-instance-verification.md](multi-instance-verification.md)
 - 2026-12-06 第三轮评审 R1:真实 MySQL 基线(本文一之二)、Push 端到端
   fencing、`RequireSignedManifest` + 分离签名证据。
+- 2026-12-06 R1 补测:Git 10GB 实测(一之三)、MySQL 连接中断恢复(一之六)。

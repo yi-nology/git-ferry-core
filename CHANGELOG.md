@@ -2,6 +2,24 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### Added
+
+- **10GB 仓库基线（实测，R1 补测）**：`executor/git_bench_test.go` 的 ≥4GB
+  档改为 `git fast-import` 直写 bare 源仓库（无工作树）+ push 后 bare fetch，
+  峰值磁盘约 20GB。10GB 实测 push 17m56s（9.5 MB/s，明显超线性）、
+  bare-fetch 6m13s（27.4 MB/s，线性）；4GB push ≈14.0 MB/s / fetch ≈26.5 MB/s。
+- **MySQL 突发连接中断恢复测试**：`service/queue_mysql_fault_test.go` 在
+  MySQL 前挂故障代理，每 100ms 关闭全部连接；验证故障期 Enqueue 报错不挂死，
+  故障移除后每个失败 key 恰好一条 pending 作业且可 Claim。重试
+  `enqueued=false` 是 COMMIT 应答丢失后的幂等命中，判据改为「作业存在且可认领」。
+
+### Changed
+
+- `docs/design/capacity-baseline.md`：10GB 由外推改为实测；新增「一之六、
+  MySQL 突发连接中断恢复」；「尚未执行」收敛为丢包/限速模拟与滚动升级。
+
 ## [v0.70.0] - 2026-12-06
 
 ### Added
