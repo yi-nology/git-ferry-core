@@ -2,6 +2,24 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### Added
+
+- **多 ref 推送原子化（TD-3 第一步）**：`pushRefs` 在「多 ref + 后端支持」
+  时自动请求 `PushOptions.Atomic`（native ⇒ `git push --atomic`）——
+  一次推送里的所有 ref 全成功或全失败，消除「A 分支已更新、B 分支被拒」
+  的部分成功窗口。gogit 后端无跨 ref 事务：通过可选接口
+  `SupportsAtomicPush()` 探测后不请求（避免 SDK fail-fast），保持逐条更新。
+- 依赖 `go-git-platform` `v1.3.0` → `v1.6.0`（原子推送 + 能力探测，含
+  GitLab client 传递升级）。
+
+### 边界
+
+- 目标端 token CAS 仍不存在：`--atomic` 保证一次请求的多 ref 全有或全无，
+  但「旧属主与接管方先后两次 push」的目标端互斥仍需服务端配合（TD-3
+  第二步：fencing token 随 push 传播 + 接收侧校验）。
+
 ## [v0.73.0] - 2026-12-06
 
 ### Added

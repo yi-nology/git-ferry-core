@@ -18,10 +18,17 @@ type fencePushBackend struct {
 	pushErr   error
 	tagCalls  int32
 	tagErr    error
+	// atomicCapable 模拟 native(支持 --atomic)/ gogit(不支持)。
+	atomicCapable bool
+	// lastPushOpts 记录最后一次 Push 的选项(原子语义断言用)。
+	lastPushOpts gitbackend.PushOptions
 }
 
-func (b *fencePushBackend) Push(context.Context, gitbackend.PushOptions) (*gitbackend.PushResult, error) {
+func (b *fencePushBackend) SupportsAtomicPush() bool { return b.atomicCapable }
+
+func (b *fencePushBackend) Push(_ context.Context, opts gitbackend.PushOptions) (*gitbackend.PushResult, error) {
 	atomic.AddInt32(&b.pushCalls, 1)
+	b.lastPushOpts = opts
 	return &gitbackend.PushResult{}, b.pushErr
 }
 
@@ -110,4 +117,39 @@ func TestPushRefs_ContextCancellationPropagates(t *testing.T) {
 	cancel()
 	err := <-errCh
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+// TestPushRefs_AtomicForMultiRefCapableBackend 多 ref + 支持原子(native)
+// ⇒ 自动请求 --atomic(TD-3:避免部分成功)。
+func TestPushRefs_AtomicForMultiRefCapableBackend(t *testing.T) {
+	b := &fencePushBackend{atomicCapable: true}
+	e := &Executor{backend: b}
+	_, err := e.pushRefs(context.Background(), gitbackend.PushOptions{
+		RefSpecs: []string{"refs/heads/a:refs/heads/a", "refs/heads/b:refs/heads/b"},
+	})
+	require.NoError(t, err)
+	assert.True(t, b.lastPushOpts.Atomic, "多 ref 推送必须请求原子语义")
+}
+
+// TestPushRefs_SingleRefNoAtomic 单 ref 无部分成功问题,不请求原子。
+func TestPushRefs_SingleRefNoAtomic(t *testing.T) {
+	b := &fencePushBackend{atomicCapable: true}
+	e := &Executor{backend: b}
+	_, err := e.pushRefs(context.Background(), gitbackend.PushOptions{
+		RefSpecs: []string{"refs/heads/a:refs/heads/a"},
+	})
+	require.NoError(t, err)
+	assert.False(t, b.lastPushOpts.Atomic)
+}
+
+// TestPushRefs_GogitNoAtomic gogit 不支持原子:不得请求(SDK 会 fail-fast),
+// 保持逐条更新以免部署直接失败。
+func TestPushRefs_GogitNoAtomic(t *testing.T) {
+	b := &fencePushBackend{atomicCapable: false}
+	e := &Executor{backend: b}
+	_, err := e.pushRefs(context.Background(), gitbackend.PushOptions{
+		RefSpecs: []string{"refs/heads/a:refs/heads/a", "refs/heads/b:refs/heads/b"},
+	})
+	require.NoError(t, err)
+	assert.False(t, b.lastPushOpts.Atomic)
 }

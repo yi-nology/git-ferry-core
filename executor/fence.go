@@ -47,8 +47,27 @@ func checkFence(ctx context.Context) error {
 	return fn(ctx)
 }
 
+// atomicPushCapable 可选能力探测:后端能否把一次推送里的多个 ref 原子提交
+// (native=--atomic;gogit 无跨 ref 事务)。不扩 GitBackend 契约,按需断言。
+type atomicPushCapable interface {
+	SupportsAtomicPush() bool
+}
+
+// requestAtomicPush 多 ref 推送时请求原子语义(TD-3 第一步):避免
+// 「A 分支已更新、B 分支被拒」的部分成功。gogit 不请求(SDK 对 Atomic
+// fail-fast)—— 由能力探测决定,不盲目设置导致 gogit 部署直接失败。
+func (e *Executor) requestAtomicPush(opts *gitbackend.PushOptions) {
+	if opts == nil || opts.Atomic || len(opts.RefSpecs) <= 1 {
+		return
+	}
+	if c, ok := e.backend.(atomicPushCapable); ok && c.SupportsAtomicPush() {
+		opts.Atomic = true
+	}
+}
+
 // pushRefs 是所有远端 ref 写入的统一入口:写前断言、写后再断言。
 func (e *Executor) pushRefs(ctx context.Context, opts gitbackend.PushOptions) (*gitbackend.PushResult, error) {
+	e.requestAtomicPush(&opts)
 	if err := checkFence(ctx); err != nil {
 		return nil, oekiterrors.Wrapf(ErrPushLeaseLost, "pre-push assertion: %v", err)
 	}
