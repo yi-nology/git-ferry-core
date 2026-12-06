@@ -6,7 +6,7 @@ require (
 	github.com/alicebob/miniredis/v2 v2.41.0
 	github.com/glebarez/sqlite v1.11.0
 	github.com/go-git/go-git/v5 v5.19.4
-	github.com/oekit/concurrency v0.43.2
+	github.com/oekit/concurrency v0.44.0
 	github.com/oekit/core v0.22.0
 	github.com/oekit/gormx v0.16.2
 	github.com/oekit/logx v0.15.0
@@ -19,7 +19,7 @@ require (
 	github.com/redis/go-redis/v9 v9.24.1
 	github.com/sergi/go-diff v1.4.5
 	github.com/stretchr/testify v1.12.1
-	github.com/yi-nology/go-git-platform v1.6.0
+	github.com/yi-nology/go-git-platform v1.7.0
 	golang.org/x/crypto v0.59.0
 	golang.org/x/mod v0.43.0
 	golang.org/x/tools v0.53.0

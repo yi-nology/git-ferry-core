@@ -2,6 +2,28 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### Added
+
+- **目标端条件强推（TD-3 第二步）**：单分支强推且已知推送前目标 SHA 时，
+  改用 `PushOptions.ForceWithLease`（等价 `git push --force-with-lease`）——
+  检查后到 push 前目标被他人推进 ⇒ 目标侧拒绝覆盖，不再无条件 `--force`。
+  目标 SHA 取自分歧检查（无分歧路径与 backup_on_demand 现在也返回目标 SHA）。
+- 依赖 `go-git-platform` `v1.6.0` → `v1.7.0`（`ForceWithLease` 能力 +
+  oekit/concurrency v0.44.0 传递升级）。
+
+### Fixed
+
+- 远端不认识 `--atomic` 时（native 返回 `ErrAtomicPushUnsupported`）降级
+  为非原子推送重试一次，不把能力缺失当业务失败；多 ref 失败后的逐 ref
+  探测逻辑保持不变（半推仍会被识别）。
+
+### 边界
+
+- 多分支强推 / 目标 SHA 未知（首次推送、`force_push_policy=allow` 未取远端）
+  仍退回 `--force`：只有一个 `approvalTargetRef` 可用，逐 ref 期望值待后续。
+
 ## [v0.74.0] - 2026-12-07
 
 ### Added

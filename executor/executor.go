@@ -910,12 +910,17 @@ func (e *Executor) push(ctx context.Context, dir string, task *model.SyncTask, r
 		}
 	}
 
+	// TD-3 第二步:单分支强推且已知推送前目标 SHA ⇒ 用 --force-with-lease
+	// 做目标端 CAS(检查后到 push 前目标被推进则拒绝,不覆盖他人提交);
+	// 多分支/未知 SHA 退回 --force(边界见 forceWithLeaseOptions)。
+	force, lease := forceWithLeaseOptions(task.GitForce, multi, task.TargetBranch, approvalTargetRef)
 	_, err := e.pushRefs(ctx, gitbackend.PushOptions{
-		RepoPath: dir,
-		Remote:   RemoteTarget,
-		RefSpecs: refSpecs,
-		Force:    task.GitForce,
-		Auth:     e.authConfig(ctx, repo, platform),
+		RepoPath:       dir,
+		Remote:         RemoteTarget,
+		RefSpecs:       refSpecs,
+		Force:          force,
+		ForceWithLease: lease,
+		Auth:           e.authConfig(ctx, repo, platform),
 	})
 	if err != nil {
 		// fencing 失败不探测远端:执行权已不归本人,结果由新属主重跑收敛。

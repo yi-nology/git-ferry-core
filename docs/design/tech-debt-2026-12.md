@@ -11,9 +11,11 @@
 > TD-2 已在 core v0.73.0 实现(`backup_meta_dir`);TD-4 采用「直跑由 run
 > 记录承担」口径并在代码声明;TD-10 已加启动告警(现实现默认落用户缓存
 > 目录的专属子目录)。**仅剩 TD-3(SDK atomic push 协同)与 TD-8(公平性,
-> 需生产分布观察,非缺陷)。**TD-3 第一步已落地(core v0.74.0:多 ref 推送
-> native `--atomic`,SDK v1.6.0);第二步(目标端 fencing token 校验)需
-> 接收侧服务配合,仍待做。**
+> 需生产分布观察,非缺陷)。**TD-3 已收口:第一步多 ref `--atomic`
+> (core v0.74.0/SDK v1.6.0);第二步目标端条件强推 `--force-with-lease`
+> (core v0.75.0/SDK v1.7.0)——单分支强推在已知目标 SHA 时做目标端 CAS。
+> 残余边界:多分支强推/目标 SHA 未知仍退回 `--force`(只有一个
+> approvalTargetRef 可用)。**
 
 ## P0(下轮优先)
 
@@ -33,7 +35,7 @@
 - **重构方案**:manifest 与 drill-history 支持独立目录配置(`BackupMetaDir`,默认仍是 backupDir 以兼容);写入走 append-only + 远端扇出(backup_destinations 已有 s3/webdav 形态可复用,object-lock 留待存储层)。
 - **工作量**:2 天。
 
-### TD-3 🟡 队列模式的 fencing token 未随 push 传播(#37 自留口子)
+### TD-3 ✅ 队列模式的 fencing token 未随 push 传播(#37 自留口子)
 
 - **现象**:`executeJob`(`service/queue.go:181-195` 注释)明确声明:取消 context 是协作式停手,不构成互斥证明;push 系统调用进行中信号不保证生效。目标仓库侧的条件写入(「token 未变才放行」)超出现有 repository 层能力,两实例对同一目标 push 的脑裂窗口由 lease 过期时序兜底,而非证明性互斥。
 - **位置**:`service/queue.go:181-195`(#37 边界声明)、`repository/execution_job_repository.go`(lease_version 全套 fencing)。
