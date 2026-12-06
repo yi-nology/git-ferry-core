@@ -206,4 +206,53 @@ func TestMySQLQueueBaseline(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, d.AssertLease(ctx, id, "worker-b", job.LeaseVersion))
 	t.Logf("lease takeover: requeued=%d new_lease_version=%d", requeued, job.LeaseVersion)
+
+	// 6) 多实例强杀/滚动升级:第二条 MySQL 连接模拟另一进程。A 认领后
+	//    失联,B 的 reaper 接管并完成;B 完成后 A 的收尾/断言都必须失锁,
+	//    终态与 run_id 不被旧属主覆写。
+	dbB, err := gorm.Open(mysql.Open(dsn), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	require.NoError(t, err)
+	sqlDBB, err := dbB.DB()
+	require.NoError(t, err)
+	sqlDBB.SetMaxOpenConns(8)
+	dB := repository.NewExecutionJobRepository(dbB)
+
+	clearJobs()
+	_, err = d.Enqueue(ctx, "kill-takeover", model.TriggerManual, nil)
+	require.NoError(t, err)
+	ids, err = d.ListPendingIDs(ctx, 1)
+	require.NoError(t, err)
+	require.Len(t, ids, 1)
+	id = ids[0]
+	claimed, err = d.Claim(ctx, id, "instance-a", time.Minute)
+	require.NoError(t, err)
+	require.True(t, claimed)
+	jobA, err := d.FindByID(ctx, id)
+	require.NoError(t, err)
+	verA = jobA.LeaseVersion
+	// A 失联:租约过期(不等待真实时间),由 B 的 reaper 接管
+	require.NoError(t, db.Model(&model.ExecutionJob{}).Where("id = ?", id).
+		Update("lease_until", time.Now().Add(-time.Second)).Error)
+	requeued, _, _, _, err = dB.RequeueExpired(ctx, time.Now())
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, requeued, int64(1))
+	claimed, err = dB.Claim(ctx, id, "instance-b", time.Minute)
+	require.NoError(t, err)
+	require.True(t, claimed)
+	jobB, err := dB.FindByID(ctx, id)
+	require.NoError(t, err)
+	verB := jobB.LeaseVersion
+	// A 的收尾与 fencing 断言必须失锁(旧纪元不得写终态)
+	require.ErrorIs(t, d.Complete(ctx, id, "instance-a", verA, 99, nil), repository.ErrLeaseLost)
+	require.ErrorIs(t, d.AssertLease(ctx, id, "instance-a", verA), repository.ErrLeaseLost)
+	require.NoError(t, dB.Complete(ctx, id, "instance-b", verB, 7, nil))
+	final, err := d.FindByID(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, model.JobStatusSucceeded, final.Status)
+	require.NotNil(t, final.RunID)
+	require.Equal(t, uint(7), *final.RunID)
+	t.Logf("multi-instance kill/takeover: A(ver=%d) lost, B(ver=%d) completed run=%d",
+		verA, verB, *final.RunID)
 }

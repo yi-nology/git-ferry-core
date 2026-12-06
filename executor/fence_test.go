@@ -82,3 +82,32 @@ func TestPushTagLeased_PreFenceBlocks(t *testing.T) {
 	require.ErrorIs(t, err, ErrPushLeaseLost)
 	assert.Zero(t, atomic.LoadInt32(&b.tagCalls))
 }
+
+// blockingPushBackend 模拟 push 进行中:阻塞到 ctx 取消,再返回取消错误。
+type blockingPushBackend struct {
+	gitbackend.GitBackend
+	started chan struct{}
+}
+
+func (b *blockingPushBackend) Push(ctx context.Context, _ gitbackend.PushOptions) (*gitbackend.PushResult, error) {
+	close(b.started)
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// TestPushRefs_ContextCancellationPropagates push 中断(租约丢失触发的
+// cancel)必须原样上抛,不能被吞成成功 —— 否则中断的 push 会被记成完成。
+func TestPushRefs_ContextCancellationPropagates(t *testing.T) {
+	b := &blockingPushBackend{started: make(chan struct{})}
+	e := &Executor{backend: b}
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := e.pushRefs(ctx, gitbackend.PushOptions{})
+		errCh <- err
+	}()
+	<-b.started
+	cancel()
+	err := <-errCh
+	require.ErrorIs(t, err, context.Canceled)
+}
