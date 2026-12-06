@@ -2,6 +2,27 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### Added
+
+- **备份元数据目录（TD-2）**：新增 `backup_meta_dir`
+  （`GIT_SYNC_BACKUP_META_DIR`）。清单 `backup-manifest.json` 与演练历史
+  `drill-history.jsonl` 写到该目录，与备份包分离（能写备份目录的主体不能
+  连带改写/删除完整性证据）；配合 `backup_signature_dir` 形成三层异位证据。
+  空 = 仍写 `backup_dir`（存量兼容）；启动时自动创建目录。
+- 恢复/校验从元数据目录读清单（`VerifyManifestAt` / `SaveManifestTo`），
+  条目哈希校验仍对备份目录现场重算；异地恢复需同时提供两个目录。
+
+### Changed
+
+- **TD-10**：`sync.history_work_dir` 未配置时启动告警 —— 历史同步产物落
+  用户缓存目录，系统清理可能删除待推送产物；生产建议配持久目录。
+- **TD-4 口径声明**：直跑路径不写 `execution_attempts`，单实例观测由 run
+  记录 + `task.last_status` 承担；逐次尝试历史是队列（多实例）语义。
+- `docs/design/tech-debt-2026-12.md`：TD-2/4/10 标记关闭，仅剩 TD-3
+  （SDK atomic push 协同）与 TD-8（公平性观察，非缺陷）。
+
 ## [v0.72.0] - 2026-12-06
 
 ### Added

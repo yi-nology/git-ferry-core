@@ -187,13 +187,19 @@ func BuildManifest(backupDir string) (*BackupManifest, error) {
 	return m, nil
 }
 
-// SaveManifest 写入 backupDir/backup-manifest.json。
+// SaveManifest 写入 backupDir/backup-manifest.json(兼容入口)。
 func SaveManifest(m *BackupManifest) (string, error) {
+	return SaveManifestTo(m, m.BackupDir)
+}
+
+// SaveManifestTo 把清单写入指定元数据目录(TD-2:与备份目录分离,
+// 便于独立权限/secret 挂载;默认调用方传 BackupDir 保持兼容)。
+func SaveManifestTo(m *BackupManifest, dir string) (string, error) {
 	data, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return "", err
 	}
-	path := filepath.Join(m.BackupDir, manifestFileName)
+	path := filepath.Join(dir, manifestFileName)
 	if err := os.WriteFile(path, data, 0o640); err != nil {
 		return "", err
 	}
@@ -326,7 +332,13 @@ type ManifestVerifyResult struct {
 // VerifyManifest 现场重算并与存储清单比对。
 // 既能发现文件被删/被改,也能发现目录被塞入多余 bundle。
 func VerifyManifest(backupDir string) (*ManifestVerifyResult, error) {
-	stored, err := LoadManifest(backupDir)
+	return VerifyManifestAt(backupDir, backupDir)
+}
+
+// VerifyManifestAt 从 manifestDir 读清单、对 backupDir 现场重算(TD-2:
+// 清单可放独立元数据目录)。默认 metaDir=backupDir 时与 VerifyManifest 等价。
+func VerifyManifestAt(manifestDir, backupDir string) (*ManifestVerifyResult, error) {
+	stored, err := LoadManifest(manifestDir)
 	if err != nil {
 		return nil, oekiterrors.Wrap(err, "load manifest")
 	}

@@ -112,6 +112,18 @@ func (s *Service) VerifyDrillChain() (bool, int, string) {
 	return executor.VerifyDrillChain(s.drillHistoryPath())
 }
 
+// backupMetaDir 备份元数据目录(TD-2):BackupMetaDir 优先,空 = BackupDir。
+// 清单与演练历史写这里,与备份包分离(能写备份目录不能连带改证据)。
+func (s *Service) backupMetaDir() string {
+	if s.config == nil {
+		return ""
+	}
+	if d := s.config.Sync.BackupMetaDir; d != "" {
+		return d
+	}
+	return s.config.Sync.BackupDir
+}
+
 // BuildBackupManifest 生成并保存冷备完整性清单。
 func (s *Service) BuildBackupManifest() (*executor.BackupManifest, error) {
 	dir := s.config.Sync.BackupDir
@@ -141,7 +153,7 @@ func (s *Service) BuildBackupManifest() (*executor.BackupManifest, error) {
 			return nil, oekiterrors.Wrap(serr, "sign manifest")
 		}
 	}
-	path, err := executor.SaveManifest(m)
+	path, err := executor.SaveManifestTo(m, s.backupMetaDir())
 	if err != nil {
 		return nil, err
 	}
@@ -168,19 +180,20 @@ func (s *Service) VerifyBackupManifest() (*executor.ManifestVerifyResult, error)
 	// 还没有清单(没做过冷备)不是"错误" —— 返回"没东西可校验"的可读结果。
 	// 否则调用方拿到的是 500 "load manifest: no such file or directory",
 	// 看不出是"还没做冷备"还是"真出事了"。
-	if _, err := os.Stat(filepath.Join(dir, "backup-manifest.json")); err != nil {
+	meta := s.backupMetaDir()
+	if _, err := os.Stat(executor.ManifestPath(meta)); err != nil {
 		return &executor.ManifestVerifyResult{
 			OK:      false,
 			Message: "尚无冷备完整性清单(还没做过冷备):先跑一次冷备生成清单,再回来校验",
 		}, nil
 	}
-	res, err := executor.VerifyManifest(dir)
+	res, err := executor.VerifyManifestAt(meta, dir)
 	if err != nil {
 		return nil, err
 	}
 	// 签名核验(#59):Merkle 之上再验 HMAC —— 有签名验不了/验签失败都
 	// 判不通过(fail-closed);未签名清单照常 Merkle 校验,消息里注明。
-	if stored, lerr := executor.LoadManifest(dir); lerr == nil && stored.Signature != nil {
+	if stored, lerr := executor.LoadManifest(meta); lerr == nil && stored.Signature != nil {
 		key, kerr := s.backupSigningKey()
 		if kerr != nil {
 			res.OK = false
@@ -386,7 +399,9 @@ func (s *Service) RPOReport(rpoMaxSeconds int64) (*RPOReport, error) {
 }
 
 func (s *Service) drillHistoryPath() string {
-	dir := s.config.Sync.BackupDir
+	// TD-2:演练历史与清单同属完整性证据,放元数据目录(默认=备份目录,
+	// 存量兼容);与备份包分离后,能写备份目录的主体不能连带改写证据。
+	dir := s.backupMetaDir()
 	if dir == "" {
 		dir = "data"
 	}
