@@ -46,6 +46,20 @@
 | 入队 10,000 | 273–324/s | — |
 | 认领 1,000(单 worker) | 256–676/s | p50 1.3–3.0 ms / p95 2.3–8.6 ms / p99 3.4–18.0 ms / max 14–94 ms |
 
+并发认领(2,000 作业分片,每作业恰好一次):
+
+| Worker 数 | 吞吐 | 延迟 |
+|---|---|---|
+| 3 | 1,523/s | p50 1.9 ms / p95 2.8 ms / p99 3.5 ms |
+| 5 | 1,628/s | p50 2.7 ms / p95 4.5 ms / p99 9.1 ms |
+| 10 | 1,863/s | p50 4.7 ms / p95 7.7 ms / p99 13.0 ms |
+
+单胜者与接管校验(同一用例内断言):
+
+- 同一作业 10 并发 `Claim` ⇒ 恰好 1 个成功(MySQL 行级条件更新)。
+- worker-a 认领 → 租约过期 → `RequeueExpired` 放回 → worker-b 认领成功;
+  worker-a 的 `AssertLease` 返回 `ErrLeaseLost`,新纪元可正常断言。
+
 口径与 SQLite 节一致(串行 Enqueue 含代次 upsert + 活动槽;Claim 逐条),
 但**不能与 SQLite 内存数字直接比较**:引擎、事务/flush 路径、网络往返均不同。
 容器与主机共享磁盘,`fsync` 抖动直接体现在 p99 区间(3.4 ms 与 18 ms 是 IO 竞争,
@@ -62,9 +76,32 @@ GITFERRY_BENCH_MYSQL_DSN='root:benchpass@tcp(127.0.0.1:13306)/gitferry_bench?par
   go test -tags integration ./service -run TestMySQLQueueBaseline -v
 ```
 
-**尚未执行**:3/5/10 worker 并发、滚动升级/强杀、100 MB–10 GB 仓库的
-fetch/push、高 RTT/丢包、Push 中断与恢复演练。上述矩阵落地前,本节数字
-只作真实 MySQL 的下界参考,不作生产容量承诺。
+**尚未执行**:滚动升级 / 强杀 worker、高 RTT/丢包、Push 中断与恢复演练。
+上述矩阵落地前,本节数字只作真实 MySQL 的下界参考,不作生产容量承诺。
+
+## 一之三、Git 仓库规模基线(本地 bare,2026-12-06)
+
+方法:`executor/git_bench_test.go`(`//go:build integration`,CI 默认不编译)。
+数据为**随机字节**(不可压缩),经 go-git backend 在本机 `file` 传输上
+push 到 bare 仓库、再 clone 回来;不含网络 RTT/限速,是网络场景的偏乐观值。
+
+```bash
+GITFERRY_BENCH_GIT=1 go test -tags integration ./executor \
+  -run TestGitRepoSMBaseline -v -timeout 30m
+# 10GB 档(默认列表是 100/1024,显式加):
+GITFERRY_BENCH_GIT=1 GITFERRY_BENCH_GIT_SIZES=100,1024,10240 \
+  go test -tags integration ./executor -run TestGitRepoSMBaseline -v -timeout 60m
+```
+
+| 仓库大小 | push | clone |
+|---|---|---|
+| 100 MB | 2.40 s(41.6 MB/s) | 2.15 s(46.4 MB/s) |
+| 1,024 MB | 38.45 s(26.6 MB/s) | 32.04 s(32.0 MB/s) |
+
+**10 GB 未实测**:按 1GB 档线性外推约 push 6.4 min / clone 5.3 min,
+但外推不是测量;需要时用上面的 `GITFERRY_BENCH_GIT_SIZES=10240` 跑。
+真实网络(高 RTT/限速/丢包)下的时间还会叠加传输成本,不能直接用本表
+推断生产 push 时长。
 
 ## 二、口径
 

@@ -17,9 +17,12 @@
   清单已签名、密钥已配置、证据目录已配置且「清单哈希 + 签名块」绑定校验通过。
   备份包与清单被同时替换时证据哈希失配即拒绝；配了证据目录但未配签名密钥时
   清单生成 fail-closed。
-- **真实 MySQL 队列基线**：`queue_mysql_bench_test.go`（integration tag）与
-  `docs/design/capacity-baseline.md` 新增实测档位（入队 196–324/s，Claim
-  p50 1.3–3.0ms / p99 3.4–18ms）。
+- **真实 MySQL 与 Git 仓库基线**：integration 用例 + 容量文档实测——
+  MySQL 入队 196–392/s；单 worker Claim p50 1.3–3.0ms / p99 3.4–18ms；
+  3/5/10 worker 并发 Claim 1,523–1,863/s；同一作业 10 并发恰好 1 胜者；
+  租约过期接管后旧属主 fencing 断言失锁。Git 本地 bare：100MB
+  push 41.6MB/s / clone 46.4MB/s，1GB push 26.6MB/s / clone 32.0MB/s
+  （10GB 未实测，复现命令已写入文档）。
 
 ### Compatibility
 
