@@ -2,6 +2,32 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### Added
+
+- **签名密钥文件（TD-7）**：新增 `backup_sign_key_file`
+  （`GIT_SYNC_BACKUP_SIGN_KEY_FILE`），优先于内联 `backup_sign_key`，便于用
+  secret 挂载并与 config 权限分离。文件不可读/为空 ⇒ 生成与恢复都
+  fail-closed，不静默降级为未签名。
+- **DB 时钟偏差观测（TD-11）**：健康检查新增 `gitferry_db_clock_skew_seconds`
+  指标（DB 时钟 − 本机时钟），偏差 >5s 记 Warn。只观测，不改变 `/health`
+  结果（时钟漂移不是重启能修复的状态）。
+- **尝试历史按任务聚合（TD-9，migration v24）**：`execution_attempts` 新增
+  `task_key` 冗余列，迁移从 `execution_jobs` 回填；新增
+  `ListByTask`，作业本体清理后仍可按任务查询（毒丸路径 run_id 为空也能查）。
+
+### Changed
+
+- **备份删除判据统一（TD-6）**：轮转 / 保留期清理 / protected 锁定 /
+  legal_hold 共用 `executor.RetentionPolicy.DeleteDecision`，统一按
+  ModTime 排名（文件名只作 tie-break）。Keep 与 Retention 同时配置时
+  取更严者（只有既超 keep 又超 retention 才删），与配置文档口径一致。
+- **RPO 报告 bundle 列表缓存（TD-5）**：`RPOReport` 的 `ListBundles`
+  结果按目录做 10s TTL 快照（并发请求共用、防击穿），清理路径主动失效；
+  10k bundle 时 Dashboard 不再每请求全量 stat。
+- `docs/design/tech-debt-2026-12.md`：标记 TD-1/5/6/7/9/11/12 已关闭。
+
 ## [v0.71.0] - 2026-12-06
 
 ### Added

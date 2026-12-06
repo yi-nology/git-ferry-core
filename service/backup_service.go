@@ -114,8 +114,12 @@ func (s *Service) checkRestoreGate(dir, name string) error {
 	}
 	// 闸 0:签名强化(可选,默认关闭)
 	if s.config.Sync.BackupRequireSignedManifest {
-		if s.config.Sync.BackupSignKey == "" {
-			return oekiterrors.New("BackupRequireSignedManifest 已开启但未配置 BackupSignKey,拒绝恢复")
+		signKey, kerr := s.backupSigningKey()
+		if kerr != nil {
+			return oekiterrors.Wrap(kerr, "读取备份签名密钥失败,拒绝恢复")
+		}
+		if signKey == "" {
+			return oekiterrors.New("BackupRequireSignedManifest 已开启但未配置 BackupSignKey/BackupSignKeyFile,拒绝恢复")
 		}
 		if manifest.Signature == nil {
 			return oekiterrors.New("备份清单未签名,BackupRequireSignedManifest 已开启,拒绝恢复")
@@ -126,13 +130,17 @@ func (s *Service) checkRestoreGate(dir, name string) error {
 		}
 		if verr := executor.VerifySignatureEvidence(
 			executor.ManifestPath(dir), s.config.Sync.BackupSignatureDir,
-			s.config.Sync.BackupSignKey); verr != nil {
+			signKey); verr != nil {
 			return oekiterrors.Wrap(verr, "签名证据校验失败,拒绝恢复")
 		}
 	}
 	// 闸 1:签名
 	if manifest.Signature != nil {
-		if verr := manifest.VerifySignature(s.config.Sync.BackupSignKey); verr != nil {
+		signKey, kerr := s.backupSigningKey()
+		if kerr != nil {
+			return oekiterrors.Wrap(kerr, "读取备份签名密钥失败,拒绝恢复")
+		}
+		if verr := manifest.VerifySignature(signKey); verr != nil {
 			return oekiterrors.Wrap(verr, "备份包验签失败,拒绝恢复")
 		}
 	}
@@ -176,7 +184,6 @@ func (s *Service) CleanupExpiredBackups() (removed int, err error) {
 	if dir == "" {
 		return 0, ErrBackupDisabled
 	}
-	cutoff := time.Now().AddDate(0, 0, -days)
 	all, err := executor.ListBundles(dir, "")
 	if err != nil {
 		return 0, err
@@ -196,18 +203,26 @@ func (s *Service) CleanupExpiredBackups() (removed int, err error) {
 	}
 	protected := 0
 	var failures []string
+	// TD-6:与轮转共用同一删除判据(RetentionPolicy)。清理路径没有 keep
+	// 概念,Keep=0;只按 retention + protected 判定。
+	now := time.Now()
+	policy := executor.RetentionPolicy{
+		Retention:      time.Duration(days) * 24 * time.Hour,
+		ProtectedSince: protectedBefore,
+	}
 	for _, b := range all {
-		if protectedBefore != nil && b.ModTime.After(*protectedBefore) {
-			protected++
+		del, reason := policy.DeleteDecision(0, b.ModTime, now)
+		if !del {
+			if reason == "protected" {
+				protected++
+			}
 			continue
 		}
-		if b.ModTime.Before(cutoff) {
-			if rerr := os.Remove(b.Path); rerr != nil {
-				failures = append(failures, b.Name+": "+rerr.Error())
-				continue
-			}
-			removed++
+		if rerr := os.Remove(b.Path); rerr != nil {
+			failures = append(failures, b.Name+": "+rerr.Error())
+			continue
 		}
+		removed++
 	}
 	// 同步清理过期元数据快照
 	metaRoot := filepath.Join(dir, "metadata")
@@ -218,13 +233,16 @@ func (s *Service) CleanupExpiredBackups() (removed int, err error) {
 		// 形如 metadata/<repo>/<ts>/
 		base := d.Name()
 		if len(base) == 15 && strings.Count(base, "-") == 1 { // 20060102-150405
-			if t, perr := time.Parse("20060102-150405", base); perr == nil && t.Before(cutoff) {
-				if rerr := os.RemoveAll(path); rerr != nil {
-					failures = append(failures, base+": "+rerr.Error())
+			if t, perr := time.Parse("20060102-150405", base); perr == nil {
+				del, _ := policy.DeleteDecision(0, t, now) // 目录名即快照时间
+				if del {
+					if rerr := os.RemoveAll(path); rerr != nil {
+						failures = append(failures, base+": "+rerr.Error())
+						return filepath.SkipDir
+					}
+					removed++
 					return filepath.SkipDir
 				}
-				removed++
-				return filepath.SkipDir
 			}
 		}
 		return nil
@@ -240,7 +258,10 @@ func (s *Service) CleanupExpiredBackups() (removed int, err error) {
 			return nil
 		}
 		fi, ierr := d.Info()
-		if ierr != nil || !fi.ModTime().Before(cutoff) {
+		if ierr != nil {
+			return nil
+		}
+		if del, _ := policy.DeleteDecision(0, fi.ModTime(), now); !del {
 			return nil
 		}
 		if rerr := os.Remove(path); rerr != nil {
@@ -261,6 +282,10 @@ func (s *Service) CleanupExpiredBackups() (removed int, err error) {
 			Detail:       fmt.Sprintf("protected=%d retention_days=%d protected_days=%d", protected, days, s.config.Sync.BackupProtectedDays),
 			CreatedAt:    time.Now(),
 		})
+	}
+	if removed > 0 {
+		// 备份目录内容已变化:RPO 短 TTL 缓存主动失效(TD-5)。
+		s.invalidateRPOCache()
 	}
 	if len(failures) > 0 {
 		return removed, fmt.Errorf("清理未完成:%d 项删除失败(%s)",

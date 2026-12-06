@@ -196,7 +196,15 @@ func (bundleStage) Run(ctx context.Context, rc *RunContext) error {
 			t := time.Now().AddDate(0, 0, -cfg.Sync.BackupProtectedDays)
 			protectedBefore = &t
 		}
-		removed, nprotected, rerr := rotateBundles(cfg.Sync.BackupDir, rc.Task.Key, keep, protectedBefore)
+		// TD-6:轮转与清理共用 RetentionPolicy —— Keep 与 Retention 同时
+		// 配置时取更严者(配置文档口径),不再由轮转单方面按数量删。
+		policy := RetentionPolicy{
+			Keep:           keep,
+			Retention:      time.Duration(cfg.Sync.BackupRetentionDays) * 24 * time.Hour,
+			ProtectedSince: protectedBefore,
+			LegalHold:      cfg.Sync.LegalHold,
+		}
+		removed, nprotected, rerr := rotateBundles(cfg.Sync.BackupDir, rc.Task.Key, policy)
 		if removed > 0 {
 			rc.logf("bundle: rotated out %d old bundle(s) (keep=%d)\n", removed, keep)
 		}

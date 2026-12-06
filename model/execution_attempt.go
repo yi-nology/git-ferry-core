@@ -43,6 +43,10 @@ type ExecutionAttempt struct {
 	JobID uint `json:"jobId" gorm:"not null;uniqueIndex:uk_execution_attempts_job_attempt,priority:1"`
 	// AttemptNo 第几次尝试(1 起),见结构注。
 	AttemptNo int `json:"attemptNo" gorm:"not null;uniqueIndex:uk_execution_attempts_job_attempt,priority:2"`
+	// TaskKey 冗余任务 key(TD-9):作业本体按 7 天清理、尝试历史保留 30 天,
+	// 作业删除后仍可按任务聚合查询(否则只剩 run_id 反查,毒丸路径 run_id
+	// 为空则查不到)。迁移 v24 从 execution_jobs 回填旧行。
+	TaskKey string `json:"taskKey" gorm:"size:128;not null;default:'';index"`
 	// WorkerID 认领实例标识(execution_jobs.owner 同源)。
 	WorkerID string `json:"workerId" gorm:"size:64;not null"`
 	// StartedAt 认领(开始执行)时间。

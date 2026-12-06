@@ -57,6 +57,13 @@ var (
 		Name: "gitferry_provider_cache_size",
 		Help: "provider 缓存当前条目数。",
 	})
+
+	// dbClockSkewSeconds DB 服务器时钟 - 本机时钟(TD-11)。lease_until /
+	// next_fire_at / 重试 not-before 全以 DB 时钟为唯一基准;偏差 >5s 告警。
+	dbClockSkewSeconds = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "gitferry_db_clock_skew_seconds",
+		Help: "DB 服务器时钟减本机时钟的偏差(秒;正=DB 快)。",
+	})
 )
 
 func init() {
@@ -69,6 +76,7 @@ func init() {
 	metrics.RegisterReuse(metrics.Registry, providerCacheMisses)
 	metrics.RegisterReuse(metrics.Registry, providerCacheEvictions)
 	metrics.RegisterReuse(metrics.Registry, providerCacheSize)
+	metrics.RegisterReuse(metrics.Registry, dbClockSkewSeconds)
 }
 
 // refreshDeliveryMetrics 刷新投递确认观测指标(publishDueOutbox 每轮调用,

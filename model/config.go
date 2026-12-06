@@ -127,6 +127,11 @@ type SyncConfig struct {
 	// Merkle 完整性照常)。独立于 BackupEncryptKey:签名密钥泄露不影响
 	// 加密面,反之亦然。
 	BackupSignKey string `yaml:"backup_sign_key" env:"GIT_SYNC_BACKUP_SIGN_KEY"`
+	// BackupSignKeyFile 签名密钥文件(TD-7):与 config 权限分离,推荐用
+	// secret 挂载(如 K8s Secret 只读文件)。**优先于 BackupSignKey**;
+	// 文件读取失败或内容为空 ⇒ fail-closed(拒绝生成/恢复,不静默降级
+	// 为未签名)。
+	BackupSignKeyFile string `yaml:"backup_sign_key_file" env:"GIT_SYNC_BACKUP_SIGN_KEY_FILE"`
 	// BackupProtectedDays 备份保留期锁定(#59):N 天内的备份任何删除
 	// 路径(轮转/过期清理)都拒绝并留痕审计 —— 保留期内任何身份不可删。
 	// 0 = 不锁定(轮转/清理按原语义)。与 LegalHold(全量冻结)互补:

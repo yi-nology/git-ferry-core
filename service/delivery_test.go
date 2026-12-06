@@ -275,7 +275,7 @@ func TestJobAttemptHistory(t *testing.T) {
 	require.NotNil(t, svc.attempts)
 
 	ctx := context.Background()
-	require.NoError(t, svc.attempts.Start(ctx, 42, 1, "worker-a"))
+	require.NoError(t, svc.attempts.Start(ctx, 42, 1, "worker-a", "task-x"))
 	require.NoError(t, svc.attempts.Finish(ctx, 42, 1, model.AttemptFailed, "clone timeout"))
 
 	attempts, err := svc.ListJobAttempts(ctx, 42)
