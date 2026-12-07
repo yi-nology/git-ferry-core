@@ -17,11 +17,11 @@ import (
 //   - 写后失锁 ⇒ 即使 push 返回成功也让本次执行失败 —— 远端可能已被旧属主
 //     写入,结果不具权威性,由新属主重跑收敛并留下失败证据。
 //
-// 目标端条件写入(TD-3 第二步):强推路径在已知目标 SHA 时用
-// --force-with-lease(见 forceWithLeaseOptions)—— 远端在检查后到 push 前
-// 被推进 ⇒ 目标侧拒绝覆盖;非强推由 git 自身 non-fast-forward 保护。
-// 仍存边界:多分支强推/目标 SHA 未知时退回 --force(只有一个 approvalTargetRef
-// 可用);post 断言对这类情况只能事后发现、不能回滚。
+// 目标端条件写入(TD-3 第二步):强推路径在目标 SHA 已知时用
+// --force-with-lease(见 buildForceLease)—— 远端在检查后到 push 前被推进
+// ⇒ 目标侧拒绝覆盖;多分支要求全部期望值已知且后端支持多 ref lease。
+// 非强推由 git 自身 non-fast-forward 保护;SHA 未知(首次推送/allow 策略
+// 未取远端)仍退回 --force,post 断言只能事后发现、不能回滚。
 // 非队列直跑路径没有租约,fence 未注入 ⇒ 检查为 no-op。
 
 // FenceFunc 租约断言回调。返回 nil = 仍持有执行权;非 nil(通常
@@ -112,17 +112,33 @@ func (e *Executor) pushTagLeased(ctx context.Context, dir, remote, name string, 
 	return err
 }
 
-// forceWithLeaseOptions 决定强推形态(TD-3 第二步):
-//   - 单分支 + 已知目标 SHA ⇒ (false, lease):目标端 CAS,期间被推进则拒绝;
-//   - 多分支 / 目标 SHA 未知(首次推送、allow 策略未取远端等)⇒ (true, nil):
-//     保持 --force 语义 —— 多 ref 的租约需要逐 ref 期望值,当前只对
-//     主推送分支取到 SHA;未知 SHA 无法构造期望值。
-func forceWithLeaseOptions(force, multi bool, targetBranch, targetSHA string) (bool, map[string]string) {
-	if !force {
+// multiRefLeaseCapable 可选能力:后端能否一次携带多 ref 的
+// --force-with-lease 期望值(native=true;gogit 的 go-git 结构只带一个)。
+type multiRefLeaseCapable interface {
+	SupportsMultiRefForceWithLease() bool
+}
+
+// buildForceLease 决定强推形态(TD-3 第二步):
+//   - refs 全部有已知目标 SHA,且后端支持多 ref lease(单 ref 无需该能力)
+//     ⇒ (false, lease):逐 ref 目标端 CAS,期间被推进则拒绝;
+//   - 任一目标 SHA 未知(新分支/allow 策略未取远端)或不支持多 ref lease
+//     ⇒ (true, nil):保持 --force 语义,并把保护交给 non-fast-forward/探测。
+func (e *Executor) buildForceLease(force bool, refs []string, shas map[string]string) (bool, map[string]string) {
+	if !force || len(refs) == 0 {
 		return false, nil
 	}
-	if !multi && targetBranch != "" && targetSHA != "" {
-		return false, map[string]string{"refs/heads/" + targetBranch: targetSHA}
+	if len(refs) > 1 {
+		if c, ok := e.backend.(multiRefLeaseCapable); !ok || !c.SupportsMultiRefForceWithLease() {
+			return true, nil
+		}
 	}
-	return true, nil
+	lease := make(map[string]string, len(refs))
+	for _, ref := range refs {
+		sha := shas[ref]
+		if sha == "" {
+			return true, nil
+		}
+		lease[ref] = sha
+	}
+	return false, lease
 }

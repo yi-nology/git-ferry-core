@@ -2,6 +2,18 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### Added
+
+- **多分支逐 ref 条件强推**：强推路径现在为每个目标分支收集推送前 SHA，
+  当**所有**目标 ref 都有期望值且后端支持多 ref lease（native）时，
+  一次 push 携带逐 ref `--force-with-lease` —— 任一远端 ref 期间被推进
+  即整体拒绝。gogit（go-git 结构只带一个 lease）或任一 SHA 未知时退回
+  `--force`（保护降级为 non-fast-forward/事后探测）。
+- 依赖 `go-git-platform` `v1.7.0` → `v1.8.0`（`SupportsMultiRefForceWithLease`
+  能力探测）。
+
 ## [v0.75.0] - 2026-12-07
 
 ### Added

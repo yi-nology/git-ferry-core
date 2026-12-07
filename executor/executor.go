@@ -871,6 +871,9 @@ func (e *Executor) push(ctx context.Context, dir string, task *model.SyncTask, r
 	// 否则放行既不被消费、也不报错,approved 一直挂着 ⇒
 	// "一次性放行"对多分支退化成常驻后门。
 	var approvalBranch string
+	// leaseSHAs 每个目标 ref 在推送前的 SHA(TD-3:逐 ref 条件强推)。
+	// 目标 ref 由分歧检查回填;缺失(新分支/状态未知)⇒ 该 ref 无法租约。
+	leaseSHAs := make(map[string]string, len(branches))
 	if multi {
 		// 目标端一次取回(逐分支 fetch 太慢)。
 		//
@@ -893,6 +896,9 @@ func (e *Executor) push(ctx context.Context, dir string, task *model.SyncTask, r
 				approvalTargetRef = ref
 				approvalBranch = b
 			}
+			if ref != "" {
+				leaseSHAs["refs/heads/"+b] = ref
+			}
 		}
 	} else {
 		var derr error
@@ -901,6 +907,9 @@ func (e *Executor) push(ctx context.Context, dir string, task *model.SyncTask, r
 			return false, approvalTargetRef, approvalBranch, derr
 		}
 		approvalBranch = task.TargetBranch
+		if approvalTargetRef != "" {
+			leaseSHAs["refs/heads/"+task.TargetBranch] = approvalTargetRef
+		}
 	}
 
 	// LFS 对象先推,避免代码分支推上去了大文件缺失
@@ -910,10 +919,18 @@ func (e *Executor) push(ctx context.Context, dir string, task *model.SyncTask, r
 		}
 	}
 
-	// TD-3 第二步:单分支强推且已知推送前目标 SHA ⇒ 用 --force-with-lease
-	// 做目标端 CAS(检查后到 push 前目标被推进则拒绝,不覆盖他人提交);
-	// 多分支/未知 SHA 退回 --force(边界见 forceWithLeaseOptions)。
-	force, lease := forceWithLeaseOptions(task.GitForce, multi, task.TargetBranch, approvalTargetRef)
+	// TD-3 第二步:目标 SHA 全部已知时用 --force-with-lease 做逐 ref
+	// 目标端 CAS(检查后到 push 前目标被推进则拒绝,不覆盖他人提交);
+	// 任一 SHA 未知/后端不支持多 ref lease ⇒ 退回 --force。
+	leaseRefs := make([]string, 0, len(branches))
+	if multi {
+		for _, b := range branches {
+			leaseRefs = append(leaseRefs, "refs/heads/"+b)
+		}
+	} else {
+		leaseRefs = append(leaseRefs, "refs/heads/"+task.TargetBranch)
+	}
+	force, lease := e.buildForceLease(task.GitForce, leaseRefs, leaseSHAs)
 	_, err := e.pushRefs(ctx, gitbackend.PushOptions{
 		RepoPath:       dir,
 		Remote:         RemoteTarget,
