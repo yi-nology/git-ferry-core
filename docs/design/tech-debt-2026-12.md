@@ -13,9 +13,10 @@
 > 目录的专属子目录)。**仅剩 TD-3(SDK atomic push 协同)与 TD-8(公平性,
 > 需生产分布观察,非缺陷)。**TD-3 已收口:第一步多 ref `--atomic`
 > (core v0.74.0/SDK v1.6.0);第二步目标端条件强推 `--force-with-lease`
-> (core v0.75.0/SDK v1.7.0)——单分支强推在已知目标 SHA 时做目标端 CAS。
-> 残余边界:多分支强推/目标 SHA 未知仍退回 `--force`(只有一个
-> approvalTargetRef 可用)。**
+> (core v0.75.0/SDK v1.7.0)——已知目标 SHA 时做目标端 CAS;多分支
+> 逐 ref 条件强推在 core v0.76.0/SDK v1.8.0 补齐(要求所有目标 SHA 已知
+> 且后端支持多 ref lease)。残余:首次推送/allow 策略未取远端导致 SHA
+> 未知时仍退回 `--force`。**
 
 ## P0(下轮优先)
 

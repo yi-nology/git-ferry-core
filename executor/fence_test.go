@@ -20,6 +20,8 @@ type fencePushBackend struct {
 	tagErr    error
 	// atomicCapable 模拟 native(支持 --atomic)/ gogit(不支持)。
 	atomicCapable bool
+	// multiLeaseCapable 模拟 native(多 ref --force-with-lease)/ gogit(不支持)。
+	multiLeaseCapable bool
 	// atomicUnsupportedOnce 模拟「远端不认识 --atomic」:首次携带 Atomic
 	// 的 Push 返回 ErrAtomicPushUnsupported,其余正常。
 	atomicUnsupportedOnce bool
@@ -30,6 +32,8 @@ type fencePushBackend struct {
 }
 
 func (b *fencePushBackend) SupportsAtomicPush() bool { return b.atomicCapable }
+
+func (b *fencePushBackend) SupportsMultiRefForceWithLease() bool { return b.multiLeaseCapable }
 
 func (b *fencePushBackend) Push(_ context.Context, opts gitbackend.PushOptions) (*gitbackend.PushResult, error) {
 	atomic.AddInt32(&b.pushCalls, 1)
@@ -176,22 +180,56 @@ func TestPushRefs_AtomicFallbackWhenRemoteUnsupported(t *testing.T) {
 	assert.False(t, b.lastPushOpts.Atomic)
 }
 
-// TestForceWithLeaseOptions 强推形态:单分支+已知 SHA ⇒ 条件强推;
-// 多分支/未知 SHA ⇒ 保持 --force(TD-3 第二步边界)。
-func TestForceWithLeaseOptions(t *testing.T) {
-	force, lease := forceWithLeaseOptions(false, false, "main", "abc")
-	assert.False(t, force)
-	assert.Nil(t, lease)
+// TestBuildForceLease 强推形态矩阵(TD-3 第二步):
+// 单 ref+已知 SHA ⇒ 条件强推;多 ref 需后端多 lease 能力且全部 SHA 已知;
+// 否则退回 --force。
+func TestBuildForceLease(t *testing.T) {
+	t.Run("非强推不做 lease", func(t *testing.T) {
+		e := &Executor{backend: &fencePushBackend{multiLeaseCapable: true}}
+		force, lease := e.buildForceLease(false, []string{"refs/heads/main"}, map[string]string{"refs/heads/main": "abc"})
+		assert.False(t, force)
+		assert.Nil(t, lease)
+	})
 
-	force, lease = forceWithLeaseOptions(true, false, "main", "abc")
-	assert.False(t, force, "条件强推本身即 force 语义")
-	assert.Equal(t, map[string]string{"refs/heads/main": "abc"}, lease)
+	t.Run("单 ref 已知 SHA", func(t *testing.T) {
+		e := &Executor{backend: &fencePushBackend{}}
+		force, lease := e.buildForceLease(true, []string{"refs/heads/main"}, map[string]string{"refs/heads/main": "abc"})
+		assert.False(t, force, "条件强推本身即 force 语义")
+		assert.Equal(t, map[string]string{"refs/heads/main": "abc"}, lease)
+	})
 
-	force, lease = forceWithLeaseOptions(true, true, "main", "abc")
-	assert.True(t, force, "多分支暂不适配逐 ref 期望值")
-	assert.Nil(t, lease)
+	t.Run("单 ref SHA 未知", func(t *testing.T) {
+		e := &Executor{backend: &fencePushBackend{}}
+		force, lease := e.buildForceLease(true, []string{"refs/heads/main"}, nil)
+		assert.True(t, force)
+		assert.Nil(t, lease)
+	})
 
-	force, lease = forceWithLeaseOptions(true, false, "main", "")
-	assert.True(t, force, "目标 SHA 未知只能退回 --force")
-	assert.Nil(t, lease)
+	t.Run("多 ref 全已知且后端支持", func(t *testing.T) {
+		e := &Executor{backend: &fencePushBackend{multiLeaseCapable: true}}
+		refs := []string{"refs/heads/a", "refs/heads/b"}
+		force, lease := e.buildForceLease(true, refs, map[string]string{
+			"refs/heads/a": "sha-a", "refs/heads/b": "sha-b",
+		})
+		assert.False(t, force)
+		assert.Equal(t, map[string]string{"refs/heads/a": "sha-a", "refs/heads/b": "sha-b"}, lease)
+	})
+
+	t.Run("多 ref 任一 SHA 未知", func(t *testing.T) {
+		e := &Executor{backend: &fencePushBackend{multiLeaseCapable: true}}
+		refs := []string{"refs/heads/a", "refs/heads/b"}
+		force, lease := e.buildForceLease(true, refs, map[string]string{"refs/heads/a": "sha-a"})
+		assert.True(t, force, "缺一个期望值就不能整体条件强推")
+		assert.Nil(t, lease)
+	})
+
+	t.Run("多 ref 后端不支持", func(t *testing.T) {
+		e := &Executor{backend: &fencePushBackend{multiLeaseCapable: false}}
+		refs := []string{"refs/heads/a", "refs/heads/b"}
+		force, lease := e.buildForceLease(true, refs, map[string]string{
+			"refs/heads/a": "sha-a", "refs/heads/b": "sha-b",
+		})
+		assert.True(t, force)
+		assert.Nil(t, lease)
+	})
 }
