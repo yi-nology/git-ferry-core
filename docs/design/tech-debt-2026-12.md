@@ -15,8 +15,8 @@
 > (core v0.74.0/SDK v1.6.0);第二步目标端条件强推 `--force-with-lease`
 > (core v0.75.0/SDK v1.7.0)——已知目标 SHA 时做目标端 CAS;多分支
 > 逐 ref 条件强推在 core v0.76.0/SDK v1.8.0 补齐(要求所有目标 SHA 已知
-> 且后端支持多 ref lease)。残余:首次推送/allow 策略未取远端导致 SHA
-> 未知时仍退回 `--force`。**
+> 且后端支持多 ref lease;SDK v1.9.0 起 gogit 亦支持)。残余:首次推送/
+> allow 策略未取远端导致 SHA 未知时仍退回 `--force`。**
 
 ## P0(下轮优先)
 
@@ -80,12 +80,15 @@
 
 ## P2
 
-### TD-8 派发器批量语义:单轮 claim batch 串行执行,公平性未建模
+### TD-8 🟡 派发器批量语义:单轮 claim batch 串行执行,公平性未建模
 
 - **现象**:`dispatchOnce`(`service/queue.go:110-139`)每轮取 ListPendingIDs(batch=8)逐个 Claim 后 `executeJob` 异步执行——作业间无优先级(cron/手动/webhook 同权),单任务被合并触发的追赶作业与首发作业同权。容量基准(#57)显示派发吞吐不随深度衰减,公平性未成为当前瓶颈。
 - **位置**:`service/queue.go:110-139`。
 - **影响面**:大规模多租户场景下的尾延迟;当前单租户部署无感。
 - **重构方案**:ListPendingIDs 支持按 trigger 权重排序(SQL ORDER BY CASE);观察生产分布后再决定是否引入。0.5 天(排序)+ 持续观察。
+**观察面已备(2026-12-07,core v0.77.0)**:等待时长直方图 + 退避/接管/
+毒丸/完成计数已埋点,先用生产数据判断是否存在长尾等待,再决定是否引入
+优先级(避免无数据改调度)。
 - **工作量**:0.5 天。
 
 ### TD-9 ✅ execution_attempts 与作业清理的生命周期错位

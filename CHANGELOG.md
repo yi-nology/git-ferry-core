@@ -2,6 +2,25 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### Added
+
+- **执行队列可观测指标（TD-8 观察面）**：新增
+  `gitferry_execution_job_wait_seconds`（入队→认领等待时长直方图）、
+  `gitferry_execution_jobs_deferred_total`（执行权被占退避）、
+  `gitferry_execution_jobs_requeued_total`（租约过期接管）、
+  `gitferry_execution_jobs_poisoned_total`（毒丸）、
+  `gitferry_execution_jobs_completed_total{status}`（succeeded/failed）。
+  这些是判断派发公平性是否需要优先级的数据基础，不改变调度行为。
+
+### Changed
+
+- **gogit 多 ref 条件强推**：SDK v1.9.0 把 gogit 的 `SupportsMultiRefForceWithLease`
+  改为 true（经 go-git `RequireRemoteRefs` 实现多 ref 旧值期望）——多分支
+  条件强推在 native 与 gogit 两个后端都生效。仅 SHA-1；64 位期望值仍
+  fail-fast。core 无需改逻辑（能力探测自动生效）。
+
 ## [v0.76.0] - 2026-12-07
 
 ### Added
