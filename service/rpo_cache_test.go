@@ -8,6 +8,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/yi-nology/git-ferry-core/model"
 )
 
 // TestListBundlesForRPOCache TD-5:bundle 列表按目录快照缓存,
@@ -52,4 +54,27 @@ func TestListBundlesForRPOCache(t *testing.T) {
 	fifth, err := svc.listBundlesForRPO(dir)
 	require.NoError(t, err)
 	assert.Len(t, fifth, 4, "TTL 过期后必须重新扫描")
+}
+
+// TestRecordRecoveryPointInvalidatesRPOCache 冷备成功后立即失效目录快照:
+// 新 bundle 在下一次 RPO 调用就可见,不等 TTL。
+func TestRecordRecoveryPointInvalidatesRPOCache(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "a.bundle"), []byte("x"), 0o600))
+	svc := &Service{config: &Config{Sync: model.SyncConfig{BackupDir: dir}}}
+
+	if _, err := svc.listBundlesForRPO(dir); err != nil {
+		t.Fatal(err)
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "b.bundle"), []byte("x"), 0o600))
+	// 缓存期内仍 1 条。
+	cached, err := svc.listBundlesForRPO(dir)
+	require.NoError(t, err)
+	require.Len(t, cached, 1)
+
+	// 新 bundle 落盘后 executor 回调 RecordRecoveryPoint(索引未接线也生效)。
+	require.NoError(t, svc.RecordRecoveryPoint("task-a", "b.bundle", "bundle", "sha", 1))
+	fresh, err := svc.listBundlesForRPO(dir)
+	require.NoError(t, err)
+	require.Len(t, fresh, 2, "冷备成功后 RPO 缓存必须失效")
 }

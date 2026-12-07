@@ -14,6 +14,9 @@ import (
 // RecordRecoveryPoint 实现 executor.RecoveryRecorder:冷备成功后落索引。
 // executor 侧已保证「观测面失败不毁冷备」,这里只负责落库。
 func (s *Service) RecordRecoveryPoint(taskKey, fileName, format, sourceSHA string, sizeBytes int64) error {
+	// 新 bundle 已落盘:立刻失效 RPO 目录快照,让 Dashboard 下一次调用
+	// 就能看到它(而不是等 10s TTL);索引写失败也照样失效 —— 文件事实优先。
+	s.invalidateRPOCache()
 	if s.recovery == nil {
 		return nil // 未接线:静默跳过(裸构造测试路径)
 	}

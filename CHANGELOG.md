@@ -2,6 +2,21 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### Added
+
+- **按任务的尝试历史查询（TD-9 收尾）**：新增
+  `Service.ListTaskAttempts(taskKey, limit)`（`attempts == nil` / 空 key
+  空集安全）。作业本体 7 天清理后仍可按任务看尝试历史，毒丸路径
+  `run_id` 为空也能查；壳层对应 `/api/v1/ops/task-attempts`。
+
+### Fixed
+
+- **RPO 缓存及时生效**：`RecordRecoveryPoint`（冷备成功回调）现在立即
+  `invalidateRPOCache` —— 新 bundle 在下一次 RPO 调用就可见，不必等 10s
+  TTL；索引落库失败也失效（文件事实优先）。
+
 ## [v0.77.0] - 2026-12-07
 
 ### Added
