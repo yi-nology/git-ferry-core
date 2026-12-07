@@ -137,6 +137,10 @@ func (s *Service) dispatchOnce() {
 			logx.Error("job: 认领后读取失败", "id", id, "error", err)
 			continue
 		}
+		// 等待时长(入队→认领):派发公平性/TD-8 的观察面。
+		if wait := time.Since(job.QueuedAt); wait >= 0 {
+			executionJobWaitSeconds.Observe(wait.Seconds())
+		}
 		s.executeJob(*job)
 	}
 }
@@ -174,6 +178,7 @@ func (s *Service) executeJob(job model.ExecutionJob) {
 				logx.Error("job: 退避重排失败", "id", job.ID, "error", rerr)
 				return
 			}
+			executionJobsDeferredTotal.Inc()
 			s.finishAttempt(job.ID, attemptNo, model.AttemptDeferred, "execution slot busy: rescheduled with backoff")
 			return
 		}
@@ -256,8 +261,10 @@ func (s *Service) executeJob(job model.ExecutionJob) {
 			return
 		}
 		if execErr != nil {
+			executionJobsCompletedTotal.WithLabelValues("failed").Inc()
 			s.finishAttempt(job.ID, attemptNo, model.AttemptFailed, execErr.Error())
 		} else {
+			executionJobsCompletedTotal.WithLabelValues("succeeded").Inc()
 			s.finishAttempt(job.ID, attemptNo, model.AttemptSucceeded, "")
 		}
 	})
@@ -321,6 +328,7 @@ func (s *Service) failJobAndRelease(job model.ExecutionJob, release func(), caus
 		logx.Error("job: 失败落库失败", "id", job.ID, "error", cerr)
 		return
 	}
+	executionJobsCompletedTotal.WithLabelValues("failed").Inc()
 	s.finishAttempt(job.ID, attemptNo, model.AttemptFailed, cause.Error())
 }
 
@@ -389,6 +397,8 @@ func (s *Service) reapExpiredJobs() {
 		return
 	}
 	if requeued > 0 || poisoned > 0 {
+		executionJobsRequeuedTotal.Add(float64(requeued))
+		executionJobsPoisonedTotal.Add(float64(poisoned))
 		logx.Info("job: 接管过期作业", "requeued", requeued, "poisoned", poisoned)
 		if s.attempts != nil {
 			if aerr := s.attempts.CloseUnfinished(s.bgCtx, expiredIDs, poisonedIDs); aerr != nil {

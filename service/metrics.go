@@ -64,6 +64,31 @@ var (
 		Name: "gitferry_db_clock_skew_seconds",
 		Help: "DB 服务器时钟减本机时钟的偏差(秒;正=DB 快)。",
 	})
+
+	// ===== 执行队列可观测(TD-8 观察面) =====
+	// 等待时长分布 + 退避/接管/毒丸/完成计数:用来判断派发公平性是否需要
+	// 引入优先级(长尾等待、defer 比例、毒丸率),而不是凭感觉改调度。
+	executionJobWaitSeconds = prometheus.NewHistogram(prometheus.HistogramOpts{
+		Name:    "gitferry_execution_job_wait_seconds",
+		Help:    "作业从入队到被认领的等待时长(秒)。",
+		Buckets: []float64{0.1, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600, 1800, 3600},
+	})
+	executionJobsDeferredTotal = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "gitferry_execution_jobs_deferred_total",
+		Help: "执行权被占而退避重排的次数(不烧毒丸预算)。",
+	})
+	executionJobsRequeuedTotal = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "gitferry_execution_jobs_requeued_total",
+		Help: "租约过期被 reaper 放回队列的次数(崩溃/驱逐接管)。",
+	})
+	executionJobsPoisonedTotal = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "gitferry_execution_jobs_poisoned_total",
+		Help: "接管次数超预算被判毒丸的作业数。",
+	})
+	executionJobsCompletedTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "gitferry_execution_jobs_completed_total",
+		Help: "作业执行完成数,按结果(succeeded/failed)。",
+	}, []string{"status"})
 )
 
 func init() {
@@ -77,6 +102,11 @@ func init() {
 	metrics.RegisterReuse(metrics.Registry, providerCacheEvictions)
 	metrics.RegisterReuse(metrics.Registry, providerCacheSize)
 	metrics.RegisterReuse(metrics.Registry, dbClockSkewSeconds)
+	metrics.RegisterReuse(metrics.Registry, executionJobWaitSeconds)
+	metrics.RegisterReuse(metrics.Registry, executionJobsDeferredTotal)
+	metrics.RegisterReuse(metrics.Registry, executionJobsRequeuedTotal)
+	metrics.RegisterReuse(metrics.Registry, executionJobsPoisonedTotal)
+	metrics.RegisterReuse(metrics.Registry, executionJobsCompletedTotal)
 }
 
 // refreshDeliveryMetrics 刷新投递确认观测指标(publishDueOutbox 每轮调用,
