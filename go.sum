@@ -242,6 +242,8 @@ github.com/yi-nology/go-git-platform v1.7.0 h1:AlBe4VjyTbQP1f6gYKIxjBwDe9QvrZHm/
 github.com/yi-nology/go-git-platform v1.7.0/go.mod h1:N6jooiawROg4xUncpI23mmIdTO/VgU/fan/sAR1qZCA=
 github.com/yi-nology/go-git-platform v1.8.0 h1:IksDggEPRsG/htSpadqUUmM6sBR7VO3OsxJi8paQlaA=
 github.com/yi-nology/go-git-platform v1.8.0/go.mod h1:N6jooiawROg4xUncpI23mmIdTO/VgU/fan/sAR1qZCA=
+github.com/yi-nology/go-git-platform v1.8.1 h1:YxM4U+KbkyiJ4CQ4N08L+Tsl/XblWH0M0uSF+T7Gijo=
+github.com/yi-nology/go-git-platform v1.8.1/go.mod h1:N6jooiawROg4xUncpI23mmIdTO/VgU/fan/sAR1qZCA=
 github.com/yi-nology/go-gitcode v0.18.0 h1:86tWK79L+lGOoyf1AoKhYouqXeb26SPvcKI3T1gfPBs=
 github.com/yi-nology/go-gitcode v0.18.0/go.mod h1:7WUskajsH/fvcIA9wqoQVLeOL+E7pL/8SbBOhDgxFkc=
 github.com/yi-nology/go-gongfeng v0.6.0 h1:REX6mLPjGCyvX+HCiKWzc80QXNPeTWSgtgq9+tDe8kw=
