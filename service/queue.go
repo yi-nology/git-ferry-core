@@ -434,3 +434,13 @@ func (s *Service) ListRunAttempts(ctx context.Context, runID uint) ([]model.Exec
 	}
 	return s.attempts.ListByRun(ctx, runID)
 }
+
+// ListTaskAttempts 按任务聚合尝试历史(TD-9):尝试行带冗余 task_key,
+// 作业本体按 7 天清理后仍可查(毒丸路径 run_id 为空也能查)。
+// limit<=0 由仓库层默认 200 截断;taskKey 为空返回空集。
+func (s *Service) ListTaskAttempts(ctx context.Context, taskKey string, limit int) ([]model.ExecutionAttempt, error) {
+	if s.attempts == nil || taskKey == "" {
+		return nil, nil
+	}
+	return s.attempts.ListByTask(ctx, taskKey, limit)
+}

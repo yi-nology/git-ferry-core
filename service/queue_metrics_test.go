@@ -95,3 +95,14 @@ var errTestBoom = &testBoomError{}
 type testBoomError struct{}
 
 func (*testBoomError) Error() string { return "boom" }
+
+// TestListTaskAttemptsNilSafe 未装配 attempts 或 taskKey 为空 ⇒ 空集而非 panic。
+func TestListTaskAttemptsNilSafe(t *testing.T) {
+	svc := &Service{}
+	rows, err := svc.ListTaskAttempts(context.Background(), "any-task", 10)
+	require.NoError(t, err)
+	assert.Empty(t, rows)
+	rows, err = svc.ListTaskAttempts(context.Background(), "", 10)
+	require.NoError(t, err)
+	assert.Empty(t, rows)
+}
