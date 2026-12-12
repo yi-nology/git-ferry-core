@@ -11,8 +11,8 @@ require (
 	github.com/oekit/gormx v0.16.2
 	github.com/oekit/logx v0.15.0
 	github.com/oekit/metrics v0.4.3
-	github.com/oekit/pkg v0.71.0
-	github.com/oekit/redisx v0.19.0
+	github.com/oekit/pkg v0.74.0
+	github.com/oekit/redisx v0.20.0
 	github.com/oekit/tracing/gormotel v0.1.0
 	github.com/oekit/tracing/redisotel v0.1.0
 	github.com/prometheus/client_golang v1.25.0
