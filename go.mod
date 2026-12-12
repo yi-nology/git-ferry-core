@@ -6,12 +6,12 @@ require (
 	github.com/alicebob/miniredis/v2 v2.41.0
 	github.com/glebarez/sqlite v1.11.0
 	github.com/go-git/go-git/v5 v5.19.4
-	github.com/oekit/concurrency v0.44.0
+	github.com/oekit/concurrency v0.45.0
 	github.com/oekit/core v0.22.0
 	github.com/oekit/gormx v0.16.2
 	github.com/oekit/logx v0.15.0
 	github.com/oekit/metrics v0.4.3
-	github.com/oekit/pkg v0.71.0
+	github.com/oekit/pkg v0.76.0
 	github.com/oekit/redisx v0.19.0
 	github.com/oekit/tracing/gormotel v0.1.0
 	github.com/oekit/tracing/redisotel v0.1.0
