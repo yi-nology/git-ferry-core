@@ -6,15 +6,15 @@ require (
 	github.com/alicebob/miniredis/v2 v2.41.0
 	github.com/glebarez/sqlite v1.11.0
 	github.com/go-git/go-git/v5 v5.19.4
-	github.com/oekit/concurrency v0.44.0
-	github.com/oekit/core v0.22.0
-	github.com/oekit/gormx v0.16.2
-	github.com/oekit/logx v0.15.0
-	github.com/oekit/metrics v0.4.3
-	github.com/oekit/pkg v0.71.0
-	github.com/oekit/redisx v0.19.0
-	github.com/oekit/tracing/gormotel v0.1.0
-	github.com/oekit/tracing/redisotel v0.1.0
+	github.com/oekit/concurrency v0.51.0
+	github.com/oekit/core v0.23.1
+	github.com/oekit/gormx v0.17.1
+	github.com/oekit/logx v0.15.1
+	github.com/oekit/metrics v0.4.4
+	github.com/oekit/pkg v0.82.0
+	github.com/oekit/redisx v0.20.2
+	github.com/oekit/tracing/gormotel v0.1.1
+	github.com/oekit/tracing/redisotel v0.1.1
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/client_model v0.6.3
 	github.com/redis/go-redis/v9 v9.24.1
@@ -89,8 +89,8 @@ require (
 	github.com/pjbgf/sha1cd v0.8.0 // indirect
 	github.com/prometheus/common v0.74.0 // indirect
 	github.com/prometheus/procfs v0.23.0 // indirect
-	github.com/redis/go-redis/extra/rediscmd/v9 v9.23.0 // indirect
-	github.com/redis/go-redis/extra/redisotel/v9 v9.23.0 // indirect
+	github.com/redis/go-redis/extra/rediscmd/v9 v9.24.1 // indirect
+	github.com/redis/go-redis/extra/redisotel/v9 v9.24.1 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	github.com/skeema/knownhosts v1.3.3 // indirect
 	github.com/xanzy/ssh-agent v0.3.3 // indirect
@@ -99,11 +99,10 @@ require (
 	github.com/yuin/gopher-lua v1.1.1 // indirect
 	gitlab.com/gitlab-org/api/client-go/v3 v3.59.0 // indirect
 	go.opentelemetry.io/auto/sdk v1.2.2 // indirect
-	go.opentelemetry.io/otel v1.47.0 // indirect
-	go.opentelemetry.io/otel/log v1.47.0 // indirect
-	go.opentelemetry.io/otel/metric v1.47.0 // indirect
-	go.opentelemetry.io/otel/sdk/metric v1.47.0 // indirect
-	go.opentelemetry.io/otel/trace v1.47.0 // indirect
+	go.opentelemetry.io/otel v1.48.0 // indirect
+	go.opentelemetry.io/otel/log v1.48.0 // indirect
+	go.opentelemetry.io/otel/metric v1.48.0 // indirect
+	go.opentelemetry.io/otel/trace v1.48.0 // indirect
 	go.uber.org/atomic v1.12.0 // indirect
 	go.yaml.in/yaml/v3 v3.0.6 // indirect
 	golang.org/x/net v0.63.0 // indirect
