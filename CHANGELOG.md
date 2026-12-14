@@ -2,6 +2,25 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [v0.78.1] - 2026-12-14
+
+### Changed
+
+- **依赖全量升级（一轮）**：oekit 系列全线前移——pkg v0.71.0→v0.82.0、
+  concurrency v0.44.0→v0.51.0、core v0.22.0→v0.23.1、gormx v0.16.2→v0.17.1、
+  redisx v0.19.0→v0.20.2、logx/metrics/tracing 子模块同步；
+  go-git-platform v1.9.0→v1.13.2（平台 client 认证/分页/限流修复）；
+  golang.org/x/{crypto,net,tools,mod,text} 与 otel v1.48 前移。
+- **依赖全量升级（二轮）**：modernc sqlite v1.62.0→v1.64.0（C 引擎仍 3.54.1）、
+  libc v1.82.10→v1.83.2、memory v1.13.0→v1.13.2；go-openapi 生态 v0.30 重组；
+  mattn/go-sqlite3 v1.14.22→v1.14.55；gitlab client v3.65.0；x/exp 前移。
+- go 指令升至 1.27.5（go-git-platform v1.13.2 的最低要求）。
+
+### Fixed
+
+- 账本状态判定跟随内核弃用指引：`invocation.Known` 调整为 `State.Valid`
+  （行为与词表逐字一致，issue #697）。
+
 ## [v0.78.0] - 2026-12-07
 
 ### Added
