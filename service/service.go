@@ -150,7 +150,8 @@ func (s *Service) jobRunnerOf() jobRunner {
 // 失败 —— 作业停在 claimed,要等 5 分钟租约过期才被接管(升级窗口内重复
 // 执行),滚动升级因此不平滑。
 func (s *Service) jobWriteCtx() (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(s.bgCtx), 5*time.Second)
+	// oekit async.DetachedWithTimeout = DetachedContext + 有界超时(本处语义单源)。
+	return async.DetachedWithTimeout(s.bgCtx, 5*time.Second)
 }
 
 func NewService(cfg *Config, opts ...Option) (*Service, error) {

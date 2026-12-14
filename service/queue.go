@@ -216,7 +216,9 @@ func (s *Service) executeJob(job model.ExecutionJob) {
 		// 断言必须用 WithoutCancel 的派生 ctx 查库 —— 否则看到的只会是
 		// context canceled,而不是真实的租约状态。
 		execCtx = executor.WithFence(execCtx, func(ctx context.Context) error {
-			qctx, qcancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			// Detached + 有界超时(oekit async 单源):失锁查询不能被已取消的
+			// 任务 ctx 带偏,也不能无限挂起。
+			qctx, qcancel := async.DetachedWithTimeout(ctx, 5*time.Second)
 			defer qcancel()
 			return s.jobs.AssertLease(qctx, job.ID, s.instanceID, job.LeaseVersion)
 		})

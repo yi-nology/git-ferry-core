@@ -2,8 +2,9 @@ package health
 
 import (
 	"fmt"
-	"sort"
 	"strings"
+
+	"github.com/oekit/pkg/slicex"
 )
 
 // Action 建议动作：可直接执行的命令或人工步骤。
@@ -169,17 +170,12 @@ func dedupeActions(in []Action) []Action {
 		seen[k] = true
 		out = append(out, a)
 	}
-	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].Priority != out[j].Priority {
-			return out[i].Priority < out[j].Priority
-		}
-		return out[i].Title < out[j].Title
-	})
-	// 全局最多 8 条，避免刷屏
-	if len(out) > 8 {
-		out = out[:8]
-	}
-	return out
+	// 排序判据与 slicex.TopK 单源:Priority 越小越优先 ⇒ 取负按降序;
+	// 平局按 Title 升序;全局最多 8 条,避免刷屏。
+	return slicex.TopK(out,
+		func(a Action) string { return a.Title },
+		func(a Action) int { return -a.Priority },
+		8)
 }
 
 // WeakDimensionNames 列出低分维度名。
