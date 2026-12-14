@@ -2,6 +2,15 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [v0.79.1] - 2026-12-14
+
+### Changed
+
+- **收敛到 oekit 现成实现**：健康建议的排序与截断改用 `slicex.TopK`
+  （优先级升序、名称升序的判据单源，全局最多 8 条）；作业状态写入与失锁
+  断言使用的「Detached + 有界超时」ctx 改用 `async.DetachedWithTimeout`
+  （与手写的 `WithoutCancel`+`WithTimeout` 等价，语义单源）。
+
 ## [v0.79.0] - 2026-12-14
 
 ### Added
