@@ -4,6 +4,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/yi-nology/git-ferry-core/pkg/strutil"
 )
 
 // ScrubRule 一条痕迹清理规则。
@@ -131,7 +133,7 @@ func ApplyScrub(path string, content []byte, rules []ScrubRule) ScrubResult {
 					Rule:        rule.Name,
 					Category:    rule.Category,
 					Line:        i + 1,
-					Text:        truncate(text, 200),
+					Text:        strutil.Truncate(text, 200),
 					Mandatory:   rule.Mandatory(),
 					Path:        path,
 					Allowlisted: allowed,
@@ -223,14 +225,6 @@ func SummarizeScrub(hits []ScrubHit, rules []ScrubRule) ScrubSummary {
 		}
 	}
 	return s
-}
-
-// truncate 截断字符串到 n 字节(不切断 UTF-8)。
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n] + "…"
 }
 
 // redactMatch 把 [start,end) 区间替换成 ***。

@@ -95,10 +95,16 @@ func isAmbiguousPushError(err error) bool {
 	return false
 }
 
-// classifyMultiPushOutcome 多 refSpec 推送失败后的逐 ref 探测(#56 partial 判定)。
+// classifyMultiPushOutcome 多 refSpec 推送失败后的 partial 判定(#56)。
 //
-// 做法:拉一次目标端,把每个待推分支的「本地待推 SHA」与「目标端现状 SHA」
-// 比对 —— 相等即该分支已推进(git 部分拒绝时已推的 ref 不会回滚)。
+// 快路径(首选):SDK PushReport 完整时,直接用**推送当时**的逐 ref 快照
+// 判决 —— succeeded + up-to-date 计达成;行缺失/全 unknown 视为不可判,
+// 回退慢路径。既省掉一次目标端 fetch + 2N 次 rev-parse,也避免探测时
+// 被并发写者改变目标状态而误归因。
+//
+// 慢路径(回退):拉一次目标端,把每个待推分支的「本地待推 SHA」与
+// 「目标端现状 SHA」比对 —— 相等即该分支已推进(git 部分拒绝时已推的
+// ref 不会回滚)。
 //
 // 返回:
 //   - partialPushError: 0 < 推进数 < 总数 ⇒ 聚合层落 partial
@@ -108,10 +114,23 @@ func isAmbiguousPushError(err error) bool {
 func (e *Executor) classifyMultiPushOutcome(
 	ctx context.Context, dir string, branches []string,
 	repo *model.Repo, platform *model.Platform, pushErr error,
+	res *gitbackend.PushResult,
 ) error {
 	if len(branches) == 0 {
 		return nil
 	}
+	// 快路径:推送报告完整 ⇒ 用推送当时的逐 ref 判决。
+	var report *gitbackend.PushReport
+	if res != nil {
+		report = res.Report
+	}
+	if achieved, total, ok := reportOutcome(report, branches); ok {
+		if achieved > 0 && achieved < total {
+			return &partialPushError{error: pushErr, pushed: achieved, total: total}
+		}
+		return nil
+	}
+	// 慢路径:报告缺失/不完整,回退目标端探测。
 	// 与分歧判定同款的一次性目标端取回;只拉本次涉及的分支。
 	if _, err := e.backend.Fetch(ctx, gitbackend.FetchOptions{
 		RepoPath: dir,

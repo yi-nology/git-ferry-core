@@ -15,8 +15,13 @@
 > (core v0.74.0/SDK v1.6.0);第二步目标端条件强推 `--force-with-lease`
 > (core v0.75.0/SDK v1.7.0)——已知目标 SHA 时做目标端 CAS;多分支
 > 逐 ref 条件强推在 core v0.76.0/SDK v1.8.0 补齐(要求所有目标 SHA 已知
-> 且后端支持多 ref lease;SDK v1.9.0 起 gogit 亦支持)。残余:首次推送/
-> allow 策略未取远端导致 SHA 未知时仍退回 `--force`。**
+> 且后端支持多 ref lease;SDK v1.9.0 起 gogit 亦支持)。残余(首次推送/
+> allow 策略未取远端导致 SHA 未知时退回 `--force`)已在 core v0.79.0
+> 收口:`resolveLeaseExpectations` 推送前按分支 fetch 补齐期望值——目标端
+> 存在 ⇒ lease CAS;确认不存在 ⇒ 协议级 create-CAS(old-oid=zero 由服务端
+> 校验);不可达 ⇒ fail-closed 中止。强推形态只剩「逐 ref CAS」与
+> 「遗留后端裸 --force + create-CAS」两种。**仅剩 TD-8(公平性,需生产
+> 分布观察,非缺陷)。**
 
 ## P0(下轮优先)
 

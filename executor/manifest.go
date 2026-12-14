@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"hash"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/yi-nology/git-ferry-core/pkg/strutil"
 
+	"github.com/oekit/pkg/encoding"
 	oekiterrors "github.com/oekit/pkg/errors"
 )
 
@@ -411,12 +413,18 @@ func FileSHA256(path string) (string, error) {
 }
 
 func fileSHA256(path string) (string, error) {
-	data, err := os.ReadFile(path) //nolint:gosec // 内部路径
+	// 流式单遍哈希(oekit/pkg/encoding.Sha256Tee):冷备 bundle 可达 GB 级,
+	// 旧实现 ReadFile 把整个文件读进内存会造成 OOM 尖峰;摘要口径不变。
+	f, err := os.Open(path) //nolint:gosec // 内部路径
 	if err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:]), nil
+	defer func() { _ = f.Close() }()
+	_, sum, err := encoding.Sha256Tee(f, io.Discard)
+	if err != nil {
+		return "", err
+	}
+	return sum, nil
 }
 
 func leafHash(name string, size int64, contentSHA string) string {

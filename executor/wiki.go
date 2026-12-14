@@ -162,7 +162,7 @@ func (e *Executor) syncWiki(ctx context.Context, workDir string, task *model.Syn
 	}
 	var failed []string
 	for _, b := range branches {
-		_, perr := e.pushRefs(ctx, gitbackend.PushOptions{
+		res, perr := e.pushRefs(ctx, gitbackend.PushOptions{
 			RepoPath: wikiDir,
 			Remote:   RemoteTarget,
 			RefSpecs: []string{"refs/heads/" + b + ":refs/heads/" + b},
@@ -174,7 +174,8 @@ func (e *Executor) syncWiki(ctx context.Context, workDir string, task *model.Syn
 				details.WriteString("  wiki: target not found, skip\n")
 				return nil
 			}
-			if !task.GitForce && isNonFastForward(perr) {
+			// 非快进判定优先用 PushReport(conflict);报告不可用回退关键词。
+			if !task.GitForce && wikiNonFastForward(res, perr) {
 				failed = append(failed, b+": target wiki has commits not in source (non-fast-forward)")
 				continue
 			}

@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/yi-nology/git-ferry-core/model"
+	gitbackend "github.com/yi-nology/go-git-platform/gitbackend"
 	sdkprov "github.com/yi-nology/go-git-platform/provider"
 )
 
@@ -35,6 +36,18 @@ func ClassifyError(err error) string {
 	// 分歧保护:非网络/鉴权类,单列便于 UI 提示"目标有独有提交"
 	if isDivergent(err) {
 		return model.ErrorDivergent
+	}
+
+	// SDK PushReport 结构化判决(优先于下面的关键词兜底):
+	//   - conflict = 目标已前进/lease stale ⇒ 真冲突;
+	//   - rejected = 策略/hook/受保护分支拒收 ⇒ 不是"目标有独有提交",
+	//     归 git 类(诊断不再引导用户对受保护分支开 force)。
+	var psm *pushStatusMark
+	if errors.As(err, &psm) {
+		if psm.status == gitbackend.PushStatusConflict {
+			return model.ErrorConflict
+		}
+		return model.ErrorGit
 	}
 
 	// gitbackend / git 命令错误:关键词兜底

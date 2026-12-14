@@ -27,6 +27,9 @@ import (
 	"github.com/go-git/go-git/v5/plumbing/filemode"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/oekit/pkg/errors"
+	"github.com/oekit/pkg/stringx"
+
+	"github.com/yi-nology/git-ferry-core/pkg/strutil"
 
 	"github.com/yi-nology/git-ferry-core/mirror"
 
@@ -459,7 +462,7 @@ func originCommitMap(ctx context.Context, repo *git.Repository, from plumbing.Ha
 			if err != nil {
 				return nil, err
 			}
-			subject := firstLine(commit.Message)
+			subject := stringx.FirstLine(commit.Message)
 			for path := range files {
 				if _, ok := out[path]; !ok {
 					out[path] = originInfo{Hash: commit.Hash.String(), Subject: subject}
@@ -481,7 +484,7 @@ func originCommitMap(ctx context.Context, repo *git.Repository, from plumbing.Ha
 		if err != nil {
 			return nil, err
 		}
-		subject := firstLine(commit.Message)
+		subject := stringx.FirstLine(commit.Message)
 		hash := commit.Hash.String()
 		for _, ch := range changes {
 			for _, name := range []string{ch.From.Name, ch.To.Name} {
@@ -575,7 +578,7 @@ func detectScrub(content []byte, rules []ScrubRule) []ScrubHit {
 					Rule:     rule.Name,
 					Category: rule.Category,
 					Line:     i + 1,
-					Text:     truncate(line, 200),
+					Text:     strutil.Truncate(line, 200),
 				})
 			}
 		}
@@ -587,20 +590,6 @@ func detectScrub(content []byte, rules []ScrubRule) []ScrubHit {
 		return hits[i].Rule < hits[j].Rule
 	})
 	return hits
-}
-
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n] + "…"
-}
-
-func firstLine(s string) string {
-	if i := strings.IndexByte(s, '\n'); i >= 0 {
-		return s[:i]
-	}
-	return s
 }
 
 // treeFile 是展开后的文件条目。

@@ -912,16 +912,10 @@ func (e *Executor) push(ctx context.Context, dir string, task *model.SyncTask, r
 		}
 	}
 
-	// LFS 对象先推,避免代码分支推上去了大文件缺失
-	if task.GitLFS {
-		if err := e.syncLFS(ctx, dir, RemoteTarget, false); err != nil {
-			return usedApproval, approvalTargetRef, approvalBranch, err
-		}
-	}
-
-	// TD-3 第二步:目标 SHA 全部已知时用 --force-with-lease 做逐 ref
-	// 目标端 CAS(检查后到 push 前目标被推进则拒绝,不覆盖他人提交);
-	// 任一 SHA 未知/后端不支持多 ref lease ⇒ 退回 --force。
+	// TD-3 残余收口:期望值缺口(allow 策略跳过检查 / RevParse 边缘)在
+	// 推送前补齐——目标端存在 ⇒ lease CAS;确认不存在 ⇒ create-CAS;
+	// 目标端不可达 ⇒ fail-closed 中止。已有期望值不刷新(钉定分歧检查
+	// 放行的目标状态,吞掉「检查后到 push 前被推进」的 CAS 窗口)。
 	leaseRefs := make([]string, 0, len(branches))
 	if multi {
 		for _, b := range branches {
@@ -930,8 +924,25 @@ func (e *Executor) push(ctx context.Context, dir string, task *model.SyncTask, r
 	} else {
 		leaseRefs = append(leaseRefs, "refs/heads/"+task.TargetBranch)
 	}
+	if task.GitForce {
+		if rerr := e.resolveLeaseExpectations(ctx, dir, leaseRefs, leaseSHAs, repo, platform); rerr != nil {
+			return usedApproval, approvalTargetRef, approvalBranch, rerr
+		}
+	}
+
+	// LFS 对象先推,避免代码分支推上去了大文件缺失
+	if task.GitLFS {
+		if err := e.syncLFS(ctx, dir, RemoteTarget, false); err != nil {
+			return usedApproval, approvalTargetRef, approvalBranch, err
+		}
+	}
+
+	// TD-3 第二步:目标 SHA 已知的 ref 用 --force-with-lease 做逐 ref
+	// 目标端 CAS(检查后到 push 前目标被推进则拒绝,不覆盖他人提交);
+	// 确认不存在的 ref 由协议 create-CAS 保护(多 ref lease 两后端均支持,
+	// 旧的后端能力兜底已随 SDK v1.13.2 删除)。
 	force, lease := e.buildForceLease(task.GitForce, leaseRefs, leaseSHAs)
-	_, err := e.pushRefs(ctx, gitbackend.PushOptions{
+	res, err := e.pushRefs(ctx, gitbackend.PushOptions{
 		RepoPath:       dir,
 		Remote:         RemoteTarget,
 		RefSpecs:       refSpecs,
@@ -944,13 +955,17 @@ func (e *Executor) push(ctx context.Context, dir string, task *model.SyncTask, r
 		if oekiterrors.Is(err, ErrPushLeaseLost) {
 			return usedApproval, approvalTargetRef, approvalBranch, err
 		}
+		// 结构化判决优先:SDK PushReport 区分「策略/hook 拒收(rejected)」
+		// 与「目标已前进(conflict)」;报告缺失时保留关键词兜底。
+		err = markPushStatus(res, err)
 		// 多 refSpec 一次推送可能**部分推进**(部分分支被拒、其余已落地)。
-		// #56:逐 ref 探测目标端,证实部分推进 ⇒ 标记 partialPushError,
-		// 聚合层(AggregateRunStatus)落 run=partial —— 不再一律按 failed,
-		// 也不盲目整体重跑。网络类中断不做探测(连接断了探测同样不可信),
-		// 由 pushStage 标记 ambiguous → unknown + 对账。
+		// #56:优先用推送当时的逐 ref 报告判定;报告不可用再探测目标端,
+		// 证实部分推进 ⇒ 标记 partialPushError,聚合层(AggregateRunStatus)
+		// 落 run=partial —— 不再一律按 failed,也不盲目整体重跑。网络类
+		// 中断不做探测(连接断了探测同样不可信),由 pushStage 标记
+		// ambiguous → unknown + 对账。
 		if len(refSpecs) > 1 && !isAmbiguousPushError(err) {
-			if perr := e.classifyMultiPushOutcome(ctx, dir, branches, repo, platform, err); perr != nil {
+			if perr := e.classifyMultiPushOutcome(ctx, dir, branches, repo, platform, err, res); perr != nil {
 				return usedApproval, approvalTargetRef, approvalBranch, perr
 			}
 		}

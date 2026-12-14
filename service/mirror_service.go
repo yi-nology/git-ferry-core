@@ -18,6 +18,7 @@ import (
 	"github.com/oekit/concurrency/async"
 	"github.com/oekit/concurrency/syncx"
 	oekiterrors "github.com/oekit/pkg/errors"
+	"github.com/oekit/pkg/stringx"
 	"github.com/oekit/redisx"
 	"github.com/oekit/redisx/distlock"
 	"github.com/yi-nology/git-ferry-core/executor"
@@ -1009,7 +1010,7 @@ func (m *MirrorService) executePublish(ctx context.Context, run *model.MirrorRun
 
 	var divergent, failed int
 	var lastReport *mirror.TagReport
-	for _, tag := range splitTags(run.Tags) {
+	for _, tag := range stringx.SplitCSVNonEmpty(run.Tags) {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -1195,17 +1196,6 @@ func (m *MirrorService) failRun(runID uint, msg string) {
 
 func isDivergentError(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "拒绝覆盖")
-}
-
-func splitTags(csv string) []string {
-	var tags []string
-	for _, t := range strings.Split(strings.Trim(csv, `"`), ",") {
-		t = strings.Trim(strings.TrimSpace(t), `"`)
-		if t != "" {
-			tags = append(tags, t)
-		}
-	}
-	return tags
 }
 
 func marshalSteps(steps []model.MirrorStep) string {

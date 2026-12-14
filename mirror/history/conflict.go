@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	"github.com/oekit/pkg/errors"
+
+	"github.com/yi-nology/git-ferry-core/pkg/strutil"
 )
 
 // ConflictRuleKind 是冲突自动判据的种类。
@@ -130,7 +132,7 @@ func applyConflictRules(rules []ConflictRuleConfig, ours, theirs string) (bool, 
 			}
 			if line, ok := matchAny(sourceOnly, pats); ok {
 				return true, string(rule.Kind),
-					fmt.Sprintf("源侧独有内容含内网形态特征,不应进公开树(命中:%s)", truncate(line, 120))
+					fmt.Sprintf("源侧独有内容含内网形态特征,不应进公开树(命中:%s)", strutil.Truncate(line, 120))
 			}
 		case ConflictRulePublicAsset:
 			assetPats, err := compilePatterns(rule.Patterns, defaultPublicAssetPatterns)
@@ -145,7 +147,7 @@ func applyConflictRules(rules []ConflictRuleConfig, ours, theirs string) (bool, 
 				continue // 源侧也有这些资产,不是「源侧是旧版」
 			}
 			return true, string(rule.Kind),
-				fmt.Sprintf("目标侧含公开资产而源侧没有(命中:%s),源侧是旧版,保留目标侧", truncate(asset, 100))
+				fmt.Sprintf("目标侧含公开资产而源侧没有(命中:%s),源侧是旧版,保留目标侧", strutil.Truncate(asset, 100))
 		case ConflictRulePlaceholderDomain:
 			real, ok := matchRealDomain(sourceOnly)
 			if !ok {

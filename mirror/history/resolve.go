@@ -13,6 +13,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
 	"github.com/oekit/pkg/errors"
+	"github.com/oekit/pkg/stringx"
 
 	"github.com/yi-nology/git-ferry-core/mirror"
 )
@@ -343,7 +344,7 @@ func fileHistories(ctx context.Context, repo *git.Repository, from plumbing.Hash
 				}
 			}
 		}
-		subject := firstLine(commit.Message)
+		subject := stringx.FirstLine(commit.Message)
 		when := commit.Committer.When
 		hash := h.String()
 

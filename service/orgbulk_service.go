@@ -9,6 +9,7 @@ import (
 	"github.com/yi-nology/git-ferry-core/repository"
 	sdkmodel "github.com/yi-nology/go-git-platform/model"
 	sdkprov "github.com/yi-nology/go-git-platform/provider"
+	sdkrt "github.com/yi-nology/go-git-platform/runtime"
 )
 
 // ===== 组织导入 / 组织镜像编排 =====
@@ -90,28 +91,32 @@ func (s *Service) ImportPublicOrg(ctx context.Context, req PublicOrgImportReques
 
 // listPublicOrgRepos 分页拉取组织公开仓（RepoManager.ListRepos(Owner=org) 无
 // type=public 参数，客户端过滤私有仓；拉到 max 条为止）。
+//
+// 分页口径复用 sdkrt.EachBounded：短页≠末页（服务端可能把页大小压到请求值
+// 以下），空页/无进展才收手，maxPages 预算防异常平台无限翻页。
 func listPublicOrgRepos(ctx context.Context, s *Service, plat *model.Platform, org string, max int) ([]OrgRepoItem, []string, error) {
 	prov, err := s.ProviderForPlatform(plat, "")
 	if err != nil {
 		return nil, nil, errors.Wrap(err, "create provider")
 	}
-	perPage := sdkprov.MaxPerPage
-	maxPages := maxPublicOrgPages
 	publics := []*sdkmodel.PlatformRepo{}
-	for page := 1; len(publics) < max && page <= maxPages; page++ {
-		batch, lerr := prov.ListRepos(ctx, sdkprov.ListRepoOptions{Owner: org, Page: page, PerPage: perPage})
-		if lerr != nil {
-			return nil, nil, lerr
-		}
-		for _, r := range batch {
+	err = sdkrt.EachBounded(ctx,
+		func(ctx context.Context, page int) ([]*sdkmodel.PlatformRepo, error) {
+			return prov.ListRepos(ctx, sdkprov.ListRepoOptions{Owner: org, Page: page, PerPage: sdkprov.MaxPerPage})
+		},
+		maxPublicOrgPages,
+		func(r *sdkmodel.PlatformRepo) error {
 			if r.Private {
-				continue
+				return nil
 			}
 			publics = append(publics, r)
-		}
-		if len(batch) < perPage {
-			break
-		}
+			if len(publics) >= max {
+				return sdkrt.ErrStopIteration
+			}
+			return nil
+		})
+	if err != nil {
+		return nil, nil, err
 	}
 	if len(publics) > max {
 		publics = publics[:max]
@@ -377,18 +382,22 @@ func (s *Service) ListStarredRepos(ctx context.Context, platformKey string, max 
 	}
 	sm := prov.(sdkprov.StarredManager)
 
-	// 分页拉到 max 条为止(页不足一页即末页)。
-	perPage := sdkprov.MaxPerPage
+	// 分页拉到 max 条为止；短页≠末页，空页/无进展才收手（sdkrt.EachBounded），
+	// 页预算防异常平台无限翻页。
 	starred := []*sdkmodel.PlatformRepo{}
-	for page := 1; len(starred) < max; page++ {
-		batch, serr := sm.ListStarred(ctx, page, perPage)
-		if serr != nil {
-			return nil, serr
-		}
-		starred = append(starred, batch...)
-		if len(batch) < perPage {
-			break
-		}
+	if err := sdkrt.EachBounded(ctx,
+		func(ctx context.Context, page int) ([]*sdkmodel.PlatformRepo, error) {
+			return sm.ListStarred(ctx, page, sdkprov.MaxPerPage)
+		},
+		maxPublicOrgPages,
+		func(r *sdkmodel.PlatformRepo) error {
+			starred = append(starred, r)
+			if len(starred) >= max {
+				return sdkrt.ErrStopIteration
+			}
+			return nil
+		}); err != nil {
+		return nil, err
 	}
 	if len(starred) > max {
 		starred = starred[:max]

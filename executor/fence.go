@@ -2,9 +2,11 @@ package executor
 
 import (
 	"context"
+	"strings"
 
 	"github.com/oekit/logx"
 	oekiterrors "github.com/oekit/pkg/errors"
+	"github.com/yi-nology/git-ferry-core/model"
 	gitbackend "github.com/yi-nology/go-git-platform/gitbackend"
 )
 
@@ -17,11 +19,12 @@ import (
 //   - 写后失锁 ⇒ 即使 push 返回成功也让本次执行失败 —— 远端可能已被旧属主
 //     写入,结果不具权威性,由新属主重跑收敛并留下失败证据。
 //
-// 目标端条件写入(TD-3 第二步):强推路径在目标 SHA 已知时用
+// 目标端条件写入(TD-3 第二步 + 残余收口):强推路径逐 ref 用
 // --force-with-lease(见 buildForceLease)—— 远端在检查后到 push 前被推进
-// ⇒ 目标侧拒绝覆盖;多分支要求全部期望值已知且后端支持多 ref lease。
-// 非强推由 git 自身 non-fast-forward 保护;SHA 未知(首次推送/allow 策略
-// 未取远端)仍退回 --force,post 断言只能事后发现、不能回滚。
+// ⇒ 目标侧拒绝覆盖;确认不存在的 ref 由协议 create-CAS 保护(客户端
+// old-oid=zero 与远端不符 ⇒ 服务端拒绝);期望值缺口由
+// resolveLeaseExpectations 推送前补齐,目标端不可达 ⇒ fail-closed 中止。
+// 非强推由 git 自身 non-fast-forward 保护。
 // 非队列直跑路径没有租约,fence 未注入 ⇒ 检查为 no-op。
 
 // FenceFunc 租约断言回调。返回 nil = 仍持有执行权;非 nil(通常
@@ -112,33 +115,92 @@ func (e *Executor) pushTagLeased(ctx context.Context, dir, remote, name string, 
 	return err
 }
 
-// multiRefLeaseCapable 可选能力:后端能否一次携带多 ref 的
-// --force-with-lease 期望值(native=true;gogit 的 go-git 结构只带一个)。
-type multiRefLeaseCapable interface {
-	SupportsMultiRefForceWithLease() bool
+// resolveLeaseExpectations 补齐强推 lease 的缺失期望值(TD-3 残余收口)。
+//
+// 分歧检查只为「做过分歧判定的 ref」回填期望值;allow 策略跳过检查、
+// RevParse 边缘情况会留下缺口 ⇒ 旧实现整体退回裸 --force(目标端无 CAS、
+// 无非快进保护)。现在推送前对缺失 ref 做两段式取回:
+//  1. 按分支 fetch 全部缺失 ref(一条连接,轻量);
+//  2. 失败 ⇒ 全量 fetch 区分「ref 不存在」与「目标端不可达」;
+//     全量也失败 ⇒ fail-closed 中止,不静默退回裸 --force。
+//
+// 取回后按 ref 落位:
+//   - 目标端存在 ⇒ 远端跟踪 ref 的 SHA 进 lease(逐 ref CAS);
+//   - 目标端确认不存在 ⇒ 留空:create-CAS 保护创建竞态(见 buildForceLease)。
+//
+// 已有期望值的 ref **不刷新**:那是对「分歧检查所放行的目标状态」的钉定,
+// 刷新会吞掉「检查后到 push 前被推进」的 CAS 窗口。
+func (e *Executor) resolveLeaseExpectations(ctx context.Context, dir string, refs []string, shas map[string]string, repo *model.Repo, platform *model.Platform) error {
+	missing := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		if !strings.HasPrefix(ref, "refs/heads/") || shas[ref] != "" {
+			continue // 非 heads ref 不在 lease 语义内;已有期望值不刷新
+		}
+		missing = append(missing, ref)
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	branches := make([]string, 0, len(missing))
+	for _, ref := range missing {
+		branches = append(branches, strings.TrimPrefix(ref, "refs/heads/"))
+	}
+	logx.Info("强推 lease 期望值缺口,fetch 目标端补齐",
+		"refs", strings.Join(missing, ","))
+	// 第一段:按分支 fetch(一条连接取回全部缺失 ref)。失败只说明
+	// 「至少一个 ref 有问题」,不能区分「不存在」与「不可达」。
+	if _, err := e.backend.Fetch(ctx, gitbackend.FetchOptions{
+		RepoPath: dir,
+		Remote:   RemoteTarget,
+		Branches: branches,
+		Auth:     e.authConfig(ctx, repo, platform),
+	}); err != nil {
+		// 第二段:全量 fetch 区分。也失败 ⇒ 目标端不可达 ⇒ fail-closed。
+		// 与 fetchTargetForDivergence 的 knownBranches 守卫不同:混合
+		// (已知+缺失)集合里,单分支失败是**预期内**(首次推送),不能按
+		// 「已知存在却连不上」fail-closed。
+		if ferr := e.fetchTargetAll(ctx, dir, repo, platform); ferr != nil {
+			return oekiterrors.Wrap(ferr, "cannot resolve force-with-lease expectations: target unreachable; "+
+				"refusing to push without knowing the target state")
+		}
+		logx.Info("部分目标 ref 不存在(首次推送),按 create-CAS 处理",
+			"refs", strings.Join(missing, ","))
+	}
+	for _, b := range branches {
+		ref := "refs/heads/" + b
+		sha, err := e.backend.RevParse(ctx, dir, "refs/remotes/"+RemoteTarget+"/"+b)
+		if err != nil {
+			continue // 目标端确认不存在 ⇒ 留空,create-CAS 保护
+		}
+		shas[ref] = sha
+	}
+	return nil
 }
 
-// buildForceLease 决定强推形态(TD-3 第二步):
-//   - refs 全部有已知目标 SHA,且后端支持多 ref lease(单 ref 无需该能力)
-//     ⇒ (false, lease):逐 ref 目标端 CAS,期间被推进则拒绝;
-//   - 任一目标 SHA 未知(新分支/allow 策略未取远端)或不支持多 ref lease
-//     ⇒ (true, nil):保持 --force 语义,并把保护交给 non-fast-forward/探测。
+// buildForceLease 决定强推形态(TD-3 第二步 + 残余收口):
+//   - 已知目标 SHA 的 ref ⇒ 逐 ref 目标端 CAS(期间被推进则拒绝);
+//   - 确认不存在的 ref(resolveLeaseExpectations 已确认目标端没这个分支)
+//     ⇒ 不进 lease map,以普通 refspec 推送:git 协议的 create-CAS
+//     (客户端 old-oid=zero 与远端实际不符 ⇒ 服务端拒绝)覆盖创建竞态。
+//
+// 「SHA 未知 ⇒ 裸 --force」这一类已不存在:期望值缺口由
+// resolveLeaseExpectations 在推送前按分支 fetch 补齐,fetch 失败直接
+// fail-closed 中止,不静默降级。
+//
+// 多 ref lease 能力不再做接口断言:native 与 gogit(≥SDK v1.9)均返回 true,
+// 旧的后端能力兜底分支(整体退回裸 force)已随 go-git-platform v1.13.2 删除。
 func (e *Executor) buildForceLease(force bool, refs []string, shas map[string]string) (bool, map[string]string) {
 	if !force || len(refs) == 0 {
 		return false, nil
 	}
-	if len(refs) > 1 {
-		if c, ok := e.backend.(multiRefLeaseCapable); !ok || !c.SupportsMultiRefForceWithLease() {
-			return true, nil
-		}
-	}
 	lease := make(map[string]string, len(refs))
 	for _, ref := range refs {
-		sha := shas[ref]
-		if sha == "" {
-			return true, nil
+		if sha := shas[ref]; sha != "" {
+			lease[ref] = sha
 		}
-		lease[ref] = sha
+	}
+	if len(lease) == 0 {
+		return false, nil
 	}
 	return false, lease
 }

@@ -9,6 +9,8 @@ import (
 	"errors"
 	"time"
 
+	"github.com/oekit/pkg/stringx"
+
 	"github.com/yi-nology/git-ferry-core/model"
 	"github.com/yi-nology/git-ferry-core/repository"
 	"gorm.io/gorm"
@@ -33,11 +35,9 @@ func newSessionToken() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(b), nil
 }
 
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n]
+func truncateUA(ua string) string {
+	out, _ := stringx.TruncBytes(ua, 512)
+	return out
 }
 
 // CreateSession 生成 32B 随机 token，DB 只存 SHA-256。
@@ -54,7 +54,9 @@ func (s *AuthService) CreateSession(ctx context.Context, userID uint, ip, ua str
 	sess := &model.AuthSession{
 		TokenHash: tokenHash(token), UserID: userID,
 		CreatedAt: now, LastSeenAt: now, ExpiresAt: expires,
-		IP: ip, UserAgent: truncate(ua, 512),
+		// UA 按 512 字节预算截断(DB size:512);TruncBytes 回退到 rune 边界,
+		// 不会把多字节字符腰斩成非法 UTF-8(旧实现 s[:512] 会)。
+		IP: ip, UserAgent: truncateUA(ua),
 	}
 	if err := s.sessions.Create(ctx, sess); err != nil {
 		return "", nil, err
