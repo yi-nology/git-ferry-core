@@ -2,6 +2,38 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [v0.79.0] - 2026-12-14
+
+### Added
+
+- **强推 lease 期望值补齐（TD-3 残余收口）**：新增
+  `resolveLeaseExpectations`——`git_force` 推送前对期望值缺失的 ref 按分支
+  `fetch` 目标端补齐：目标端存在 ⇒ 逐 ref lease CAS；确认不存在 ⇒ 协议级
+  create-CAS（old-oid=zero 由服务端校验）；目标端不可达 ⇒ fail-closed 中止。
+  「SHA 未知 ⇒ 裸 `--force`」路径不再存在。附集成测试
+  （`executor/lease_resolve_test.go`）与 tech-debt 文档收口。
+
+### Changed
+
+- **结构化推送判决（SDK v1.11+ PushReport）**：推送失败错误上携带逐 ref
+  判决——策略/hook/受保护分支拒收（rejected）与目标已前进（conflict）分开，
+  `ClassifyError` 不再把受保护分支拒收误判为分歧（诊断不再引导开启 force）；
+  多 ref 失败优先用推送当时的逐 ref 快照判定 partial（up-to-date 计入达成），
+  报告不可用时回退目标端探测；wiki 分支的非快进判定同源。
+- **字符串工具单源化**：`truncate`/`firstLine` 收敛到 `pkg/strutil` 与
+  `oekit/pkg/stringx`（截断回退到 rune 边界，不再产生非法 UTF-8 尾字节）；
+  镜像标签拆分改用 `stringx.SplitCSVNonEmpty`（引号内逗号不再拆错）。
+- **组织/星标分页口径**：两处手写「短页即末页」改 `sdkrt.EachBounded`，
+  服务端压小页大小时不再静默漏数据；无进展/预算保护与全仓分页单源一致。
+- 多 ref `--force-with-lease` 不再做后端能力断言（SDK v1.13.2 两后端恒
+  支持），旧的「能力不足整体退回裸 force」兜底删除。
+
+### Fixed
+
+- **大 bundle 哈希内存尖峰**：`fileSHA256` 改为 `encoding.Sha256Tee` 流式
+  单遍哈希，冷备清单扫描/恢复验签不再把整个文件读入内存（GB 级 bundle
+  从 O(文件大小) 降为常量缓冲）；摘要值不变。
+
 ## [v0.78.1] - 2026-12-14
 
 ### Changed
