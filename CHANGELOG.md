@@ -2,6 +2,53 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [v0.80.0] - 2026-12-19
+
+### Added
+
+- **历史同步执行记录回收（reaper）**：新增 `HistoryService.RecoverStuckHistoryRuns`
+  与周期任务（10 分钟间隔、1 小时阈值，仿 mirror/webhook 同类）——apply/
+  push/rollback 受理行在崩溃/SIGKILL 后卡在 running，审计页永远显示
+  「N 条执行中未入链」；回收成 failed 后可人工重试。这些行没有 EntryHash、
+  入链前本就在链外，回收零链破坏。`MarkStuckFailed` 的时间比较在 Go 侧做：
+  sqlite 存储用 RFC3339+本地偏移（`T` 分隔），查询参数却绑定成 空格+UTC，
+  SQL 字符串比较必然错位（实测：本地 cutoff 匹配 1 条、UTC cutoff 匹配
+  0 条）；候选行按状态索引小列筛 ID、内存比时间、按 ID UPDATE，
+  sqlite/MySQL 口径一致。mirror 的 `MarkStuckFailed` 同款隐患一并收口。
+- **通道锁无限续期**：`lock.NewChannelLocker`（mirror/history 跨实例互斥
+  统一构造）取消缺省 10×TTL 续期上限——超长操作（超大仓镜像/多 tag 批量
+  移植）中途上限一到 watchdog 静默停续，锁过期，另一实例 TryLock 成功 →
+  同通道并发执行（哈希链分叉/互相覆盖远端/产物互踩）。TTL 30 分钟只是
+  崩溃兜底；附判别性测试（TTL 300ms 缩比窗口，上限选项被删即红）。
+
+### Changed
+
+- **多分支人工放行逐条兑现**：`Executor.push` 返回 `[]PushApproval`
+  （Branch+TargetRef），推送成功后逐条消费——旧实现多分支分歧循环里逐支
+  覆盖，一次 push 用掉 N 放行只兑现最后一支，其余残留 `force_push_approvals`
+  未消费（目标侧 SHA 巧合回退时可被复用，「一次性放行」契约被破坏）。
+- **分支列举故障如实传播**：多分支 push 在列本地分支失败（仓损坏/目录缺失/
+  超时）时返回 `list local branches failed`；旧实现静默吞掉后误报
+  "no local branches match"，真实故障被伪装成配置问题，pushStage 按可重试
+  错误白烧重试。`listLocalBranches` 同时透传调用方 ctx（旧实现硬编码
+  `context.Background()` 脱离取消面，失锁/停机后仍可独跑最长 15s）。
+- **webhook min_interval 触发闸门**：受理**成功**才记时间戳——旧实现
+  Store 先于 runTaskFn，入队失败（DB 抖动/队列未接线）也占掉窗口，
+  同 rule 后续正常触发在窗口内被静默 skip。
+- **投递退避单源**：`deliveryBackoff` 收敛到 `retry.SaturatedBackoff`
+  （30s 起指数、封顶 10 分钟，attempt 口径与手写版逐位一致）。
+- **auth janitor 并入统一告警面**：裸 `go func` 改 `async.GoSafe`
+  （panic 走 recover+告警，与 Service 其余后台 goroutine 同口径，
+  CleanupExpiredSessions 一次 panic 就击穿进程的口子补上）。
+- **历史移植内容管线去重**：计划索引用 map（O(1) 查，替代逐文件线性扫，
+  千文件级 plan O(N²)→O(N)）；planApplyGroups 与 Apply 主循环对同一文件
+  各跑一遍完整内容管线（读 blob+身份改写+gofmt+痕迹清理）的旧实现改为
+  算一次、缓存复用。
+- **依赖**：go-git-platform v1.13.2→v1.15.1（GitLab client v3.70 的
+  Error() nil panic 修复——GitLab 同步路径真实受益；go-git v5.19.5 packfile
+  流式修复——大仓镜像/克隆受益；oekit/pkg v0.83.0、gitea sdk v1.6.0、
+  go-gongfeng v0.7.1、x/crypto v0.62.0 随 MVS 带入）。
+
 ## [v0.79.1] - 2026-12-14
 
 ### Changed
