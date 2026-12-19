@@ -8,11 +8,11 @@ require (
 	github.com/go-git/go-git/v5 v5.19.5
 	github.com/oekit/concurrency v0.51.0
 	github.com/oekit/core v0.23.1
-	github.com/oekit/gormx v0.17.1
+	github.com/oekit/gormx v0.18.0
 	github.com/oekit/logx v0.15.1
 	github.com/oekit/metrics v0.4.4
-	github.com/oekit/pkg v0.83.0
-	github.com/oekit/redisx v0.20.2
+	github.com/oekit/pkg v0.84.0
+	github.com/oekit/redisx v0.21.0
 	github.com/oekit/tracing/gormotel v0.1.1
 	github.com/oekit/tracing/redisotel v0.1.1
 	github.com/prometheus/client_golang v1.25.0
