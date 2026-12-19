@@ -116,16 +116,43 @@ func (d *MirrorRunRepository) FindRecentByChannelLite(channelID uint, limit int)
 // MarkStuckFailed 批量把卡住的 pending/running 置为 failed。
 // 单条 UPDATE 替代逐行读取+回写(旧实现会搬运 Steps/Report 大字段)。
 func (d *MirrorRunRepository) MarkStuckFailed(olderThan time.Duration, reason string) (int64, error) {
+	// 时间比较放在 Go 侧做,不进 SQL:glebarez/sqlite 存储用 RFC3339+本地偏移
+	// (T 分隔),查询参数却绑定成 空格+UTC —— 两种格式 SQL 字符串比较必然
+	// 错位(实测:本地 cutoff 匹配 1 条,UTC cutoff 匹配 0 条)。候选行只有
+	// pending/running(状态索引,量小),先小列筛 ID、Go 里比时间、按 ID UPDATE,
+	// sqlite/MySQL 语义一致。
 	cutoff := time.Now().Add(-olderThan)
-	now := time.Now()
-	res := d.db.Model(&model.MirrorRun{}).Where(
-		"status IN ? AND (started_at IS NULL AND created_at < ? OR started_at < ?)",
-		[]string{model.MirrorRunPending, model.MirrorRunRunning},
-		cutoff, cutoff,
-	).Updates(map[string]any{
+	var ids []uint
+	if err := d.db.Model(&model.MirrorRun{}).
+		Where("status IN ?", []string{model.MirrorRunPending, model.MirrorRunRunning}).
+		Pluck("id", &ids).Error; err != nil {
+		return 0, err
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	var runs []*model.MirrorRun
+	if err := d.db.Select("id, started_at, created_at").
+		Where("id IN ?", ids).Find(&runs).Error; err != nil {
+		return 0, err
+	}
+	var stale []uint
+	for _, r := range runs {
+		ts := r.CreatedAt
+		if r.StartedAt != nil {
+			ts = *r.StartedAt
+		}
+		if ts.Before(cutoff) {
+			stale = append(stale, r.ID)
+		}
+	}
+	if len(stale) == 0 {
+		return 0, nil
+	}
+	res := d.db.Model(&model.MirrorRun{}).Where("id IN ?", stale).Updates(map[string]any{
 		"status":      model.MirrorRunFailed,
 		"error":       reason,
-		"finished_at": now,
+		"finished_at": time.Now(),
 	})
 	return res.RowsAffected, res.Error
 }

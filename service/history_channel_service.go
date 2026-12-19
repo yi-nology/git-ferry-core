@@ -99,7 +99,9 @@ func NewHistoryService(svc *Service, db *gorm.DB) (*HistoryService, error) {
 			return nil, oekiterrors.Wrap(err, "init history redis lock client failed")
 		}
 		lockClient = client
-		locker = lock.NewLocker(client.Client())
+		// 通道锁:取消 10×TTL 续期上限 —— 超长移植(超大仓/多 tag 批量)必须
+		// 一直续期到 Unlock,TTL 只是崩溃兜底;见 lock.NewChannelLocker。
+		locker = lock.NewChannelLocker(client.Client())
 	}
 	h := &HistoryService{
 		svc:        svc,

@@ -440,6 +440,11 @@ func NewService(cfg *Config, opts ...Option) (*Service, error) {
 		defer svc.wg.Done()
 		svc.recoverStuckMirrorRuns()
 	})
+	svc.wg.Add(1)
+	async.GoSafe(func() {
+		defer svc.wg.Done()
+		svc.recoverStuckHistoryRuns()
+	})
 	svc.startLifecycleJobs()
 
 	return svc, nil

@@ -94,7 +94,7 @@ func tarDir(srcDir, dest string) error {
 
 // expandBundleRefs 把 glob 分支模式展开成实际的 refs/heads/<b> 列表。
 func (e *Executor) expandBundleRefs(ctx context.Context, repoDir string, task *model.SyncTask) ([]string, error) {
-	branches, err := e.listLocalBranches(repoDir)
+	branches, err := e.listLocalBranches(ctx, repoDir)
 	if err != nil {
 		return nil, oekiterrors.Wrap(err, "list local branches for bundle")
 	}

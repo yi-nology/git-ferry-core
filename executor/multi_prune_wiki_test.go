@@ -62,7 +62,7 @@ func TestPruneRemoteBranchesMirror_MultiBranch(t *testing.T) {
 
 	// **经由 push() 走完整链路**:直接调 helper 测不到"调用点有没有接上"
 	// (曾经出现过"helper 写好了但 push() 里没调"的空跑)。
-	_, _, _, err = exec.push(ctx, work, task, dstRepo, nil)
+	_, err = exec.push(ctx, work, task, dstRepo, nil)
 	require.NoError(t, err)
 
 	branches := targetBranches(t, dstBare)
@@ -185,7 +185,7 @@ func TestPruneRemoteBranchesMirror_SourceDeletedBranch(t *testing.T) {
 	_, rerr := exec.backend.RevParse(ctx, work, "refs/remotes/origin/release/gone")
 	require.Error(t, rerr, "源端已删的分支,其远端跟踪 ref 必须被剪掉")
 
-	_, _, _, err = exec.push(ctx, work, task, dstRepo, nil)
+	_, err = exec.push(ctx, work, task, dstRepo, nil)
 	require.NoError(t, err)
 	assert.NotContains(t, targetBranches(t, dstBare), "release/gone",
 		"源端已删除的分支,目标侧同名分支必须被删掉")

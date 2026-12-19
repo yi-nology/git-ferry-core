@@ -72,7 +72,7 @@ func TestPush_MultiBranch_TargetFetchFails_FailsClosed(t *testing.T) {
 	// 把 target remote 指向不存在的路径 ⇒ 这次 fetch 必然失败
 	gitRun(t, work, "remote", "set-url", "target", filepath.Join(t.TempDir(), "does-not-exist.git"))
 
-	_, _, _, err = exec.push(ctx, work, task, dstRepo, nil)
+	_, err = exec.push(ctx, work, task, dstRepo, nil)
 	require.Error(t, err, "目标端 fetch 失败且目标分支已知存在 ⇒ 必须 fail-closed,不能放行覆盖")
 
 	// 目标侧独有提交必须还在
@@ -106,7 +106,7 @@ func TestPush_MultiBranch_AllowPolicy_AllowsForcePush(t *testing.T) {
 	require.NoError(t, exec.ensureRemote(ctx, work, dstRepo))
 	require.NoError(t, exec.fetchRepo(ctx, work, task, srcRepo, nil))
 
-	_, _, _, err = exec.push(ctx, work, task, dstRepo, nil)
+	_, err = exec.push(ctx, work, task, dstRepo, nil)
 	require.NoError(t, err, "allow 策略必须放行(目标有独有提交也不拦)")
 
 	// 覆盖确实发生了(force 推送)
@@ -141,7 +141,7 @@ func TestPush_MultiBranch_EmptyPolicy_TreatedAsBlock(t *testing.T) {
 	require.NoError(t, exec.ensureRemote(ctx, work, dstRepo))
 	require.NoError(t, exec.fetchRepo(ctx, work, task, srcRepo, nil))
 
-	_, _, _, err = exec.push(ctx, work, task, dstRepo, nil)
+	_, err = exec.push(ctx, work, task, dstRepo, nil)
 	require.Error(t, err, "空策略必须按 block 拦下(目标侧有独有提交)")
 	assert.True(t, isDivergent(err), "必须是分歧保护错误,实际: %v", err)
 
@@ -179,10 +179,13 @@ func TestPush_MultiBranch_ApprovalIsConsumed(t *testing.T) {
 	require.NoError(t, exec.ensureRemote(ctx, work, dstRepo))
 	require.NoError(t, exec.fetchRepo(ctx, work, task, srcRepo, nil))
 
-	_, _, approvalBranch, err := exec.push(ctx, work, task, dstRepo, nil)
+	approvals, err := exec.push(ctx, work, task, dstRepo, nil)
 	require.NoError(t, err, "有人工放行 ⇒ 应放行")
-	require.Equal(t, "release/1.0", approvalBranch,
+	require.Len(t, approvals, 1, "一支放行")
+	require.Equal(t, "release/1.0", approvals[0].Branch,
 		"必须带回这次放行对应的分支(多分支时 task.TargetBranch 是 glob,不能用)")
+	assert.NotEmpty(t, approvals[0].TargetRef,
+		"放行必须绑定目标状态(消费时原样带回)")
 	assert.NotEmpty(t, approver.checkedTargetRef,
 		"判定应带具体分支的目标 SHA(绑定目标状态)")
 }

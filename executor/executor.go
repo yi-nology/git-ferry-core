@@ -791,10 +791,19 @@ func (e *Executor) workdirUsable(ctx context.Context, dir string) bool {
 	return true
 }
 
+// PushApproval 一次 push 实际用掉的人工放行:branch = 放行对应的分支
+// (多分支任务里 task.TargetBranch 是 glob,不能用),targetRef = 放行绑定的
+// 目标状态(消费时必须原样带回,目标侧 SHA 不一致 ⇒ 消费无效)。
+type PushApproval struct {
+	Branch    string
+	TargetRef string
+}
+
 // push 推送分支到目标端。
-// 第二个返回值 usedApproval = 本次是否用掉了一次人工放行(调用方负责在成功后兑现"一次性")。
-// 第三个返回值 approvalTargetRef = 该放行绑定的目标状态(消费时必须原样带回)。
-func (e *Executor) push(ctx context.Context, dir string, task *model.SyncTask, repo *model.Repo, platform *model.Platform) (bool, string, string, error) {
+// 返回的 approvals = 本次实际用掉的人工放行(多分支可能一支一条;单分支
+// 至多一条)。调用方负责在**成功后**逐条兑现"一次性"(消费时 Branch 与
+// TargetRef 原样带回)。
+func (e *Executor) push(ctx context.Context, dir string, task *model.SyncTask, repo *model.Repo, platform *model.Platform) ([]PushApproval, error) {
 	// 分歧保护:按 ForcePushPolicy(block/backup_on_demand/allow)处理。
 	// 解析走 model.ResolveForcePushPolicy(唯一实现):空值 ⇒ block(最安全)。
 	policy := string(model.ResolveForcePushPolicy(task))
@@ -809,27 +818,30 @@ func (e *Executor) push(ctx context.Context, dir string, task *model.SyncTask, r
 	var refSpecs []string
 	var branches []string
 	if multi {
-		all, lerr := e.listLocalBranches(dir)
-		if lerr == nil {
-			for _, b := range all {
-				if !matchBranchGlob(task.SourceBranch, b) {
-					continue
-				}
-				if !matchesInclude(task.IncludeBranches, b) {
-					continue
-				}
-				branches = append(branches, b)
+		all, lerr := e.listLocalBranches(ctx, dir)
+		if lerr != nil {
+			// 列举失败(仓损坏/目录缺失/超时)必须传播:映射成"no local branches
+			// match"会把真实故障伪装成配置问题,pushStage 按可重试错误白烧重试。
+			return nil, oekiterrors.Wrap(lerr, "list local branches failed")
+		}
+		for _, b := range all {
+			if !matchBranchGlob(task.SourceBranch, b) {
+				continue
 			}
+			if !matchesInclude(task.IncludeBranches, b) {
+				continue
+			}
+			branches = append(branches, b)
 		}
 		if len(branches) == 0 {
-			return false, "", "", oekiterrors.New(fmt.Sprintf("no local branches match %q", task.SourceBranch))
+			return nil, oekiterrors.New(fmt.Sprintf("no local branches match %q", task.SourceBranch))
 		}
 		for _, b := range branches {
 			refSpecs = append(refSpecs, fmt.Sprintf("refs/heads/%s:refs/heads/%s", b, b))
 		}
 	} else {
 		if !matchesInclude(task.IncludeBranches, task.SourceBranch) {
-			return false, "", "", oekiterrors.New(fmt.Sprintf("branch %q not in include_branches %q", task.SourceBranch, task.IncludeBranches))
+			return nil, oekiterrors.New(fmt.Sprintf("branch %q not in include_branches %q", task.SourceBranch, task.IncludeBranches))
 		}
 		// **源端还有这个分支吗?**
 		//
@@ -844,7 +856,7 @@ func (e *Executor) push(ctx context.Context, dir string, task *model.SyncTask, r
 		if _, rerr := e.backend.RevParse(ctx, dir, sourceRef); rerr != nil {
 			if task.GitPushPrune {
 				if perr := e.pruneRemoteBranch(ctx, dir, task.TargetBranch, repo, platform); perr != nil {
-					return false, "", "", perr
+					return nil, perr
 				}
 				logx.Info("源端已删除该分支,已删除目标侧同名分支(镜像删除)",
 					"source", task.SourceBranch, "target", task.TargetBranch)
@@ -852,7 +864,7 @@ func (e *Executor) push(ctx context.Context, dir string, task *model.SyncTask, r
 				logx.Info("源端已删除该分支,本次不推送(git_push_prune 未开启,目标侧保持不动)",
 					"source", task.SourceBranch, "target", task.TargetBranch)
 			}
-			return false, "", "", nil
+			return nil, nil
 		}
 		branches = []string{task.SourceBranch}
 		refSpecs = []string{fmt.Sprintf("refs/heads/%s:refs/heads/%s", task.SourceBranch, task.TargetBranch)}
@@ -864,13 +876,11 @@ func (e *Executor) push(ctx context.Context, dir string, task *model.SyncTask, r
 	// git rev-list 对含 * 的 rev 必然报错 ⇒ 旧实现 fail-open 直接放行 ⇒
 	// block 策略不拦、backup_on_demand 不备份,随后强推照常执行 ——
 	// 分歧保护对多分支**整体失效**。现在按实际要推的分支逐个判定。
-	var usedApproval bool
-	var approvalTargetRef string
-	// approvalBranch 是"这次放行对应的分支" —— 消费时要用它,
-	// 不能用 task.TargetBranch(多分支任务里那是 glob 或空)⇒
-	// 否则放行既不被消费、也不报错,approved 一直挂着 ⇒
-	// "一次性放行"对多分支退化成常驻后门。
-	var approvalBranch string
+	//
+	// approvals 收集本次 push 实际用掉的人工放行(多分支可能一支一条):
+	// "一次性放行"契约要求成功后逐条兑现 —— 旧实现只带回最后一支,其余
+	// 放行残留 force_push_approvals 未消费(目标侧 SHA 巧合回退时可被复用)。
+	var approvals []PushApproval
 	// leaseSHAs 每个目标 ref 在推送前的 SHA(TD-3:逐 ref 条件强推)。
 	// 目标 ref 由分歧检查回填;缺失(新分支/状态未知)⇒ 该 ref 无法租约。
 	leaseSHAs := make(map[string]string, len(branches))
@@ -883,32 +893,31 @@ func (e *Executor) push(ctx context.Context, dir string, task *model.SyncTask, r
 		// 目标侧独有提交被静默覆盖。
 		targetKnown, ferr := e.fetchTargetForDivergence(ctx, dir, nil, branches, repo, platform)
 		if ferr != nil {
-			return false, "", "", oekiterrors.Wrap(ferr,
+			return nil, oekiterrors.Wrap(ferr,
 				"cannot verify divergence for multi-branch task: target fetch failed")
 		}
 		for _, b := range branches {
 			used, ref, derr := e.checkDivergenceForBranch(ctx, dir, b, b, task.GitForce, policy, backupDir, task.Key, targetKnown)
 			if derr != nil {
-				return false, ref, approvalBranch, derr
+				return nil, derr
 			}
 			if used {
-				usedApproval = true
-				approvalTargetRef = ref
-				approvalBranch = b
+				approvals = append(approvals, PushApproval{Branch: b, TargetRef: ref})
 			}
 			if ref != "" {
 				leaseSHAs["refs/heads/"+b] = ref
 			}
 		}
 	} else {
-		var derr error
-		usedApproval, approvalTargetRef, derr = e.checkDivergencePolicy(ctx, dir, task.SourceBranch, task.TargetBranch, task.GitForce, policy, backupDir, task.Key, repo, platform)
+		used, targetRef, derr := e.checkDivergencePolicy(ctx, dir, task.SourceBranch, task.TargetBranch, task.GitForce, policy, backupDir, task.Key, repo, platform)
 		if derr != nil {
-			return false, approvalTargetRef, approvalBranch, derr
+			return nil, derr
 		}
-		approvalBranch = task.TargetBranch
-		if approvalTargetRef != "" {
-			leaseSHAs["refs/heads/"+task.TargetBranch] = approvalTargetRef
+		if used {
+			approvals = append(approvals, PushApproval{Branch: task.TargetBranch, TargetRef: targetRef})
+		}
+		if targetRef != "" {
+			leaseSHAs["refs/heads/"+task.TargetBranch] = targetRef
 		}
 	}
 
@@ -926,14 +935,14 @@ func (e *Executor) push(ctx context.Context, dir string, task *model.SyncTask, r
 	}
 	if task.GitForce {
 		if rerr := e.resolveLeaseExpectations(ctx, dir, leaseRefs, leaseSHAs, repo, platform); rerr != nil {
-			return usedApproval, approvalTargetRef, approvalBranch, rerr
+			return approvals, rerr
 		}
 	}
 
 	// LFS 对象先推,避免代码分支推上去了大文件缺失
 	if task.GitLFS {
 		if err := e.syncLFS(ctx, dir, RemoteTarget, false); err != nil {
-			return usedApproval, approvalTargetRef, approvalBranch, err
+			return approvals, err
 		}
 	}
 
@@ -953,7 +962,7 @@ func (e *Executor) push(ctx context.Context, dir string, task *model.SyncTask, r
 	if err != nil {
 		// fencing 失败不探测远端:执行权已不归本人,结果由新属主重跑收敛。
 		if oekiterrors.Is(err, ErrPushLeaseLost) {
-			return usedApproval, approvalTargetRef, approvalBranch, err
+			return approvals, err
 		}
 		// 结构化判决优先:SDK PushReport 区分「策略/hook 拒收(rejected)」
 		// 与「目标已前进(conflict)」;报告缺失时保留关键词兜底。
@@ -966,10 +975,10 @@ func (e *Executor) push(ctx context.Context, dir string, task *model.SyncTask, r
 		// ambiguous → unknown + 对账。
 		if len(refSpecs) > 1 && !isAmbiguousPushError(err) {
 			if perr := e.classifyMultiPushOutcome(ctx, dir, branches, repo, platform, err, res); perr != nil {
-				return usedApproval, approvalTargetRef, approvalBranch, perr
+				return approvals, perr
 			}
 		}
-		return usedApproval, approvalTargetRef, approvalBranch, err
+		return approvals, err
 	}
 
 	// 推送侧 prune **只发生在"源端已删除该分支"的那条路径上**
@@ -980,10 +989,10 @@ func (e *Executor) push(ctx context.Context, dir string, task *model.SyncTask, r
 	// 而任务报 success。
 	if task.GitPushPrune && multi {
 		if perr := e.pruneRemoteBranchesMirror(ctx, dir, task, repo, platform); perr != nil {
-			return usedApproval, approvalTargetRef, approvalBranch, perr
+			return approvals, perr
 		}
 	}
-	return usedApproval, approvalTargetRef, approvalBranch, nil
+	return approvals, nil
 }
 
 // pruneRemoteBranchesMirror 多分支的镜像删除:删掉目标上**源端已不存在**的分支。
@@ -1116,8 +1125,10 @@ func (e *Executor) pushTags(ctx context.Context, dir string, task *model.SyncTas
 // listLocalBranches 列出本地分支短名。
 // 走 backend.ListLocalBranches(等价于原 for-each-ref --format=%(refname:short)
 // refs/heads/),include/exclude 过滤留在调用方的 Go 侧。
-func (e *Executor) listLocalBranches(dir string) ([]string, error) {
-	ctx, cancel := withTimeout(context.Background(), 15)
+// ctx 从调用方透传(15s 是辅助超时,不是取消隔离):失锁/停机取消后这一步
+// 必须跟着停,不得用 context.Background() 脱离取消面独跑。
+func (e *Executor) listLocalBranches(ctx context.Context, dir string) ([]string, error) {
+	ctx, cancel := withTimeout(ctx, 15)
 	defer cancel()
 	return e.backend.ListLocalBranches(ctx, dir)
 }

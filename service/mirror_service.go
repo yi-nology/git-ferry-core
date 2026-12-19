@@ -93,7 +93,9 @@ func NewMirrorService(svc *Service, db *gorm.DB) (*MirrorService, error) {
 				return nil, oekiterrors.Wrap(err, "init mirror redis lock client failed")
 			}
 			lockClient = client
-			locker = lock.NewLocker(client.Client())
+			// 通道锁:取消 10×TTL 续期上限 —— 超长镜像必须一直续期到 Unlock,
+			// TTL 只是崩溃兜底;见 lock.NewChannelLocker。
+			locker = lock.NewChannelLocker(client.Client())
 		}
 	}
 	return &MirrorService{

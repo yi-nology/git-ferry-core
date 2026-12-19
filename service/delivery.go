@@ -4,10 +4,16 @@ import (
 	"context"
 	"time"
 
+	"github.com/oekit/concurrency/retry"
 	"github.com/oekit/logx"
 	oekiterrors "github.com/oekit/pkg/errors"
 
 	"github.com/yi-nology/git-ferry-core/model"
+)
+
+const (
+	deliveryBackoffInitial = 30 * time.Second // 首次重试延迟
+	deliveryBackoffMax     = 10 * time.Minute // 封顶
 )
 
 // ===== 持久消费者与 consumer 级投递确认(#55) =====
@@ -31,15 +37,10 @@ import (
 // deliveryBackoff 重试退避:30s 起指数增长,封顶 10 分钟。
 // 8 次预算(MaxDeliveryAttempts)覆盖 ~40 分钟的渠道抖动,
 // 仍不成功 ⇒ exhausted 人工可见(继续盲重只放大渠道压力)。
+// 收敛到 oekit retry.SaturatedBackoff(单源:指数公式+封顶+溢出护栏只有一份),
+// attempt 语义与旧手写版逐位一致(1-based:第 attempt 次失败的退避)。
 func deliveryBackoff(attempt int) time.Duration {
-	d := 30 * time.Second
-	for i := 1; i < attempt && d < 10*time.Minute; i++ {
-		d *= 2
-	}
-	if d > 10*time.Minute {
-		d = 10 * time.Minute
-	}
-	return d
+	return retry.SaturatedBackoff(deliveryBackoffInitial, deliveryBackoffMax, attempt)
 }
 
 // deliveryStalledFor 「投递停滞」判定阈值:pending 且 updated_at 早于该值

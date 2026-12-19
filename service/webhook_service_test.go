@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/glebarez/sqlite"
+	"github.com/stretchr/testify/require"
 	"github.com/yi-nology/git-ferry-core/model"
 	"github.com/yi-nology/git-ferry-core/repository"
 	"gorm.io/gorm"
@@ -673,4 +674,69 @@ func TestWebhookService_ApplyRules_WrongBranch(t *testing.T) {
 	if len(executedTasks) != 0 {
 		t.Fatalf("expected 0 task executions, got %d", len(executedTasks))
 	}
+}
+
+// TestWebhookService_ApplyRules_MinIntervalFailureDoesNotConsumeWindow
+// min_interval 触发闸门:受理**成功**才记时间戳。
+//
+// 回归背景(P2):旧实现 Store 先于 runTaskFn,入队失败(DB 抖动/队列未接线
+// fail-closed)也占掉窗口 ⇒ 同 rule 后续正常 webhook 在整个窗口内被静默
+// skip,事件本身可见但触发被无谓吞掉一个窗口。
+func TestWebhookService_ApplyRules_MinIntervalFailureDoesNotConsumeWindow(t *testing.T) {
+	db, svc := setupWebhookServiceTestDB(t)
+	ctx := context.Background()
+
+	rule := &model.WebhookRule{
+		Name:          "Throttled Rule",
+		Enabled:       true,
+		RepoKey:       "test-repo",
+		EventType:     "push",
+		BranchPattern: "main",
+		Action:        "sync",
+		MinInterval:   3600,
+	}
+	if err := db.Create(rule).Error; err != nil {
+		t.Fatalf("create rule failed: %v", err)
+	}
+	if err := db.Create(&model.WebhookRuleTask{RuleID: rule.ID, TaskKey: "task1"}).Error; err != nil {
+		t.Fatalf("create task key failed: %v", err)
+	}
+	newEvent := func(id string) *model.WebhookEvent {
+		return &model.WebhookEvent{EventID: id, RepoKey: "test-repo", EventType: "push", Branch: "main", Status: "pending"}
+	}
+
+	var calls int
+	fail := func(ctx context.Context, taskKey, trigger string, webhookEventID *uint) error {
+		calls++
+		return errors.New("queue down")
+	}
+	lastTriggerTime := &sync.Map{}
+	// 第一次:入队失败
+	_ = svc.ApplyRules(ctx, "test-repo", newEvent("evt-fail"), lastTriggerTime, fail, nil)
+	require.Equal(t, 1, calls)
+
+	// 第二次(同窗口内):失败不占窗口 ⇒ 必须再次尝试触发
+	ok := func(ctx context.Context, taskKey, trigger string, webhookEventID *uint) error {
+		calls++
+		return nil
+	}
+	require.NoError(t, svc.ApplyRules(ctx, "test-repo", newEvent("evt-ok"), lastTriggerTime, ok, nil))
+	require.Equal(t, 2, calls, "受理失败不占 min_interval 窗口 ⇒ 同窗口内必须可重试")
+	require.Len(t, keysOfSyncMap(lastTriggerTime), 1, "成功后时间戳才落一次")
+
+	// 第三次(同窗口内):成功已占窗口 ⇒ skip
+	_ = svc.ApplyRules(ctx, "test-repo", newEvent("evt-skip"), lastTriggerTime, ok, nil)
+	require.Equal(t, 2, calls, "成功后窗口内后续触发应被 skip")
+}
+
+// keysOfSyncMap 收集 sync.Map 的 key(测试辅助)。
+func keysOfSyncMap(m *sync.Map) []string {
+	var out []string
+	m.Range(func(k, _ interface{}) bool {
+		if s, ok := k.(string); ok {
+			out = append(out, s)
+		}
+		return true
+	})
+	return out
 }

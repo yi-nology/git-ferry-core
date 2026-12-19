@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"time"
 
 	oekiterrors "github.com/oekit/pkg/errors"
 	"github.com/yi-nology/git-ferry-core/model"
@@ -151,6 +152,57 @@ func (d *HistoryRunRepository) UpdateInTx(tx *gorm.DB, run *model.HistoryRun) er
 
 // DB 暴露底层句柄,供跨 Repo 事务使用。
 func (d *HistoryRunRepository) DB() *gorm.DB { return d.db }
+
+// MarkStuckFailed 批量把卡住的 pending/running 执行记录置为 failed。
+//
+// 回归背景(P2,"审计链挂幽灵"):apply/push/rollback 三处 Create 与 finishRun
+// 入链之间进程崩溃/SIGKILL ⇒ 状态永远停在 running,链校验对无哈希行只报
+// inFlight,审计页永远显示"N 条执行中未入链"。回收成 failed ⇒ 审计能看出
+// "这次没跑完"(可人工重试);这些行没有 EntryHash,不参与链,回收不破坏链。
+//
+// 单条 UPDATE(不逐行读回写,避免搬运 Commits/Files 等大字段)。
+// 只回收**超过 olderThan** 的:正在跑的长任务不被误伤。
+func (d *HistoryRunRepository) MarkStuckFailed(olderThan time.Duration, reason string) (int64, error) {
+	// 时间比较放 Go 侧做,不进 SQL:glebarez/sqlite 存储用 RFC3339+本地偏移
+	// (T 分隔),查询参数却绑定成 空格+UTC —— 两种格式 SQL 字符串比较必然
+	// 错位。候选行只有 pending/running(状态索引,量小),先小列筛 ID、
+	// Go 里比时间、按 ID UPDATE,sqlite/MySQL 语义一致
+	// (mirror 的 MarkStuckFailed 同口径)。
+	cutoff := time.Now().Add(-olderThan)
+	var ids []uint
+	if err := d.db.Model(&model.HistoryRun{}).
+		Where("status IN ?", []string{model.HistoryRunPending, model.HistoryRunRunning}).
+		Pluck("id", &ids).Error; err != nil {
+		return 0, err
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	var runs []*model.HistoryRun
+	if err := d.db.Select("id, started_at, created_at").
+		Where("id IN ?", ids).Find(&runs).Error; err != nil {
+		return 0, err
+	}
+	var stale []uint
+	for _, r := range runs {
+		ts := r.CreatedAt
+		if r.StartedAt != nil {
+			ts = *r.StartedAt
+		}
+		if ts.Before(cutoff) {
+			stale = append(stale, r.ID)
+		}
+	}
+	if len(stale) == 0 {
+		return 0, nil
+	}
+	res := d.db.Model(&model.HistoryRun{}).Where("id IN ?", stale).Updates(map[string]any{
+		"status":      model.HistoryRunFailed,
+		"error":       reason,
+		"finished_at": time.Now(),
+	})
+	return res.RowsAffected, res.Error
+}
 
 // ListPendingProductDirs 返回「还没推送成功」的 apply 记录各自的产物路径。
 //

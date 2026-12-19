@@ -161,6 +161,9 @@ type stubApprover struct {
 	// 多分支任务的 task.TargetBranch 是 glob ⇒ 用它消费会匹配不到任何记录,
 	// 放行永远不被消费("一次性"退化成常驻后门)。
 	consumedBranch string
+	// consumedBranches 记录**每次**消费的分支(多分支一次 push 可能逐条
+	// 消费多条放行;单字段只能看到最后一支)。
+	consumedBranches []string
 }
 
 func (s *stubApprover) IsForcePushApproved(taskKey, branch, targetRef string) bool {
@@ -177,6 +180,7 @@ func (s *stubApprover) ConsumeForcePushApproval(taskKey, branch, targetRef strin
 	s.consumed++
 	s.consumedTargetRef = targetRef
 	s.consumedBranch = branch
+	s.consumedBranches = append(s.consumedBranches, branch)
 	s.approved = false
 }
 

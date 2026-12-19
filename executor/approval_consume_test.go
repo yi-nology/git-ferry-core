@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -86,4 +87,54 @@ func TestExecute_MultiBranch_ConsumesApprovalOnce(t *testing.T) {
 	require.Equal(t, "release/1.0", ap.consumedBranch,
 		"必须按**具体分支**消费(用 task.TargetBranch 这个 glob 会匹配不到任何记录)")
 	require.False(t, ap.approved, "用掉之后应当不再算已放行")
+}
+
+// TestExecute_MultiBranch_ConsumesEveryApproval 多分支一次 push 用掉的**每一条**
+// 放行都必须被逐条兑现。
+//
+// 回归背景(P2):多分支分歧循环里 usedApproval/approvalBranch 逐支覆盖,
+// push 成功后只消费最后一支 ⇒ 其余放行残留 force_push_approvals 未消费
+// ("一次性"契约被破坏,残留行在目标侧 SHA 巧合回退时可被复用)。
+// 本测试双分支都分歧(各用一次放行),断言 consumed==2 且分支齐全。
+func TestExecute_MultiBranch_ConsumesEveryApproval(t *testing.T) {
+	src, srcBare, dstBare := newLocalSyncLab(t)
+	commitToSrc(t, src, "v1", "c1")
+	commitBranchToSrc(t, src, "release/1.0", "r1", "cr1")
+	commitBranchToSrc(t, src, "release/2.0", "r2", "cr2")
+
+	// 目标侧两条分支各有源端没有的提交 ⇒ 每支各用一次放行
+	for _, b := range []string{"release/1.0", "release/2.0"} {
+		dstWork := filepath.Join(t.TempDir(), "dstwork-"+strings.ReplaceAll(b, "/", "-"))
+		gitRun(t, t.TempDir(), "clone", "-q", srcBare, dstWork)
+		gitRun(t, dstWork, "checkout", "-q", b)
+		require.NoError(t, os.WriteFile(filepath.Join(dstWork, "only-"+strings.ReplaceAll(b, "/", "-")+".txt"), []byte("t"), 0o640))
+		gitRun(t, dstWork, "add", ".")
+		gitRun(t, dstWork, "commit", "-m", "target-only-"+b)
+		gitRun(t, dstWork, "push", "-q", dstBare, b+":"+b)
+	}
+
+	tempDir := t.TempDir()
+	svc := newMockService()
+	svc.tempDir = tempDir
+	svc.repos = map[string]*model.Repo{
+		"source-repo": {Key: "source-repo", Name: "src", CloneURL: srcBare, DefaultBranch: "main"},
+		"target-repo": {Key: "target-repo", Name: "dst", CloneURL: dstBare, DefaultBranch: "main"},
+	}
+	exec, err := NewExecutor(svc)
+	require.NoError(t, err)
+
+	ap := &stubApprover{approved: true}
+	exec.Approver = ap
+
+	task := &model.SyncTask{
+		Key: "consume-multi-each", SourceRepoKey: "source-repo", TargetRepoKey: "target-repo",
+		SourceBranch: "release/*", TargetBranch: "release/*", SyncMode: "single",
+		GitForce: true, ForcePushPolicy: "block",
+	}
+
+	_, _ = exec.Execute(context.Background(), task, "manual", nil)
+	require.Equal(t, 2, ap.consumed,
+		"双分支各用一次放行 ⇒ 两条都必须被消费(旧实现只消费最后一支)")
+	require.ElementsMatch(t, []string{"release/1.0", "release/2.0"}, ap.consumedBranches,
+		"消费必须覆盖每一条用掉的放行,且按具体分支")
 }

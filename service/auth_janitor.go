@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/oekit/concurrency/async"
 	"github.com/oekit/logx"
 )
 
@@ -17,7 +18,9 @@ func (s *Service) startAuthJanitor(ctx context.Context) {
 		return
 	}
 	s.wg.Add(1)
-	go func() {
+	// GoSafe 与 Service 其余后台 goroutine 同口径:panic 走统一 recover+告警面,
+	// 不再裸跑击穿进程。
+	async.GoSafe(func() {
 		defer s.wg.Done()
 		ticker := time.NewTicker(authJanitorInterval)
 		defer ticker.Stop()
@@ -38,5 +41,5 @@ func (s *Service) startAuthJanitor(ctx context.Context) {
 				}
 			}
 		}
-	}()
+	})
 }

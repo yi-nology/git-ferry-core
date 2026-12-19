@@ -92,17 +92,6 @@ func NewRedisClient(addr, password string, db int, opts ...Option) (*redisx.Clie
 	return client, nil
 }
 
-// ⚠️ **WithMaxAutoRenew 的「最大生命周期安全网」现已可用**:
-// 上游在 redisx v0.10.3 修了「计时器 Stop 绑在 startAutoRenew 函数级 defer ⇒
-// 派发完 goroutine 就当场 Stop ⇒ 安全网分支是死代码」的缺陷
-// (上游 issue: oekit/redisx#39)。本仓已钉 redisx v0.10.3,该安全网真实生效。
-//
-// 本仓的两个用法仍然不受它影响:
-//   - 通道锁:要的就是「一直续期到 Unlock」(TTL 30 分钟只是兜底);
-//   - 任务锁:显式传 WithMaxAutoRenew(-1)(不限制)。
-//
-// 降级到 v0.10.2 及更早时,这个安全网形同虚设 —— 别的地方要用它先确认版本。
-//
 // NewLocker 构造跨实例互斥锁,key 前缀固定为 LockKeyPrefix;续期等策略由调用方按场景追加。
 //
 // **默认开启自动续期**:锁的持有时长由业务决定(一次克隆+推送可能几十分钟),
@@ -115,6 +104,22 @@ func NewLocker(client redis.UniversalClient, opts ...distlock.RedisLockerOption)
 		distlock.WithAutoRenew(),
 	}, opts...)
 	return distlock.NewRedisLocker(client, all...)
+}
+
+// NewChannelLocker 构造**通道锁**(mirror / history 同步通道跨实例互斥):
+// 在 NewLocker 基础上取消默认 10×TTL 的续期上限(WithMaxAutoRenew(-1))。
+//
+// 为什么要取消:通道锁 TTL 30 分钟只是**崩溃兜底**(实例失联后锁自动释放,
+// 供接管实例进入);健康长操作(超大仓镜像、多 tag 批量移植)必须一直续期到
+// Unlock。默认上限 10×TTL=5 小时一到,watchdog 静默停续,锁过期,另一实例
+// TryLock 成功 → 同通道并发执行:历史通道哈希链分叉(两个 finishRun 拿同一
+// prev)、互相覆盖远端、产物路径互踩 —— 正是 service/concurrency.go 任务锁
+// 早已显式修过的同一类风险。
+//
+// 锁的异常终止由两层兜底:实例崩溃后 TTL 到期自动释放;健康实例丢锁时
+// watchdog 经 WithOnLockLost 回调告警(上游 #257)。
+func NewChannelLocker(client redis.UniversalClient) *distlock.RedisLocker {
+	return NewLocker(client, distlock.WithMaxAutoRenew(-1))
 }
 
 // Semaphore 是全局并发上限的分布式信号量,实现复用 oekit redisx/distlock.Semaphore

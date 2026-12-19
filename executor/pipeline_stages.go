@@ -78,14 +78,11 @@ func (pushStage) Run(ctx context.Context, rc *RunContext) error {
 		maxRetries = cfg.Sync.RetryCount
 	}
 	var retries int
-	// usedApproval 提到闭包外:重试循环里最后一次尝试用掉的放行,
-	// 要在循环结束后(推送成功时)兑现"一次性"。
-	var usedApproval bool
-	// 放行所绑定的目标状态:消费时必须原样带回(消费若不绑定,可能消费掉别的放行)。
-	var approvalTargetRef string
-	// 放行对应的**分支**:多分支任务里 task.TargetBranch 是 glob 或空,
-	// 用它去消费会匹配不到任何记录 ⇒ 放行永远不被消费("一次性"退化成常驻后门)。
-	var approvalBranch string
+	// approvals 提到闭包外:重试循环里最后一次尝试用掉的放行(可能一支一条),
+	// 要在循环结束后(推送成功时)逐条兑现"一次性"。消费必须带回 Branch 与
+	// TargetRef:不绑分支消费会匹配不到记录(放行退化成常驻后门),
+	// 不绑目标状态可能消费掉别的放行。
+	var approvals []PushApproval
 	err := retry.Do(ctx, retry.Config{
 		Attempts: maxRetries,
 		Delay:    time.Duration(model.RetryBackoffMs) * time.Millisecond,
@@ -96,7 +93,7 @@ func (pushStage) Run(ctx context.Context, rc *RunContext) error {
 			rc.logf("retry attempt %d/%d...\n", attempt, maxRetries)
 		}
 		var pushErr error
-		usedApproval, approvalTargetRef, approvalBranch, pushErr = rc.Exec.push(ctx, rc.RepoDir, rc.Task, rc.TargetRepo, rc.Platforms[rc.TargetRepo.PlatformID])
+		approvals, pushErr = rc.Exec.push(ctx, rc.RepoDir, rc.Task, rc.TargetRepo, rc.Platforms[rc.TargetRepo.PlatformID])
 		if pushErr != nil && attempt < maxRetries {
 			rc.logf("push failed, retrying fetch...\n")
 			if ferr := rc.Exec.fetchRepo(ctx, rc.RepoDir, rc.Task, rc.SourceRepo, rc.Platforms[rc.SourceRepo.PlatformID]); ferr != nil {
@@ -107,15 +104,18 @@ func (pushStage) Run(ctx context.Context, rc *RunContext) error {
 	})
 	rc.Run.RetryTotal = retries
 	if err == nil {
-		// 放行是**一次性**的:本次强推成功 ⇒ 把这条放行用掉,
+		// 放行是**一次性**的:本次强推成功 ⇒ 把用掉的放行**逐条**兑现,
 		// 下次同一任务同一分支再出现分歧必须重新审批
 		// (契约:"Admin 一次性放行后允许本次 force")。
-		if usedApproval && rc.Exec.Approver != nil {
-			branch := approvalBranch
-			if branch == "" {
-				branch = rc.Task.TargetBranch
+		// 旧实现只消费多分支循环里最后一支的放行,其余残留未消费。
+		if rc.Exec.Approver != nil {
+			for _, ap := range approvals {
+				branch := ap.Branch
+				if branch == "" {
+					branch = rc.Task.TargetBranch
+				}
+				rc.Exec.Approver.ConsumeForcePushApproval(rc.Task.Key, branch, ap.TargetRef)
 			}
-			rc.Exec.Approver.ConsumeForcePushApproval(rc.Task.Key, branch, approvalTargetRef)
 		}
 		// git_tags=true:tag 单独推(不覆盖已存在的 tag)。
 		// 失败只记警告 —— 分支已经推成功,不该因为一个同名 tag 冲突把整次同步判失败。

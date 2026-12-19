@@ -209,7 +209,10 @@ func Apply(ctx context.Context, opts ApplyOptions) (retRes *ApplyResult, retErr 
 	}
 
 	// 按源提交分组:每个源提交产出一个目标提交。
-	ap, err := planApplyGroups(ctx, opts, replayer, srcRepo, srcFiles)
+	// applier 在分组与主循环之间共享:分组时的痕迹检测先算一遍,
+	// 主循环直接复用缓存,同一文件的内容管线不再跑两遍。
+	applier := newFileApplier(opts, replayer, srcRepo, srcFiles)
+	ap, err := planApplyGroups(ctx, applier)
 	if err != nil {
 		return nil, err
 	}
@@ -231,7 +234,7 @@ func Apply(ctx context.Context, opts ApplyOptions) (retRes *ApplyResult, retErr 
 		// 逐文件写入新 blob,并更新文件表。
 		changed := make(map[string]treeFile)
 		for _, path := range g.Files {
-			scrub, err := applyFileContent(opts, replayer, srcRepo, srcFiles, path)
+			scrub, err := applier.content(path)
 			if err != nil {
 				return nil, err
 			}
@@ -244,7 +247,7 @@ func Apply(ctx context.Context, opts ApplyOptions) (retRes *ApplyResult, retErr 
 			mode := filemode.Regular
 			if old, ok := files[path]; ok {
 				mode = old.mode
-			} else if fp, ok := findPlanFile(opts.Plan, path); ok {
+			} else if fp, ok := applier.index[path]; ok {
 				if src, ok := srcFiles[fp.SourcePath]; ok && src.mode == filemode.Executable {
 					mode = filemode.Executable
 				}
@@ -337,14 +340,13 @@ type applyPlan struct {
 //
 // 参与移植的处置只有三种:port(直接移植)、port_with_scrub(清理痕迹后移植)、
 // hold(有解法才移植)。其余处置(preserve/exclude/same)一律不碰目标树。
-func planApplyGroups(ctx context.Context, opts ApplyOptions, replayer *mirror.Rewriter,
-	srcRepo *git.Repository, srcFiles map[string]treeFile) (*applyPlan, error) {
+func planApplyGroups(ctx context.Context, applier *fileApplier) (*applyPlan, error) {
 
 	groups := make(map[string]*applyGroup)
 	var order []string
 	ap := &applyPlan{}
 
-	for _, f := range opts.Plan.Files {
+	for _, f := range applier.opts.Plan.Files {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -354,7 +356,7 @@ func planApplyGroups(ctx context.Context, opts ApplyOptions, replayer *mirror.Re
 			continue
 		}
 		if f.Disposition == DispositionHold {
-			res, ok := opts.Plan.Resolutions[f.Path]
+			res, ok := applier.opts.Plan.Resolutions[f.Path]
 			if !ok || res.NeedsHuman() || res.Verdict == ResolutionTakeOurs {
 				// 无解法、需人工、或「保留目标侧」→ 都不应用。
 				ap.Skipped = append(ap.Skipped, f.Path)
@@ -367,7 +369,8 @@ func planApplyGroups(ctx context.Context, opts ApplyOptions, replayer *mirror.Re
 		}
 		// 痕迹检测:命中全部记录(自动清理类的已随内容发布),
 		// 强制人工类的必须跳过该文件 —— 密钥不该被带进公开仓。
-		scrub, err := applyFileContent(opts, replayer, srcRepo, srcFiles, f.Path)
+		// (内容进缓存,主循环复用,不再重算一遍。)
+		scrub, err := applier.content(f.Path)
 		if err != nil {
 			return nil, err
 		}
@@ -392,7 +395,7 @@ func planApplyGroups(ctx context.Context, opts ApplyOptions, replayer *mirror.Re
 	// 按源提交时间排序:先改的在前,目标侧的历史顺序与源侧保持一致。
 	for _, hash := range order {
 		g := groups[hash]
-		if commit, err := srcRepo.CommitObject(plumbing.NewHash(hash)); err == nil {
+		if commit, err := applier.srcRepo.CommitObject(plumbing.NewHash(hash)); err == nil {
 			g.When = commit.Committer.When.Unix()
 		}
 	}
@@ -415,27 +418,70 @@ func planApplyGroups(ctx context.Context, opts ApplyOptions, replayer *mirror.Re
 	return ap, nil
 }
 
-// applyFileContent 计算文件在目标侧的发布形态:
-// 源内容 → 身份改写 → gofmt 归一化 → 痕迹清理。
+// fileApplier 计划文件 → 发布形态的计算器。
+//
+// 旧实现两处浪费:findPlanFile 对 plan.Files 线性扫(逐文件 O(N),千文件级
+// plan 整体 O(N²));planApplyGroups 与 Apply 主循环对同一文件各自走一遍
+// 完整内容管线(读 blob + 身份改写 + gofmt + 痕迹清理),第一遍结果被丢弃。
+// 现在计划索引用 map(O(1) 查),内容按路径缓存 —— 同一文件全流程只算一次。
+type fileApplier struct {
+	opts     ApplyOptions
+	replayer *mirror.Rewriter
+	srcRepo  *git.Repository
+	srcFiles map[string]treeFile
+	// index 计划索引:path → FilePlan(O(1) 查,替代线性扫)。
+	index map[string]FilePlan
+	// cache 发布形态缓存:path → 痕迹结果(含内容)。
+	cache map[string]ScrubResult
+}
+
+func newFileApplier(opts ApplyOptions, replayer *mirror.Rewriter,
+	srcRepo *git.Repository, srcFiles map[string]treeFile) *fileApplier {
+	idx := make(map[string]FilePlan, len(opts.Plan.Files))
+	for _, f := range opts.Plan.Files {
+		idx[f.Path] = f
+	}
+	return &fileApplier{
+		opts:     opts,
+		replayer: replayer,
+		srcRepo:  srcRepo,
+		srcFiles: srcFiles,
+		index:    idx,
+		cache:    make(map[string]ScrubResult),
+	}
+}
+
+// content 计算文件在目标侧的发布形态(带缓存):源内容 → 身份改写 →
+// gofmt 归一化 → 痕迹清理。
 //
 // 返回完整痕迹结果(不只是内容):自动清理类的命中在内容里已经看不出来了,
 // 只看内容会漏掉「清理过什么」的审计证据。
-func applyFileContent(opts ApplyOptions, replayer *mirror.Rewriter,
-	srcRepo *git.Repository, srcFiles map[string]treeFile, path string) (ScrubResult, error) {
-
-	fp, ok := findPlanFile(opts.Plan, path)
-	if !ok {
-		return ScrubResult{}, errors.New(fmt.Sprintf("计划里找不到 %s", path))
+func (a *fileApplier) content(path string) (ScrubResult, error) {
+	if got, ok := a.cache[path]; ok {
+		return got, nil
 	}
-	entry, ok := srcFiles[fp.SourcePath]
-	if !ok {
-		return ScrubResult{}, errors.New(fmt.Sprintf("源仓找不到 %s", fp.SourcePath))
-	}
-	content, err := readBlob(srcRepo, entry.hash)
+	got, err := a.compute(path)
 	if err != nil {
 		return ScrubResult{}, err
 	}
-	rewritten := replayer.PublishForm(fp.SourcePath, content)
+	a.cache[path] = got
+	return got, nil
+}
+
+func (a *fileApplier) compute(path string) (ScrubResult, error) {
+	fp, ok := a.index[path]
+	if !ok {
+		return ScrubResult{}, errors.New(fmt.Sprintf("计划里找不到 %s", path))
+	}
+	entry, ok := a.srcFiles[fp.SourcePath]
+	if !ok {
+		return ScrubResult{}, errors.New(fmt.Sprintf("源仓找不到 %s", fp.SourcePath))
+	}
+	content, err := readBlob(a.srcRepo, entry.hash)
+	if err != nil {
+		return ScrubResult{}, err
+	}
+	rewritten := a.replayer.PublishForm(fp.SourcePath, content)
 
 	// 已解法的 hold 用解法算出的内容(take_theirs / merge_clean)。
 	//
@@ -443,7 +489,7 @@ func applyFileContent(opts ApplyOptions, replayer *mirror.Rewriter,
 	// 合并的合法结果可能就是空(两侧都清空了这个文件),
 	// 用空串判断会把被删掉的内容复活。
 	if fp.Disposition == DispositionHold {
-		if res, ok := opts.Plan.Resolutions[path]; ok &&
+		if res, ok := a.opts.Plan.Resolutions[path]; ok &&
 			(res.Verdict == ResolutionTakeTheirs || res.Verdict == ResolutionMergeClean) {
 			// 裁决内容也要走**同一条发布形态**管线(身份改写 → gofmt) ——
 			// 否则 merged 裁决(人工/AI 给的原文)会把内网 module path
@@ -455,21 +501,11 @@ func applyFileContent(opts ApplyOptions, replayer *mirror.Rewriter,
 			//
 			// take_theirs 的内容本来就已改写,再走一遍是幂等的(改写找不到源路径、
 			// gofmt 已归一)。
-			rewritten = replayer.PublishForm(fp.SourcePath, []byte(res.Content))
+			rewritten = a.replayer.PublishForm(fp.SourcePath, []byte(res.Content))
 		}
 	}
 
-	return ApplyScrub(path, rewritten, opts.ScrubRules), nil
-}
-
-// findPlanFile 在计划里按路径找文件条目。
-func findPlanFile(plan *Plan, path string) (FilePlan, bool) {
-	for _, f := range plan.Files {
-		if f.Path == path {
-			return f, true
-		}
-	}
-	return FilePlan{}, false
+	return ApplyScrub(path, rewritten, a.opts.ScrubRules), nil
 }
 
 // buildCommit 造一个目标侧提交:作者/提交者继承源提交,消息保留原 subject 并追加改写说明。

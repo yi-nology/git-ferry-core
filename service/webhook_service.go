@@ -273,11 +273,16 @@ func (ws *WebhookService) ApplyRules(ctx context.Context, repoKey string, event 
 							continue
 						}
 					}
-					lastTriggerTime.Store(key, time.Now())
 				}
 				if err := runTaskFn(ctx, taskKey, model.TriggerWebhook, webhookEventID); err != nil {
 					logx.Error("run task failed", "taskKey", taskKey, "error", err)
 					failures = append(failures, fmt.Sprintf("触发任务 %s 失败:%v", taskKey, err))
+					continue
+				}
+				// 触发受理成功才记 min_interval 时间戳:入队失败(DB 抖动/队列
+				// 未接线)不占窗口,同窗口内的下一次 webhook 仍可立即重试。
+				if rule.MinInterval > 0 {
+					lastTriggerTime.Store(fmt.Sprintf("%s:%s", rule.RepoKey, taskKey), time.Now())
 				}
 			}
 		}
