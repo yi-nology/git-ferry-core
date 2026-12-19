@@ -142,3 +142,15 @@
 ## 建议拆单顺序
 
 P0 三条各立单(TD-1/TD-2 一个安全系列,TD-3 归 SDK 协同);P1 里 TD-6(删除决策器统一)与 TD-5(缓存)合并成一个「备份操作面收敛」单;其余按迭代消化。每单验收 = 本清单对应条目的「重构方案」落地 + 回归测试。
+
+## 2026-12-20 深扫新增留档(有意保留,非缺陷)
+
+> 来源:2026-12-19/20 两轮深度改进扫描(core 未覆盖区:credential/DR/queue
+> 深层/repository/model/tpl/config)。均已核实并裁定,按"风险 vs 改动面"
+> 有意保留,非遗漏:
+
+| 项 | 现状与风险 | 保留理由与再启动条件 |
+|---|---|---|
+| 冷备加密/上传流式化 | `EncryptFileWithSuffix`/`FanoutUpload`/`putViaHTTPJSON` 整文件读内存(GB 级 bundle OOM 尖峰;`fileSHA256` 已流式,同链其余面未跟) | HTTP-JSON 是**信封协议**(内容整体进 JSON)、S3 SigV4 整 body hash —— 流式需分片/预读方案,半改更危险;触发条件:单 bundle 实际 ≥1GB 出现 OOM/尖峰告警时专项做 |
+| 元数据迁移 CR 通道幂等 | `migrateCRs` 无 migration_mapping/无 pending 占位 —— 每次非 dry-run 全量重建目标侧 CR;与 Issue 通道(身份键+映射+绝不静默再建)分叉 | feature 级;触发条件:CR 迁移进入实际使用、或迁移中途崩溃重跑出现重复建单时,复用 `migrationMappingStore`(object_type=cr)对齐三件套 |
+| outbox 公平性(=TD-8) | 维持 🟡:无受众老化闭环(7 天)已加,队头永久占位消除,但单轮 claim batch 串行的公平性仍需生产分布数据 | 不变 |
