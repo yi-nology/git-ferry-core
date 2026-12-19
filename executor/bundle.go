@@ -211,16 +211,20 @@ func (e *Executor) recordRecoveryPoint(rc *RunContext, path, format string) {
 func (e *Executor) fanoutBundle(ctx context.Context, bundlePath string, cfg *model.Config, details *strings.Builder) error {
 	var errs []error
 	// 1) 可选加密
+	//
+	// **fail-closed**:密钥已配置但加密失败 ⇒ 中止扇出。
+	// 旧实现只记错误后继续,uploadPath 仍指明文 bundle —— 明文冷备
+	// (可能含仓库全部内容)被直接推上 S3/WebDAV/Azure,违背本仓
+	// 「配置了保护却拿不出保护 ⇒ 中止」的一贯口径(签名同款)。
 	uploadPath := bundlePath
 	if cfg.Sync.BackupEncryptKey != "" {
 		encPath, err := EncryptFile(bundlePath, cfg.Sync.BackupEncryptKey)
 		if err != nil {
-			fmt.Fprintf(details, "  bundle encrypt error: %v\n", err)
-			errs = append(errs, err)
-		} else {
-			uploadPath = encPath
-			fmt.Fprintf(details, "  bundle encrypted: %s\n", filepath.Base(encPath))
+			fmt.Fprintf(details, "  bundle encrypt error(已中止上传,fail-closed): %v\n", err)
+			return oekiterrors.Wrap(err, "bundle encrypt failed, fanout aborted")
 		}
+		uploadPath = encPath
+		fmt.Fprintf(details, "  bundle encrypted: %s\n", filepath.Base(encPath))
 	}
 
 	// 2) 组装目的地列表(BackupDestinations)

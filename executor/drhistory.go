@@ -8,6 +8,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // DrillHistoryEntry 演练历史落盘条目。
@@ -17,8 +18,16 @@ type DrillHistoryEntry struct {
 	Hash     string       `json:"hash"`
 }
 
+// drillChainMu 序列化同一 historyFile 的追加:API 单次演练与 cron 计划演练
+// 并发、或多实例各领到不同 drill_schedules(DB CAS 只保证单计划单胜者,
+// 不串行化不同计划写同一 JSONL)时,旧实现「读链尾 → 追加 → 写锚点」的
+// 跨调用序列会两条记录共用同一 PrevHash ⇒ VerifyDrillChain 误报篡改。
+var drillChainMu sync.Mutex
+
 // SaveDrillReport 将演练报告追加到 historyFile(JSONL,哈希链防篡改)。
 func SaveDrillReport(historyFile string, rep *DrillReport) (*DrillHistoryEntry, error) {
+	drillChainMu.Lock()
+	defer drillChainMu.Unlock()
 	prev := lastChainHash(historyFile)
 	entry := DrillHistoryEntry{Report: rep, PrevHash: prev}
 	entry.Hash = chainHash(prev, rep)

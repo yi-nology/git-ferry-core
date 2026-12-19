@@ -279,5 +279,12 @@ func (s *Store) persistLocked() error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(s.path, data, 0o600)
+	// tmp+rename 原子写(对齐壳层 SettingsStore/agent memory 同款):
+	// 直写覆写在中途崩溃会留半截 JSON ⇒ Open 解析失败 ⇒ 模板库变砖
+	// (NewService 起不来)。
+	tmp := s.path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, s.path)
 }

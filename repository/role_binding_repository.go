@@ -29,6 +29,19 @@ func (r *RoleBindingRepository) GetGlobal(ctx context.Context, userID uint) (*mo
 	return r.getByCondition(ctx, "subject_type = ? AND subject_id = ? AND project_id = 0", "user", userID)
 }
 
+// GetGlobalByUsers 批量取一批用户的全局角色绑定（一条 IN 查询）。
+// 用户列表页逐人 GetGlobal 是 N+1（上限 200、默认 50,每行 1-2 条查询）。
+func (r *RoleBindingRepository) GetGlobalByUsers(ctx context.Context, userIDs []uint) ([]*model.RoleBinding, error) {
+	if len(userIDs) == 0 {
+		return nil, nil
+	}
+	var out []*model.RoleBinding
+	err := r.db.WithContext(ctx).
+		Where("subject_type = ? AND project_id = 0 AND subject_id IN ?", "user", userIDs).
+		Find(&out).Error
+	return out, err
+}
+
 // CountActiveAdmins 统计 active 用户中全局 admin 的数量（最后管理员保护）。
 func (r *RoleBindingRepository) CountActiveAdmins(ctx context.Context) (int64, error) {
 	var n int64

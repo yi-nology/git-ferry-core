@@ -280,6 +280,29 @@ func (s *AuthService) EffectiveRole(ctx context.Context, userID uint) (string, e
 	return b.Role, nil
 }
 
+// EffectiveRoles 批量形态的 EffectiveRole:一次 IN 查询拿全列表页的角色。
+// 语义与单条版一致:无绑定或 rank 0 ⇒ readonly。
+func (s *AuthService) EffectiveRoles(ctx context.Context, userIDs []uint) (map[uint]string, error) {
+	out := make(map[uint]string, len(userIDs))
+	if len(userIDs) == 0 {
+		return out, nil
+	}
+	bindings, err := s.roles.GetGlobalByUsers(ctx, userIDs)
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range userIDs {
+		out[id] = model.RoleReadonly
+	}
+	for _, b := range bindings {
+		if model.RoleRank(b.Role) == 0 {
+			continue
+		}
+		out[b.SubjectID] = b.Role
+	}
+	return out, nil
+}
+
 func (s *AuthService) ListUsers(ctx context.Context, f repository.UserFilter) ([]*model.User, int64, error) {
 	return s.users.List(ctx, f)
 }

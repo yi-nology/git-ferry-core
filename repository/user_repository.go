@@ -50,8 +50,10 @@ func (r *UserRepository) Count(ctx context.Context) (int64, error) {
 func (r *UserRepository) List(ctx context.Context, f UserFilter) ([]*model.User, int64, error) {
 	q := r.db.WithContext(ctx).Model(&model.User{})
 	if f.Search != "" {
-		like := "%" + f.Search + "%"
-		q = q.Where("username LIKE ? OR display_name LIKE ? OR email LIKE ?", like, like, like)
+		// 通配符转义 + ESCAPE 子句:旧实现完全未转义(搜 % 全表命中),
+		// sqlite 的 LIKE 无缺省转义符,只写 \% 不带 ESCAPE 也是错语义。
+		like := "%" + EscapeLikePattern(f.Search) + "%"
+		q = q.Where("username LIKE ? ESCAPE '\\' OR display_name LIKE ? ESCAPE '\\' OR email LIKE ? ESCAPE '\\'", like, like, like)
 	}
 	if f.Status != "" {
 		q = q.Where("status = ?", f.Status)

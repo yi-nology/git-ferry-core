@@ -85,7 +85,7 @@ func (d *OperationLogRepository) List(page Pagination, filter *OperationLogFilte
 
 	if filter.Search != "" {
 		like := "%" + EscapeLikePattern(filter.Search) + "%"
-		query = query.Where("(resource LIKE ? OR detail LIKE ?)", like, like)
+		query = query.Where("(resource LIKE ? ESCAPE '\\' OR detail LIKE ? ESCAPE '\\')", like, like)
 	}
 	if filter.Action != "" {
 		query = query.Where("action = ?", filter.Action)
@@ -93,11 +93,24 @@ func (d *OperationLogRepository) List(page Pagination, filter *OperationLogFilte
 	if filter.Actor != "" {
 		query = query.Where("actor = ?", filter.Actor)
 	}
+	// 日期过滤在 Go 侧算 UTC 绝对界:写入侧 TruncateDBTime 存 UTC,裸日期
+	// 字符串按本地墙钟比较会把 00:00-08:00(CST)的记录错记到前一天
+	// (MySQL temporal 比较);sqlite 侧还有存储/参数格式错位问题(同
+	// MarkStuckFailed 已修的坑)。终点用「次日 0 点前」开区间,
+	// 旧实现 `<= 23:59:59` 会漏掉末秒内的记录(毫秒精度)。
 	if filter.StartDate != "" {
-		query = query.Where("created_at >= ?", filter.StartDate+" 00:00:00")
+		if start, perr := time.ParseInLocation("2006-01-02", filter.StartDate, time.Local); perr == nil {
+			query = query.Where("created_at >= ?", model.TruncateDBTime(start))
+		} else {
+			query = query.Where("created_at >= ?", filter.StartDate+" 00:00:00")
+		}
 	}
 	if filter.EndDate != "" {
-		query = query.Where("created_at <= ?", filter.EndDate+" 23:59:59")
+		if end, perr := time.ParseInLocation("2006-01-02", filter.EndDate, time.Local); perr == nil {
+			query = query.Where("created_at < ?", model.TruncateDBTime(end.AddDate(0, 0, 1)))
+		} else {
+			query = query.Where("created_at <= ?", filter.EndDate+" 23:59:59")
+		}
 	}
 
 	if err := query.Count(&total).Error; err != nil {
@@ -110,10 +123,10 @@ func (d *OperationLogRepository) List(page Pagination, filter *OperationLogFilte
 	return logs, total, nil
 }
 
-// CountSince 统计 created_at >= t 的记录数。
+// CountSince 统计 created_at >= t 的记录数(绑 UTC:写侧存 UTC,同口径)。
 func (d *OperationLogRepository) CountSince(t time.Time) (int64, error) {
 	var count int64
-	err := d.db.Model(&model.OperationLog{}).Where("created_at >= ?", t).Count(&count).Error
+	err := d.db.Model(&model.OperationLog{}).Where("created_at >= ?", model.TruncateDBTime(t)).Count(&count).Error
 	return count, err
 }
 
@@ -135,12 +148,15 @@ type StatsResult struct {
 func (d *OperationLogRepository) StatsOnce(startOfToday time.Time) (*StatsResult, error) {
 	var r StatsResult
 	weekStart := startOfToday.AddDate(0, 0, -6)
+	// 绑 UTC(与写侧 TruncateDBTime 同口径):本地界直接绑定会整体偏移时区。
+	today := model.TruncateDBTime(startOfToday)
+	week := model.TruncateDBTime(weekStart)
 	err := d.db.Model(&model.OperationLog{}).
 		Select(
 			"COUNT(*) AS total",
 			"SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS today",
 			"SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS week",
-			startOfToday, weekStart,
+			today, week,
 		).
 		Scan(&r).Error
 	return &r, err

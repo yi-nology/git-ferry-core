@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -96,8 +97,17 @@ func (s *Service) BatchDRDrill(ctx context.Context, names []string, max int) ([]
 		}
 	}
 	reports, summary := executor.BatchDRDrill(ctx, paths)
+	// 落链错误必须浮出:与单次演练路径同口径 —— 报告写不进哈希链,
+	// 审计面就少一份记录且不可见(cron 路径恰走这里,此前静默丢)。
+	var chainErrs []string
 	for _, r := range reports {
-		_, _ = executor.SaveDrillReport(s.drillHistoryPath(), r)
+		if _, serr := executor.SaveDrillReport(s.drillHistoryPath(), r); serr != nil {
+			chainErrs = append(chainErrs, serr.Error())
+		}
+	}
+	if len(chainErrs) > 0 {
+		return reports, summary, fmt.Errorf("演练报告落链失败 %d 条: %s",
+			len(chainErrs), strings.Join(chainErrs, "; "))
 	}
 	return reports, summary, nil
 }

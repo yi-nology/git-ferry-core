@@ -209,10 +209,26 @@ func (s *Service) publishDueOutbox(grace time.Duration) {
 		logx.Error("outbox: 查询待派发事件失败", "error", err)
 		return
 	}
+	// 无受众老化闭环:deliverOutboxEvent 的「无任何受众」是唯一永久 false 态
+	// (消费者未送达会经重试到终态 ⇒ publishable;查询失败走 derr)。
+	// 无人订阅的部署里,每次演练失败/RPO 违约/对账漂移都累积一条永久滞留
+	// 事件:表无界增长,且一旦 ≥100 条,最老 100 条按 id 序**永久占满扫描
+	// 窗口**(ListDue ORDER BY id LIMIT 100),后续事件(含崩溃恢复重投)
+	// 永远轮不到 ⇒ 全量饥饿。超龄未发布 ⇒ 视为无订阅者,闭环留痕
+	// (published_at 置位,行保留供 CleanupPublished 回收)。
+	expired := make([]uint, 0)
+	now := time.Now()
 	published := make([]uint, 0, len(evs))
 	noSubscriber := 0
 	queryFailed := 0
 	for i := range evs {
+		if now.Sub(evs[i].CreatedAt) > outboxNoAudienceTTL {
+			expired = append(expired, evs[i].ID)
+			logx.Warn("outbox: 事件超龄仍无受众,按无订阅者闭环留痕(订阅方注册后的新事件不受影响)",
+				"event_id", evs[i].ID, "topic", evs[i].Topic, "task", evs[i].TaskKey,
+				"age_hours", int(now.Sub(evs[i].CreatedAt).Hours()))
+			continue
+		}
 		publishable, derr := s.deliverOutboxEvent(evs[i])
 		if derr != nil {
 			queryFailed++
@@ -236,6 +252,11 @@ func (s *Service) publishDueOutbox(grace time.Duration) {
 	if err := s.outbox.MarkPublished(s.bgCtx, published); err != nil {
 		logx.Error("outbox: 标记已发布失败(下轮可能重复投递,订阅方需幂等)", "error", err)
 	}
+	if len(expired) > 0 {
+		if err := s.outbox.MarkPublished(s.bgCtx, expired); err != nil {
+			logx.Error("outbox: 超龄事件闭环失败(下轮继续尝试)", "error", err)
+		}
+	}
 	if _, err := s.outbox.CleanupPublished(context.Background(), outboxRetention); err != nil {
 		logx.Warn("outbox: 清理过期事件失败", "error", err)
 	}
@@ -251,6 +272,12 @@ func (s *Service) publishDueOutbox(grace time.Duration) {
 
 // outboxRetention 已发布事件的保留期:重投窗口远小于它,保留是为了可审计。
 const outboxRetention = 24 * time.Hour
+
+// outboxNoAudienceTTL 无受众事件的老化闭环阈值:超过它的待发布事件视为
+// 「无人订阅」,按超龄闭环(published_at 置位留痕)。取 7 天 —— 正常部署
+// 的订阅者注册是启动期动作,7 天仍无人接说明是真没人订阅;订阅方注册
+// 只影响注册之后的新事件,历史事件的补救走人工查询(run 历史/审计统计)。
+const outboxNoAudienceTTL = 7 * 24 * time.Hour
 
 // dispatchOutboxLoop 周期派发器:宽限给快速路径留足标记时间,
 // 周期扫尾兜底崩溃恢复;启动时由 NewService 先做一次零宽限扫描。

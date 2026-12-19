@@ -240,7 +240,7 @@ func (d *RepoRepository) ListWithFilter(ctx context.Context, page Pagination, fi
 	// Apply search filter (LIKE on name or clone_url)
 	if filter.Search != "" {
 		like := "%" + EscapeLikePattern(filter.Search) + "%"
-		query = query.Where("(name LIKE ? OR clone_url LIKE ?)", like, like)
+		query = query.Where("(name LIKE ? ESCAPE '\\' OR clone_url LIKE ? ESCAPE '\\')", like, like)
 	}
 
 	// Apply exact-match filters
