@@ -11,7 +11,7 @@ require (
 	github.com/oekit/gormx v0.17.1
 	github.com/oekit/logx v0.15.1
 	github.com/oekit/metrics v0.4.4
-	github.com/oekit/pkg v0.82.0
+	github.com/oekit/pkg v0.83.0
 	github.com/oekit/redisx v0.20.2
 	github.com/oekit/tracing/gormotel v0.1.1
 	github.com/oekit/tracing/redisotel v0.1.1
