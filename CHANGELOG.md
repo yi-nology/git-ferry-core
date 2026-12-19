@@ -2,6 +2,39 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [v0.81.0] - 2026-12-20
+
+### Added
+
+- **用户角色批量查询**:`AuthService.EffectiveRoles(userIDs)`(配套
+  `RoleBindingRepository.GetGlobalByUsers`)——列表页一条 IN 查询,
+  逐人 EffectiveRole 的 N+1(上限 200 行 × 每行 1-2 条)收口;
+  语义与单条版一致(无绑定或 rank 0 ⇒ readonly)。
+
+### Changed
+
+- **冷备加密 fail-closed**:密钥已配置但加密失败 ⇒ 中止扇出上传——
+  旧实现只记错误后继续,把**明文** bundle 推上 S3/WebDAV/Azure
+  (fail-open),违背「配置了保护却拿不出保护 ⇒ 中止」的签名同款口径。
+  附判别性测试(不可读源文件触发,加密路径失败不得进入上传环节)。
+- **审计日志时间窗口对齐 UTC**:日期过滤在 Go 侧换算成 UTC 绝对界再绑定
+  (写侧 TruncateDBTime 存 UTC)——裸日期字符串按本地墙钟比较会把
+  00:00-08:00(CST)的记录错记到前一天;today/week 统计与 CountSince
+  同口径;终点改「次日 0 点前」开区间(`<= 23:59:59` 会漏末秒记录)。
+- **LIKE 搜索转义补全**:审计/仓库搜索的 `ESCAPE '\\'` 子句补上
+  (sqlite 的 LIKE 无缺省转义符,`\%` 变成字面反斜杠+通配符);用户搜索
+  的通配符注入(搜 `%` 全表命中)一并堵上。
+- **演练哈希链追加互斥**:API 单次演练与 cron 计划演练并发(或多实例
+  各领不同计划)时,「读链尾→追加→写锚点」跨调用序列会让两条记录共用
+  同一 PrevHash ⇒ 链校验误报篡改;进程内 mutex 序列化。批量演练的
+  落链错误聚合浮出(cron 路径此前静默丢报告)。
+- **模板库原子写**:templates.json 改 tmp+rename(对齐壳层同款)——
+  直写覆写在中途崩溃留半截 JSON ⇒ 模板库变砖(NewService 起不来)。
+- **outbox 无受众事件老化闭环**:待发布超 7 天仍无受众 ⇒ 按无订阅者
+  闭环留痕——无人订阅的部署里告警事件(演练失败/RPO 违约/对账漂移)
+  永久滞留,表无界增长,且最老 100 条按 id 序永久占满扫描窗口
+  (ListDue ORDER BY id LIMIT 100),后续事件(含崩溃恢复重投)全量饥饿。
+
 ## [v0.80.0] - 2026-12-19
 
 ### Added
