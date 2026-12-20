@@ -2,6 +2,14 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [v0.82.1] - 2026-12-20
+
+### Fixed
+
+- **单边界日期窗口滤空回归**：只传 StartDate 或只传 EndDate 时另一半为
+  零值 time，零值当界把整个窗口滤空（shell audit-stats `days=1` 场景
+  实测抓到）；零值边界改为无界。
+
 ## [v0.82.0] - 2026-12-20
 
 ### Added
