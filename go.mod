@@ -11,8 +11,8 @@ require (
 	github.com/oekit/gormx v0.18.0
 	github.com/oekit/logx v0.15.1
 	github.com/oekit/metrics v0.4.4
-	github.com/oekit/pkg v0.84.0
-	github.com/oekit/redisx v0.21.0
+	github.com/oekit/pkg v0.85.0
+	github.com/oekit/redisx v0.22.0
 	github.com/oekit/tracing/gormotel v0.1.1
 	github.com/oekit/tracing/redisotel v0.1.1
 	github.com/prometheus/client_golang v1.25.0
@@ -20,7 +20,7 @@ require (
 	github.com/redis/go-redis/v9 v9.24.1
 	github.com/sergi/go-diff v1.4.5
 	github.com/stretchr/testify v1.12.1
-	github.com/yi-nology/go-git-platform v1.15.1
+	github.com/yi-nology/go-git-platform v1.15.2
 	golang.org/x/crypto v0.62.0
 	golang.org/x/mod v0.44.0
 	golang.org/x/tools v0.54.0
@@ -97,7 +97,7 @@ require (
 	github.com/skeema/knownhosts v1.3.3 // indirect
 	github.com/xanzy/ssh-agent v0.3.3 // indirect
 	github.com/yi-nology/go-gitcode v0.18.0 // indirect
-	github.com/yi-nology/go-gongfeng v0.7.1 // indirect
+	github.com/yi-nology/go-gongfeng v0.7.2 // indirect
 	github.com/yuin/gopher-lua v1.1.2 // indirect
 	gitlab.com/gitlab-org/api/client-go/v3 v3.70.0 // indirect
 	go.opentelemetry.io/auto/sdk v1.2.2 // indirect
