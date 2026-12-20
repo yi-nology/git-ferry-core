@@ -8,6 +8,15 @@ const (
 	LoginThrottleScopeIP = "ip"
 	// LoginThrottleScopeUserIP username|ip 维度的失败计数与指数退避。
 	LoginThrottleScopeUserIP = "user_ip"
+	// LoginThrottleScopeUser 仅 username 维度的失败计数与指数退避。
+	//
+	// 为什么要有它(P2b,2026-12-20 安全深扫):user_ip 的键含 IP,而 IP 可被
+	// X-Forwarded-For 伪造(未配可信代理时 hertz 默认信任 0.0.0.0/0)——
+	// 攻击者每次尝试换一个 XFF 即重置计数,在线爆破没有有效约束。仅
+	// username 维度不受 IP 轮换影响;对已知用户名的爆破在用户名维度就被
+	// 指数退避拦住。误伤面:同一用户名在不同来源的正常登录共享同一退避
+	// 状态——可接受(封禁窗口秒级封顶 60s)。
+	LoginThrottleScopeUser = "user"
 )
 
 // LoginThrottle 跨副本共享的登录限流状态(替代壳层进程内 map)。

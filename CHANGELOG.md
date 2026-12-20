@@ -2,6 +2,29 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [v0.83.0] - 2026-12-20
+
+### Added
+
+- **登录限流新增仅用户名维度**（P2b，安全深扫）：`user` scope 与
+  `user_ip` 同款指数退避（1s→60s 封顶）——`user_ip` 的键含 IP，而 IP 可
+  被 `X-Forwarded-For` 伪造（缺省信任 0.0.0.0/0），攻击者每次换 XFF 即
+  重置计数；仅用户名维度不受 IP 轮换影响，对已知用户名的爆破在用户名
+  维度就被拦住。成功登录同时清 `user` 与 `user_ip` 两行。
+- **`server.trusted_proxies` 可信代理网段**（P2b）：CIDR 列表，由壳层
+  解析后注入 hertz `SetClientIPFunc`——配置了才解析 `X-Forwarded-For`/
+  `X-Real-IP`；空 = 只信直连对端（安全默认，不再沿用 trust-all）。
+  非法 CIDR 拒绝启动。反代/Ingress 部署必须配置，否则限流与审计看到的
+  全是代理 IP。
+- **审计日志保留期清理**（R5-1）：`operation_logs` 此前无任何保留期，
+  表无界增长；随 `sync.history_retention_days` 同口径清理（legal_hold
+  时跳过）。清理走 created_at 覆盖索引 + Go 侧比较 + 按主键分批删。
+
+### Fixed
+
+- **审计日期过滤补 created_at 索引**（R5-1）：两段式过滤的候选扫描与
+  保留期 DELETE 此前都是全表扫描。
+
 ## [v0.82.1] - 2026-12-20
 
 ### Fixed

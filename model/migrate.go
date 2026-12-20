@@ -382,6 +382,9 @@ func migrateV14HotPathIndexes(tx *gorm.DB) error {
 		{&RecoveryPoint{}, TableRecoveryPoints, "idx_recovery_points_task_created", "task_key, created_at"},
 		// RPO 事实键:task_key + backup_status。
 		{&SyncRun{}, TableSyncRuns, "idx_sync_runs_task_backup", "task_key, backup_status"},
+		// 审计保留期清理 + 日期过滤候选扫描(两段式 Go 侧比较的覆盖索引):
+		// created_at 无索引时清理 DELETE 与 List 的候选扫描都是全表。
+		{&OperationLog{}, TableOperationLogs, "idx_operation_logs_created_at", "created_at"},
 	}
 	for _, s := range specs {
 		if tx.Migrator().HasIndex(s.model, s.name) {

@@ -120,6 +120,16 @@ func (s *Service) cleanupOldHistory() {
 // 不足一批为止，避免单轮只清 1000 行追不上写入。
 func (s *Service) cleanupAuxTables(ctx context.Context, maxAge time.Duration) {
 	cutoff := time.Now().Add(-maxAge)
+	// 审计日志同寿命(R5-1):operation_logs 此前无任何保留期清理,表无界
+	// 增长;与执行历史同一 retention 口径。legal_hold 时跳过(合规冻结)。
+	if !s.GetConfig().Sync.LegalHold && s.opLogs != nil {
+		n, err := s.opLogs.CleanupOlderThan(ctx, cutoff)
+		if err != nil {
+			logx.Error("清理过期审计日志失败", "error", err)
+		} else if n > 0 {
+			logx.Info("已清理过期审计日志", "count", n, "retention", maxAge)
+		}
+	}
 	if s.retrySchedules != nil {
 		var total int64
 		for ctx.Err() == nil {
