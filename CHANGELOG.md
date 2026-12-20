@@ -2,6 +2,26 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [v0.82.0] - 2026-12-20
+
+### Added
+
+- **webhook min_interval 触发窗共享化**：新增 `service.TriggerWindow`（单机 =
+  进程内 `kv.LocalStore` TTL+LRU 上界；配 redis = `SET NX EX` 原子占窗，跨
+  副本共享同一窗口）——旧实现 `lastTriggerTime sync.Map` 是每副本独立的，
+  N 副本部署下同一 repo:task 的窗口被复制 N 份，实际触发频率 = 配置值的
+  N 倍；共享后语义回到「全局 MinInterval」。受理失败走 `Release` 回滚窗口
+  （同窗口内下一次 webhook 仍可立即重试，旧语义保持）。redis 故障 fail-open
+  放行 + 告警留痕（限流是尽力而为的节流，事件丢失代价高于偶发双触发）。
+  故障注入矩阵新增第 6 条：双副本各自独立 redis 客户端共享同一窗口。
+
+### Changed
+
+- **占窗原子化**：旧「先查再记」两步在并发 webhook 下有竞态（两请求同时
+  过窗），收敛为原子占窗（redis 单命令；进程内互斥锁合成原子）。
+- **触发窗清理收敛**：旧 `cleanupTriggerTimes` 周期 janitor（10 分钟全扫）
+  职责并入实现内部（LocalStore 自带清扫 / redis TTL 自动过期）。
+
 ## [v0.81.0] - 2026-12-20
 
 ### Added
