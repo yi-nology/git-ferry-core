@@ -6,10 +6,10 @@ require (
 	github.com/alicebob/miniredis/v2 v2.41.0
 	github.com/glebarez/sqlite v1.11.0
 	github.com/go-git/go-git/v5 v5.19.5
-	github.com/oekit/concurrency v0.51.0
+	github.com/oekit/concurrency v0.52.0
 	github.com/oekit/core v0.23.1
-	github.com/oekit/gormx v0.18.0
-	github.com/oekit/logx v0.15.1
+	github.com/oekit/gormx v0.19.0
+	github.com/oekit/logx v0.16.0
 	github.com/oekit/metrics v0.5.0
 	github.com/oekit/pkg v0.85.0
 	github.com/oekit/redisx v0.24.0
@@ -118,6 +118,7 @@ require (
 	google.golang.org/protobuf v1.36.12 // indirect
 	gopkg.in/warnings.v0 v0.1.2 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
+	gorm.io/plugin/dbresolver v1.6.2 // indirect
 	modernc.org/libc v1.83.3 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.13.2 // indirect
