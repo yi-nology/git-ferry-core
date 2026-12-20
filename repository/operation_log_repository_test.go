@@ -1,10 +1,12 @@
 package repository
 
 import (
+	"context"
 	"testing"
 	"time"
 
 	"github.com/glebarez/sqlite"
+	"github.com/stretchr/testify/require"
 	"github.com/yi-nology/git-ferry-core/model"
 	"gorm.io/gorm"
 )
@@ -161,4 +163,23 @@ func TestOperationLogRepo_DateFilterSingleBound(t *testing.T) {
 	if total != 1 || len(got) != 1 {
 		t.Fatalf("end-only: expected 1, got total=%d rows=%d", total, len(got))
 	}
+}
+
+// TestOperationLogRepo_CleanupOlderThan R5-1 回归:保留期清理只删 cutoff
+// 之前的行,created_at 比较走 Go 侧(任何时区都确定)。
+func TestOperationLogRepo_CleanupOlderThan(t *testing.T) {
+	db := setupOperationLogTestDB(t)
+	d := NewOperationLogRepository(db)
+
+	now := time.Now()
+	require.NoError(t, db.Create(&model.OperationLog{Action: "create", ResourceType: "repo", Resource: "旧", Actor: "a", Status: "success", CreatedAt: now.AddDate(0, 0, -30)}).Error)
+	require.NoError(t, db.Create(&model.OperationLog{Action: "create", ResourceType: "repo", Resource: "新", Actor: "a", Status: "success", CreatedAt: now}).Error)
+
+	n, err := d.CleanupOlderThan(context.Background(), now.AddDate(0, 0, -7))
+	require.NoError(t, err)
+	require.EqualValues(t, 1, n, "必须只清 30 天前那一行")
+
+	var remain int64
+	require.NoError(t, db.Model(&model.OperationLog{}).Count(&remain).Error)
+	require.EqualValues(t, 1, remain, "新记录必须保留")
 }

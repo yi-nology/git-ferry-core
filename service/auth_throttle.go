@@ -101,14 +101,47 @@ func (s *AuthService) LoginAllowed(ctx context.Context, username, ip string, p L
 	if userRes.RowsAffected > 0 && userRow.BlockedUntil != nil && now.Before(*userRow.BlockedUntil) {
 		return LoginThrottleResult{Allowed: false, RetryAfter: userRow.BlockedUntil.Sub(now)}, nil
 	}
+	// 仅用户名维度(P2b):IP 可被 XFF 伪造,该维度不受轮换影响。
+	var userOnlyRow model.LoginThrottle
+	userOnlyRes := s.db.WithContext(ctx).
+		Where("scope = ? AND key_hash = ?", model.LoginThrottleScopeUser, loginThrottleKey(username)).
+		Limit(1).Find(&userOnlyRow)
+	if userOnlyRes.Error != nil {
+		return LoginThrottleResult{}, userOnlyRes.Error
+	}
+	if userOnlyRes.RowsAffected > 0 && userOnlyRow.BlockedUntil != nil && now.Before(*userOnlyRow.BlockedUntil) {
+		return LoginThrottleResult{Allowed: false, RetryAfter: userOnlyRow.BlockedUntil.Sub(now)}, nil
+	}
 	return LoginThrottleResult{Allowed: true}, nil
 }
 
-// LoginFailed 记一次失败(跨副本):IP 窗口计数 +1;username|ip 计数 +1,
-// 达到阈值后指数退避(1s→2s→…→60s),与壳层原进程内语义一致。
+// LoginFailed 记一次失败(跨副本):IP 窗口计数 +1;username|ip 与 username
+// 计数 +1,达到阈值后指数退避(1s→2s→…→60s),与壳层原进程内语义一致。
+// user 维度(P2b):IP 可被 XFF 伪造,仅用户名的退避不受 IP 轮换影响——
+// 对已知用户名的爆破在用户名维度就被拦住。
 func (s *AuthService) LoginFailed(ctx context.Context, username, ip string, p LoginThrottlePolicy) error {
 	p = p.normalized()
 	now := s.throttleNow()
+	backoff := func(row *model.LoginThrottle) {
+		if now.Sub(row.WindowStart) >= p.Window {
+			row.Count = 0
+			row.WindowStart = now
+			row.BlockedUntil = nil
+		}
+		row.Count++
+		if row.Count >= p.MaxFailures {
+			n := row.Count - p.MaxFailures
+			if n > 6 {
+				n = 6
+			}
+			d := time.Duration(1<<uint(n)) * time.Second
+			if d > time.Minute {
+				d = time.Minute
+			}
+			until := now.Add(d)
+			row.BlockedUntil = &until
+		}
+	}
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := s.bumpLoginThrottle(tx, model.LoginThrottleScopeIP, loginThrottleKey(ip), now,
 			func(row *model.LoginThrottle) {
@@ -120,35 +153,20 @@ func (s *AuthService) LoginFailed(ctx context.Context, username, ip string, p Lo
 			}); err != nil {
 			return err
 		}
-		return s.bumpLoginThrottle(tx, model.LoginThrottleScopeUserIP, loginThrottleKey(username, ip), now,
-			func(row *model.LoginThrottle) {
-				if now.Sub(row.WindowStart) >= p.Window {
-					row.Count = 0
-					row.WindowStart = now
-					row.BlockedUntil = nil
-				}
-				row.Count++
-				if row.Count >= p.MaxFailures {
-					n := row.Count - p.MaxFailures
-					if n > 6 {
-						n = 6
-					}
-					backoff := time.Duration(1<<uint(n)) * time.Second
-					if backoff > time.Minute {
-						backoff = time.Minute
-					}
-					until := now.Add(backoff)
-					row.BlockedUntil = &until
-				}
-			})
+		if err := s.bumpLoginThrottle(tx, model.LoginThrottleScopeUserIP, loginThrottleKey(username, ip), now, backoff); err != nil {
+			return err
+		}
+		return s.bumpLoginThrottle(tx, model.LoginThrottleScopeUser, loginThrottleKey(username), now, backoff)
 	})
 }
 
-// LoginSucceeded 清零该 username|ip 的失败/封禁状态(IP 窗口计数保留,
-// 与进程内实现一致)。
+// LoginSucceeded 清零该 username|ip 与 username 的失败/封禁状态(IP 窗口
+// 计数保留,与进程内实现一致)。
 func (s *AuthService) LoginSucceeded(ctx context.Context, username, ip string) error {
 	return s.db.WithContext(ctx).
-		Where("scope = ? AND key_hash = ?", model.LoginThrottleScopeUserIP, loginThrottleKey(username, ip)).
+		Where("scope IN ? AND key_hash IN ?",
+			[]string{model.LoginThrottleScopeUserIP, model.LoginThrottleScopeUser},
+			[]string{loginThrottleKey(username, ip), loginThrottleKey(username)}).
 		Delete(&model.LoginThrottle{}).Error
 }
 

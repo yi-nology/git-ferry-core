@@ -204,3 +204,37 @@ func (d *OperationLogRepository) StatsOnce(startOfToday time.Time) (*StatsResult
 		Scan(&r).Error
 	return &r, err
 }
+
+// CleanupOlderThan 审计保留期清理(R5-1):created_at 比较走 Go 侧
+// (sqlite T 分隔本地偏移存储,SQL 绑定字符串比较必然错位——同 List 的坑);
+// 候选走 created_at 覆盖索引,删除按主键分批。
+func (d *OperationLogRepository) CleanupOlderThan(ctx context.Context, cutoff time.Time) (int64, error) {
+	var candidates []struct {
+		ID        uint
+		CreatedAt time.Time
+	}
+	if err := d.db.WithContext(ctx).Model(&model.OperationLog{}).
+		Select("id, created_at").Find(&candidates).Error; err != nil {
+		return 0, err
+	}
+	var ids []uint
+	for _, c := range candidates {
+		if c.CreatedAt.Before(cutoff) {
+			ids = append(ids, c.ID)
+		}
+	}
+	var total int64
+	const batch = 500
+	for start := 0; start < len(ids); start += batch {
+		end := start + batch
+		if end > len(ids) {
+			end = len(ids)
+		}
+		res := d.db.WithContext(ctx).Where("id IN ?", ids[start:end]).Delete(&model.OperationLog{})
+		if res.Error != nil {
+			return total, res.Error
+		}
+		total += res.RowsAffected
+	}
+	return total, nil
+}

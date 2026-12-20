@@ -101,3 +101,12 @@ func (s *OperationLogService) Stats(ctx context.Context) (today, week, total int
 	}
 	return r.Today, r.Week, r.Total, nil
 }
+
+// CleanupOlderThan 审计保留期清理(R5-1):透传仓储的两段式清理
+// (created_at Go 侧比较 + 按主键分批删)。
+func (o *OperationLogService) CleanupOlderThan(ctx context.Context, cutoff time.Time) (int64, error) {
+	if o == nil || o.opLogRepository == nil {
+		return 0, nil
+	}
+	return o.opLogRepository.CleanupOlderThan(ctx, cutoff)
+}

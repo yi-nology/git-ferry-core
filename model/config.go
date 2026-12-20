@@ -50,6 +50,11 @@ type ServerConfig struct {
 	Host string `yaml:"host" env:"GIT_SYNC_SERVER_HOST"`
 	Port int    `yaml:"port" env:"GIT_SYNC_SERVER_PORT"`
 	Mode string `yaml:"mode" env:"GIT_SYNC_SERVER_MODE"`
+	// TrustedProxies 可信代理网段(CIDR)。空 = 不信任任何代理头(XFF 一律
+	// 忽略,ClientIP=直连对端);反代/Ingress 部署必须配置,否则限流与审计
+	// 看到的全是代理 IP(P2b,2026-12-20 安全深扫:缺省信任 0.0.0.0/0 时
+	// XFF 可被任意伪造)。
+	TrustedProxies []string `yaml:"trusted_proxies"`
 }
 
 type DatabaseConfig struct {
