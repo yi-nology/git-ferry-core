@@ -22,6 +22,16 @@
 - **触发窗清理收敛**：旧 `cleanupTriggerTimes` 周期 janitor（10 分钟全扫）
   职责并入实现内部（LocalStore 自带清扫 / redis TTL 自动过期）。
 
+### Fixed
+
+- **审计日期过滤时区错位**（真实生产缺陷，TZ 矩阵实测）：日期窗口在
+  Go 侧换算 UTC 绝对界后仍绑回 SQL 字符串比较——sqlite 存储=T 分隔本地
+  偏移，绑参数=UTC 空格格式，非 UTC 时区下午起「当天」过滤恒查空
+  （TZ=UTC 绿 / TZ=Asia/Shanghai 红的判别性复现）。修复走既定稳健模式：
+  非时间谓词 SQL 筛候选（ID+created_at），窗口比较 Go 侧真实时刻，
+  当页按 ID 取行；日期仍按本地墙钟日界（用户语义）。非法日期参数
+  fail-fast 报错（旧实现静默当无过滤）。
+
 ## [v0.81.0] - 2026-12-20
 
 ### Added

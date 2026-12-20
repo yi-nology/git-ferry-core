@@ -2,7 +2,7 @@ package repository
 
 import (
 	"context"
-	"errors"
+	"github.com/oekit/pkg/errors"
 	"time"
 
 	"github.com/yi-nology/git-ferry-core/model"
@@ -81,44 +81,81 @@ func (d *OperationLogRepository) List(page Pagination, filter *OperationLogFilte
 	var logs []*model.OperationLog
 	var total int64
 
-	query := d.db.Model(&model.OperationLog{})
-
-	if filter.Search != "" {
-		like := "%" + EscapeLikePattern(filter.Search) + "%"
-		query = query.Where("(resource LIKE ? ESCAPE '\\' OR detail LIKE ? ESCAPE '\\')", like, like)
-	}
-	if filter.Action != "" {
-		query = query.Where("action = ?", filter.Action)
-	}
-	if filter.Actor != "" {
-		query = query.Where("actor = ?", filter.Actor)
-	}
-	// 日期过滤在 Go 侧算 UTC 绝对界:写入侧 TruncateDBTime 存 UTC,裸日期
-	// 字符串按本地墙钟比较会把 00:00-08:00(CST)的记录错记到前一天
-	// (MySQL temporal 比较);sqlite 侧还有存储/参数格式错位问题(同
-	// MarkStuckFailed 已修的坑)。终点用「次日 0 点前」开区间,
-	// 旧实现 `<= 23:59:59` 会漏掉末秒内的记录(毫秒精度)。
-	if filter.StartDate != "" {
-		if start, perr := time.ParseInLocation("2006-01-02", filter.StartDate, time.Local); perr == nil {
-			query = query.Where("created_at >= ?", model.TruncateDBTime(start))
-		} else {
-			query = query.Where("created_at >= ?", filter.StartDate+" 00:00:00")
+	// 非时间谓词(SQL 侧,索引友好)。
+	applyNonTime := func(q *gorm.DB) *gorm.DB {
+		if filter.Search != "" {
+			like := "%" + EscapeLikePattern(filter.Search) + "%"
+			q = q.Where("(resource LIKE ? ESCAPE '\\' OR detail LIKE ? ESCAPE '\\')", like, like)
 		}
+		if filter.Action != "" {
+			q = q.Where("action = ?", filter.Action)
+		}
+		if filter.Actor != "" {
+			q = q.Where("actor = ?", filter.Actor)
+		}
+		return q
+	}
+
+	// 无日期窗口:纯 SQL 路径(原样)。
+	if filter.StartDate == "" && filter.EndDate == "" {
+		query := applyNonTime(d.db.Model(&model.OperationLog{}))
+		if err := query.Count(&total).Error; err != nil {
+			return nil, 0, err
+		}
+		if err := query.Offset(page.Offset).Limit(page.Limit).Order("id DESC").Find(&logs).Error; err != nil {
+			return nil, 0, err
+		}
+		return logs, total, nil
+	}
+
+	// 带日期窗口:两段式(Go 侧比较)。sqlite 存储=T 分隔本地偏移,SQL 绑
+	// UTC 空格格式的字符串比较必然错位(AGENTS.md 硬规矩第 8 条同款坑,
+	// MarkStuckFailed 同修法)——UTC runner 的 CI 恒绿、本地 CST 恒红,
+	// 生产审计过滤在非 UTC 时区直接查空。日期按本地墙钟日界(用户语义),
+	// 比较在 Go 侧用真实时刻,任何时区都确定。
+	var start time.Time
+	var endExcl time.Time
+	if filter.StartDate != "" {
+		t, perr := time.ParseInLocation("2006-01-02", filter.StartDate, time.Local)
+		if perr != nil {
+			return nil, 0, errors.Newf("invalid start_date %q", filter.StartDate)
+		}
+		start = t
 	}
 	if filter.EndDate != "" {
-		if end, perr := time.ParseInLocation("2006-01-02", filter.EndDate, time.Local); perr == nil {
-			query = query.Where("created_at < ?", model.TruncateDBTime(end.AddDate(0, 0, 1)))
-		} else {
-			query = query.Where("created_at <= ?", filter.EndDate+" 23:59:59")
+		t, perr := time.ParseInLocation("2006-01-02", filter.EndDate, time.Local)
+		if perr != nil {
+			return nil, 0, errors.Newf("invalid end_date %q", filter.EndDate)
+		}
+		endExcl = t.AddDate(0, 0, 1) // 「次日 0 点前」开区间(末秒不漏)
+	}
+
+	var candidates []struct {
+		ID        uint
+		CreatedAt time.Time
+	}
+	if err := applyNonTime(d.db.Model(&model.OperationLog{})).
+		Select("id, created_at").Order("id DESC").Find(&candidates).Error; err != nil {
+		return nil, 0, err
+	}
+	var ids []uint
+	for _, c := range candidates {
+		if !c.CreatedAt.Before(start) && c.CreatedAt.Before(endExcl) {
+			ids = append(ids, c.ID)
 		}
 	}
+	total = int64(len(ids))
 
-	if err := query.Count(&total).Error; err != nil {
-		return nil, 0, err
-	}
-
-	if err := query.Offset(page.Offset).Limit(page.Limit).Order("id DESC").Find(&logs).Error; err != nil {
-		return nil, 0, err
+	// 分页:filtered ids 已按 id DESC,取当页窗口的 ID 再取行。
+	if page.Offset < len(ids) {
+		end := page.Offset + page.Limit
+		if end > len(ids) {
+			end = len(ids)
+		}
+		pageIDs := ids[page.Offset:end]
+		if err := d.db.Where("id IN ?", pageIDs).Order("id DESC").Find(&logs).Error; err != nil {
+			return nil, 0, err
+		}
 	}
 	return logs, total, nil
 }
