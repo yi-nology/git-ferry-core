@@ -140,9 +140,15 @@ func (d *OperationLogRepository) List(page Pagination, filter *OperationLogFilte
 	}
 	var ids []uint
 	for _, c := range candidates {
-		if !c.CreatedAt.Before(start) && c.CreatedAt.Before(endExcl) {
-			ids = append(ids, c.ID)
+		// 零值边界:只给 StartDate ⇒ 无上界;只给 EndDate ⇒ 无下界
+		// (零值 time 当界会把整个窗口滤空——stats 只传单边界的场景)。
+		if !start.IsZero() && c.CreatedAt.Before(start) {
+			continue
 		}
+		if !endExcl.IsZero() && !c.CreatedAt.Before(endExcl) {
+			continue
+		}
+		ids = append(ids, c.ID)
 	}
 	total = int64(len(ids))
 

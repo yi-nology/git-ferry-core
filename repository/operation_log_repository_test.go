@@ -131,3 +131,34 @@ func TestOperationLogRepo_DateFilterAndCount(t *testing.T) {
 		t.Fatalf("CountAll expected 2, got %d", all)
 	}
 }
+
+// TestOperationLogRepo_DateFilterSingleBound 单边界窗口回归:stats 场景只传
+// StartDate 或只传 EndDate,另一半是零值 time——零值当界会把整个窗口滤空
+// (TZ=UTC 才暴露的判别性缺陷,消费方 shell audit-stats 实测抓到)。
+func TestOperationLogRepo_DateFilterSingleBound(t *testing.T) {
+	db := setupOperationLogTestDB(t)
+	d := NewOperationLogRepository(db)
+
+	now := time.Now()
+	if err := db.Create(&model.OperationLog{Action: "create", ResourceType: "repo", Resource: "今日", Actor: "a", Status: "success", CreatedAt: now}).Error; err != nil {
+		t.Fatalf("seed failed: %v", err)
+	}
+	today := now.Format("2006-01-02")
+
+	// 只传 StartDate
+	got, total, err := d.List(DefaultPagination(0, 50), &OperationLogFilter{StartDate: today})
+	if err != nil {
+		t.Fatalf("start-only filter failed: %v", err)
+	}
+	if total != 1 || len(got) != 1 {
+		t.Fatalf("start-only: expected 1, got total=%d rows=%d", total, len(got))
+	}
+	// 只传 EndDate
+	got, total, err = d.List(DefaultPagination(0, 50), &OperationLogFilter{EndDate: today})
+	if err != nil {
+		t.Fatalf("end-only filter failed: %v", err)
+	}
+	if total != 1 || len(got) != 1 {
+		t.Fatalf("end-only: expected 1, got total=%d rows=%d", total, len(got))
+	}
+}
