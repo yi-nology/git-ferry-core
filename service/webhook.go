@@ -169,7 +169,7 @@ func (s *Service) applyRules(ctx context.Context, repoKey string, event *model.W
 	// **触发失败 ⇒ 事件落 failed 终态**(而不是 processed):
 	// 否则事件列表里与成功事件无法区分,运维看不出"这次没同步",
 	// 也没有可重试的对象。
-	if err := s.webhooks.ApplyRules(ctx, repoKey, event, &s.lastTriggerTime, func(ctx context.Context, taskKey, trigger string, webhookEventID *uint) error {
+	if err := s.webhooks.ApplyRules(ctx, repoKey, event, s.triggerWindow, func(ctx context.Context, taskKey, trigger string, webhookEventID *uint) error {
 		return s.RunTaskWithTrigger(ctx, taskKey, trigger, webhookEventID)
 	}, &eventID); err != nil {
 		logx.Error("webhook 触发失败,事件标记为 failed", "eventID", eventID, "error", err)

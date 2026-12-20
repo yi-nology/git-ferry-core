@@ -29,6 +29,7 @@ import (
 //	| MySQL 主从切换/瞬断      | 作业不丢、不重复执行;重试后收敛        | TestFaultMatrix_DBTransientOutage_NoLossNoDup
 //	| 时钟偏移 ±30s            | lease 与 reaper 不误判                  | TestFaultMatrix_ClockSkew30s_LeaseAndReaper
 //	| 网络分区 Worker↔MySQL    | 旧 Worker 停手,不产生双写              | TestFaultMatrix_NetworkPartition_OldWorkerStops
+//	| webhook 限流窗(多副本)   | 窗口跨副本共享,N 副本仍 1 倍触发频率   | TestFaultMatrix_WebhookThrottle_CrossReplica
 
 // newMatrixJobRepo 矩阵测试专用:内存库 + 队列表(单写者连接,时序确定)。
 func newMatrixJobRepo(t *testing.T) (*repository.ExecutionJobRepository, *gorm.DB) {
@@ -294,4 +295,36 @@ func mustJobID(t *testing.T, d *repository.ExecutionJobRepository, taskKey strin
 	var job model.ExecutionJob
 	require.NoError(t, d.DB().Where("task_key = ?", taskKey).Order("id DESC").First(&job).Error)
 	return job.ID
+}
+
+// TestFaultMatrix_WebhookThrottle_CrossReplica 注入 6:webhook min_interval
+// 限流窗在多副本下的共享性。旧行为:每副本独立 sync.Map 窗口 ⇒ N 副本
+// N 倍触发频率。期望:两副本(各自独立 redis 客户端,共享同一 redis)下
+// A 占窗 ⇒ B 必拦;A 受理失败回滚 ⇒ B 立即可重试;TTL 到期窗口自动放行。
+func TestFaultMatrix_WebhookThrottle_CrossReplica(t *testing.T) {
+	mr := miniredis.RunT(t)
+	// 两副本 = 两个独立客户端(真实部署里每副本各有连接池)
+	clientA, err := lock.NewRedisClient(mr.Addr(), "", 0)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = clientA.Close(context.Background()) })
+	clientB, err := lock.NewRedisClient(mr.Addr(), "", 0)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = clientB.Close(context.Background()) })
+
+	replicaA := &redisTriggerWindow{client: clientA}
+	replicaB := &redisTriggerWindow{client: clientB}
+	ctx := context.Background()
+	const key = "repo-a:task-1"
+
+	// 副本 A 占窗成功 ⇒ 副本 B 同 key 必拦(旧行为:B 会放行,触发频率 ×2)
+	require.True(t, replicaA.TryAcquire(ctx, key, time.Minute))
+	require.False(t, replicaB.TryAcquire(ctx, key, time.Minute), "跨副本必须共享窗口")
+
+	// 副本 A 受理失败回滚 ⇒ 副本 B 立即可占(重试语义跨副本保留)
+	replicaA.Release(ctx, key)
+	require.True(t, replicaB.TryAcquire(ctx, key, time.Minute), "Release 必须跨副本生效")
+
+	// TTL 到期(miniredis 时钟快进)后窗口放行
+	mr.FastForward(61 * time.Second)
+	require.True(t, replicaA.TryAcquire(ctx, key, time.Minute), "TTL 过期后必须放行")
 }

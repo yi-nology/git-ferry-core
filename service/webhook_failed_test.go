@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"errors"
-	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -41,7 +40,7 @@ func TestApplyRules_TriggerFailureIsReported(t *testing.T) {
 		return boom
 	}
 
-	err := svc.ApplyRules(ctx, "test-repo", event, &sync.Map{}, runTaskFn, nil)
+	err := svc.ApplyRules(ctx, "test-repo", event, newLocalTriggerWindow(), runTaskFn, nil)
 	require.Error(t, err, "触发失败必须返回错误(否则事件会被标成 processed)")
 	assert.Contains(t, err.Error(), "task1", "错误信息应指出是哪个任务失败")
 	assert.Contains(t, err.Error(), "任务正在运行", "错误信息应带上原始原因")

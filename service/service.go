@@ -109,10 +109,13 @@ type Service struct {
 	executor    *executor.Executor
 	// runner 执行器的最小能力面:默认回退到 executor;队列/停机测试可注入
 	// 假实现(executor 是具体类型,无法直接 fake)。
-	runner          jobRunner
-	mirror          *MirrorService
-	history         *HistoryService
-	lastTriggerTime sync.Map
+	runner  jobRunner
+	mirror  *MirrorService
+	history *HistoryService
+	// triggerWindow webhook min_interval 触发窗:配 redis 时跨副本共享
+	// (SET NX EX),否则进程内(kv.LocalStore)。旧 lastTriggerTime sync.Map
+	// 是每副本独立的,N 副本下窗口被复制 N 份 ⇒ 实际触发频率 N 倍。
+	triggerWindow TriggerWindow
 	// rpoCacheMu/rpoCache RPO 报告的 bundle 列表短 TTL 缓存(TD-5):
 	// ListBundles 要全量 stat,10k bundle 时每请求 O(N)。缓存只存目录快照,
 	// 备份写入/清理后由 invalidateRPOCache 主动失效,TTL 兜底。
@@ -275,6 +278,14 @@ func NewService(cfg *Config, opts ...Option) (*Service, error) {
 	}
 	svc.guard = guard
 
+	// 触发窗与 guard 同源:配 redis 时共享同一客户端(SET NX EX 跨副本),
+	// 否则进程内。redis 已由 guard ping 过,这里不会再失败。
+	if rg, ok := guard.(*redisGuard); ok {
+		svc.triggerWindow = &redisTriggerWindow{client: rg.client}
+	} else {
+		svc.triggerWindow = newLocalTriggerWindow()
+	}
+
 	// 同步策略模板库：表存储（templates）；旧 data/templates.json 仅作历史迁移源。
 	svc.templates = &dbTemplateStore{repo: repositories.template}
 
@@ -420,11 +431,6 @@ func NewService(cfg *Config, opts ...Option) (*Service, error) {
 		svc.drillDispatchLoop()
 	})
 
-	svc.wg.Add(1)
-	async.GoSafe(func() {
-		defer svc.wg.Done()
-		svc.cleanupTriggerTimes()
-	})
 	svc.wg.Add(1)
 	async.GoSafe(func() {
 		defer svc.wg.Done()

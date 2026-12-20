@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"errors"
-	"sync"
 	"testing"
 	"time"
 
@@ -497,7 +496,7 @@ func TestWebhookService_ApplyRules(t *testing.T) {
 	}
 
 	// Apply rules
-	lastTriggerTime := &sync.Map{}
+	lastTriggerTime := newLocalTriggerWindow()
 	_ = svc.ApplyRules(ctx, "test-repo", event, lastTriggerTime, runTaskFn, nil)
 
 	// Verify task was executed
@@ -559,7 +558,7 @@ func TestWebhookService_ApplyRules_DisabledRule(t *testing.T) {
 	}
 
 	// Apply rules
-	lastTriggerTime := &sync.Map{}
+	lastTriggerTime := newLocalTriggerWindow()
 	_ = svc.ApplyRules(ctx, "test-repo", event, lastTriggerTime, runTaskFn, nil)
 
 	// Verify no tasks were executed
@@ -613,7 +612,7 @@ func TestWebhookService_ApplyRules_WrongEventType(t *testing.T) {
 	}
 
 	// Apply rules
-	lastTriggerTime := &sync.Map{}
+	lastTriggerTime := newLocalTriggerWindow()
 	_ = svc.ApplyRules(ctx, "test-repo", event, lastTriggerTime, runTaskFn, nil)
 
 	// Verify no tasks were executed
@@ -667,7 +666,7 @@ func TestWebhookService_ApplyRules_WrongBranch(t *testing.T) {
 	}
 
 	// Apply rules
-	lastTriggerTime := &sync.Map{}
+	lastTriggerTime := newLocalTriggerWindow()
 	_ = svc.ApplyRules(ctx, "test-repo", event, lastTriggerTime, runTaskFn, nil)
 
 	// Verify no tasks were executed
@@ -710,7 +709,7 @@ func TestWebhookService_ApplyRules_MinIntervalFailureDoesNotConsumeWindow(t *tes
 		calls++
 		return errors.New("queue down")
 	}
-	lastTriggerTime := &sync.Map{}
+	lastTriggerTime := newLocalTriggerWindow()
 	// 第一次:入队失败
 	_ = svc.ApplyRules(ctx, "test-repo", newEvent("evt-fail"), lastTriggerTime, fail, nil)
 	require.Equal(t, 1, calls)
@@ -722,21 +721,9 @@ func TestWebhookService_ApplyRules_MinIntervalFailureDoesNotConsumeWindow(t *tes
 	}
 	require.NoError(t, svc.ApplyRules(ctx, "test-repo", newEvent("evt-ok"), lastTriggerTime, ok, nil))
 	require.Equal(t, 2, calls, "受理失败不占 min_interval 窗口 ⇒ 同窗口内必须可重试")
-	require.Len(t, keysOfSyncMap(lastTriggerTime), 1, "成功后时间戳才落一次")
+	require.False(t, lastTriggerTime.TryAcquire(ctx, "test-repo:task1", time.Minute), "成功后窗口必须被占用")
 
 	// 第三次(同窗口内):成功已占窗口 ⇒ skip
 	_ = svc.ApplyRules(ctx, "test-repo", newEvent("evt-skip"), lastTriggerTime, ok, nil)
 	require.Equal(t, 2, calls, "成功后窗口内后续触发应被 skip")
-}
-
-// keysOfSyncMap 收集 sync.Map 的 key(测试辅助)。
-func keysOfSyncMap(m *sync.Map) []string {
-	var out []string
-	m.Range(func(k, _ interface{}) bool {
-		if s, ok := k.(string); ok {
-			out = append(out, s)
-		}
-		return true
-	})
-	return out
 }

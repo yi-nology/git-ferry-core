@@ -156,26 +156,6 @@ func (s *Service) cleanupAuxTables(ctx context.Context, maxAge time.Duration) {
 	}
 }
 
-// cleanupTriggerTimes 周期清理过期的触发时间缓存。
-// 用 oekit concurrency/loop:自带 panic 隔离(单轮失败只记日志,不中断循环)
-// 与 ctx 取消退出(随 bgCancel 收敛),不再自维护 ticker + stop channel。
-func (s *Service) cleanupTriggerTimes() {
-	const interval = 10 * time.Minute
-	loop.Run(s.bgCtx, loop.Config{
-		Interval:   interval,
-		FirstDelay: interval, // 原实现是「先等一个 ticker 再干活」,不立即首跑
-		Name:       "cleanup-trigger-times",
-	}, func(context.Context) {
-		now := time.Now()
-		s.lastTriggerTime.Range(func(key, value interface{}) bool {
-			if t, ok := value.(time.Time); ok && now.Sub(t) > 1*time.Hour {
-				s.lastTriggerTime.Delete(key)
-			}
-			return true
-		})
-	}).Wait()
-}
-
 // historyRetention 执行历史的保留期(0 = 不清理)。
 //
 // 由 `sync.history_retention_days` 配置决定(天)。

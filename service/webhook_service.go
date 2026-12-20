@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/oekit/logx"
@@ -225,7 +224,10 @@ func (ws *WebhookService) FindEventByID(id uint) (*model.WebhookEvent, error) {
 // **返回聚合错误**:触发同步失败时必须让调用方知道 ——
 // 以前失败只进日志,事件照样被标成 processed ⇒ 事件列表里与成功事件无法区分,
 // 也没有任何可观测信号说"这次没同步",更没有可自动重试的对象。
-func (ws *WebhookService) ApplyRules(ctx context.Context, repoKey string, event *model.WebhookEvent, lastTriggerTime *sync.Map, runTaskFn func(ctx context.Context, taskKey, trigger string, webhookEventID *uint) error, webhookEventID *uint) error {
+//
+// minInterval 走 window(TriggerWindow):原子占窗,受理失败 Release 回滚;
+// 分布式部署下窗口跨副本共享(每副本独立窗口 = 触发频率 N 倍)。
+func (ws *WebhookService) ApplyRules(ctx context.Context, repoKey string, event *model.WebhookEvent, window TriggerWindow, runTaskFn func(ctx context.Context, taskKey, trigger string, webhookEventID *uint) error, webhookEventID *uint) error {
 	rules, err := ws.ruleRepository.FindByRepoKey(repoKey)
 	if err != nil {
 		logx.Error("find rules failed", "repoKey", repoKey, "error", err)
@@ -265,25 +267,26 @@ func (ws *WebhookService) ApplyRules(ctx context.Context, repoKey string, event 
 				if taskKey == "" {
 					continue
 				}
+				var acquired bool
 				if rule.MinInterval > 0 {
 					key := fmt.Sprintf("%s:%s", rule.RepoKey, taskKey)
-					if lastTime, ok := lastTriggerTime.Load(key); ok {
-						if t, ok := lastTime.(time.Time); ok && time.Since(t) < time.Duration(rule.MinInterval)*time.Second {
-							logx.Warn("skipping due to min interval", "taskKey", taskKey, "minInterval", rule.MinInterval)
-							continue
-						}
+					if !window.TryAcquire(ctx, key, time.Duration(rule.MinInterval)*time.Second) {
+						logx.Warn("skipping due to min interval", "taskKey", taskKey, "minInterval", rule.MinInterval)
+						continue
 					}
+					acquired = true
 				}
 				if err := runTaskFn(ctx, taskKey, model.TriggerWebhook, webhookEventID); err != nil {
 					logx.Error("run task failed", "taskKey", taskKey, "error", err)
+					// 触发受理失败回滚窗口:入队失败(DB 抖动/队列未接线)不占
+					// 窗口,同窗口内的下一次 webhook 仍可立即重试。
+					if acquired {
+						window.Release(ctx, fmt.Sprintf("%s:%s", rule.RepoKey, taskKey))
+					}
 					failures = append(failures, fmt.Sprintf("触发任务 %s 失败:%v", taskKey, err))
 					continue
 				}
-				// 触发受理成功才记 min_interval 时间戳:入队失败(DB 抖动/队列
-				// 未接线)不占窗口,同窗口内的下一次 webhook 仍可立即重试。
-				if rule.MinInterval > 0 {
-					lastTriggerTime.Store(fmt.Sprintf("%s:%s", rule.RepoKey, taskKey), time.Now())
-				}
+				// 受理成功:窗口保持(TTL 到 MinInterval 自动放行),无需再记。
 			}
 		}
 	}
