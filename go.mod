@@ -12,7 +12,7 @@ require (
 	github.com/oekit/logx v0.15.1
 	github.com/oekit/metrics v0.4.4
 	github.com/oekit/pkg v0.85.0
-	github.com/oekit/redisx v0.23.0
+	github.com/oekit/redisx v0.24.0
 	github.com/oekit/tracing/gormotel v0.1.1
 	github.com/oekit/tracing/redisotel v0.1.1
 	github.com/prometheus/client_golang v1.25.0
