@@ -20,7 +20,7 @@ require (
 	github.com/redis/go-redis/v9 v9.24.1
 	github.com/sergi/go-diff v1.4.5
 	github.com/stretchr/testify v1.12.1
-	github.com/yi-nology/go-git-platform v1.17.0
+	github.com/yi-nology/go-git-platform v1.18.0
 	golang.org/x/crypto v0.62.0
 	golang.org/x/mod v0.44.0
 	golang.org/x/tools v0.54.0
