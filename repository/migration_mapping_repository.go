@@ -50,6 +50,7 @@ func (d *MigrationMappingRepository) Save(m *model.MigrationMapping) error {
 	return d.db.Clauses(clause.OnConflict{
 		Columns: []clause.Column{{Name: "source_platform"}, {Name: "source_repo"}, {Name: "object_type"}, {Name: "source_number"}},
 		DoUpdates: clause.Assignments(map[string]any{
+			"campaign_id":         m.CampaignID,
 			"target_platform":     m.TargetPlatform,
 			"target_repo":         m.TargetRepo,
 			"target_number":       m.TargetNumber,
@@ -96,6 +97,13 @@ func (d *MigrationMappingRepository) ListUnclosed(sourcePlatform, sourceRepo, ob
 	}
 	var ms []model.MigrationMapping
 	err := q.Find(&ms).Error
+	return ms, err
+}
+
+// ListByCampaign 列出活动内全部对象映射(M2 回扫/门禁用)。
+func (d *MigrationMappingRepository) ListByCampaign(ctx context.Context, campaignID uint) ([]model.MigrationMapping, error) {
+	var ms []model.MigrationMapping
+	err := d.db.WithContext(ctx).Where("campaign_id = ?", campaignID).Find(&ms).Error
 	return ms, err
 }
 

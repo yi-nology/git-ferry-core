@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"context"
 	"path/filepath"
 	"testing"
 
@@ -65,4 +66,27 @@ func TestMigrationMapping_IdentityIsSourceNumberNotTitle(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, unclosed, 1)
 	assert.Equal(t, "2", unclosed[0].SourceNumber)
+}
+
+// TestMigrationMapping_CampaignIDPersists 活动归属必须随映射落库(M2 回扫按活动取映射)。
+func TestMigrationMapping_CampaignIDPersists(t *testing.T) {
+	d := setupMigrationMappingDB(t)
+	m := &model.MigrationMapping{
+		CampaignID: 9, SourcePlatform: "gitlab", SourceRepo: "src/app",
+		ObjectType: model.MigrationObjectIssue, SourceNumber: "1", Status: model.MigrationMappingPending,
+	}
+	_, err := d.CreatePending(m)
+	require.NoError(t, err)
+	m.CampaignID = 9
+	m.TargetNumber = "1"
+	m.Status = model.MigrationMappingMigrated
+	require.NoError(t, d.Save(m))
+
+	got, err := d.Find("gitlab", "src/app", model.MigrationObjectIssue, "1")
+	require.NoError(t, err)
+	require.EqualValues(t, 9, got.CampaignID)
+
+	rows, err := d.ListByCampaign(context.Background(), 9)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
 }
