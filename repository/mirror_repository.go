@@ -149,11 +149,18 @@ func (d *MirrorRunRepository) MarkStuckFailed(olderThan time.Duration, reason st
 	if len(stale) == 0 {
 		return 0, nil
 	}
-	res := d.db.Model(&model.MirrorRun{}).Where("id IN ?", stale).Updates(map[string]any{
-		"status":      model.MirrorRunFailed,
-		"error":       reason,
-		"finished_at": time.Now(),
-	})
+	// 终态守卫(P3,2026-12-21 core 深扫):Pluck 与 UPDATE 之间该 run 可能
+	// 已正常完成 —— 盲按 id 写会把 success 覆盖成 failed(history 变体还会
+	// 打断审计链哈希)。status 谓词与 webhook 的单语句版同口径,0 行命中
+	// 属正常竞态。
+	res := d.db.Model(&model.MirrorRun{}).
+		Where("id IN ? AND status IN ?", stale,
+			[]string{model.MirrorRunPending, model.MirrorRunRunning}).
+		Updates(map[string]any{
+			"status":      model.MirrorRunFailed,
+			"error":       reason,
+			"finished_at": time.Now(),
+		})
 	return res.RowsAffected, res.Error
 }
 

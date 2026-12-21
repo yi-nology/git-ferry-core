@@ -57,13 +57,35 @@ type AuditChainResult struct {
 }
 
 // VerifyAuditChain 全量校验审计哈希链完整性。
+//
+// 三段判定(P2,2026-12-21 core 深扫;链尾锚 migration v25):
+//
+//	(a) 剩余首行 PrevHash 非空 ⇒ 链头已被保留期裁剪(正常运维,不是篡改):
+//	    从该行自己的 PrevHash 起步继续校验剩余链的内部连续性,OK+说明;
+//	(b) 剩余链逐行 prev==前行 hash 且 entry_hash 完整(篡改检测不变);
+//	(c) 空表但锚存在 ⇒ broken(记录被清空,证据丢失——与 history 通道
+//	    「记录删光仍报 broken」同口径);无锚且空表 = 从未记录,OK。
 func (s *OperationLogService) VerifyAuditChain() (*AuditChainResult, error) {
 	logs, err := s.opLogRepository.ListAscending()
 	if err != nil {
 		return nil, err
 	}
+	anchor, err := s.opLogRepository.ChainAnchor()
+	if err != nil {
+		return nil, err
+	}
 	res := &AuditChainResult{OK: true}
-	prev := ""
+	if len(logs) == 0 {
+		if anchor != "" {
+			res.OK = false
+			res.Message = "audit records deleted (chain anchor remains)"
+			return res, nil
+		}
+		res.Message = "no audit records"
+		return res, nil
+	}
+	prev := logs[0].PrevHash
+	headTrimmed := prev != ""
 	for _, e := range logs {
 		if e.PrevHash != prev {
 			res.OK = false
@@ -81,7 +103,17 @@ func (s *OperationLogService) VerifyAuditChain() (*AuditChainResult, error) {
 		prev = e.EntryHash
 		res.Checked++
 	}
-	res.Message = "audit chain intact"
+	if anchor != "" && logs[len(logs)-1].EntryHash != anchor {
+		res.OK = false
+		res.BrokenAt = logs[len(logs)-1].ID
+		res.Message = "tail does not match anchor (truncated?)"
+		return res, nil
+	}
+	if headTrimmed {
+		res.Message = "audit chain intact (head trimmed by retention)"
+	} else {
+		res.Message = "audit chain intact"
+	}
 	return res, nil
 }
 

@@ -52,7 +52,13 @@ func (d *OperationLogRepository) CreateChained(ctx context.Context, entry *model
 			entry.PrevHash = last.EntryHash
 		}
 		entry.EntryHash = model.ComputeEntryHash(entry.PrevHash, entry)
-		return tx.Create(entry).Error
+		if err := tx.Create(entry).Error; err != nil {
+			return err
+		}
+		// 链尾锚同事务更新(P2):保留期清理删链头/删光行后,
+		// VerifyAuditChain 凭锚区分「裁剪」与「截断篡改」。
+		return tx.Where("id = 1").Assign(model.AuditChainMeta{ID: 1, AnchorHash: entry.EntryHash, UpdatedAt: time.Now()}).
+			FirstOrCreate(&model.AuditChainMeta{ID: 1}).Error
 	})
 }
 
@@ -237,4 +243,17 @@ func (d *OperationLogRepository) CleanupOlderThan(ctx context.Context, cutoff ti
 		total += res.RowsAffected
 	}
 	return total, nil
+}
+
+// ChainAnchor 返回链尾锚(无锚返回 "")。
+func (d *OperationLogRepository) ChainAnchor() (string, error) {
+	var meta model.AuditChainMeta
+	err := d.db.Where("id = 1").First(&meta).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return "", nil
+		}
+		return "", err
+	}
+	return meta.AnchorHash, nil
 }

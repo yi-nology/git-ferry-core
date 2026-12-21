@@ -16,7 +16,7 @@ func setupOpLogSvc(t *testing.T) (*OperationLogService, *gorm.DB) {
 	t.Helper()
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.OperationLog{}))
+	require.NoError(t, db.AutoMigrate(&model.OperationLog{}, &model.AuditChainMeta{}))
 	return NewOperationLogService(repository.NewOperationLogRepository(db)), db
 }
 
@@ -75,4 +75,43 @@ func TestComputeEntryHashStable(t *testing.T) {
 	assert.Equal(t, h1, h2)
 	h3 := model.ComputeEntryHash("other", e)
 	assert.NotEqual(t, h1, h3)
+}
+
+// TestAuditChain_RetentionPruneHead P2 回归(2026-12-21 core 深扫):保留期
+// 清理物理删链头后,链校验必须按「链头裁剪」降级为 OK+说明(旧行为:
+// 永久误报 prev_hash mismatch);剩余链的内部连续性仍要校验;锚存在时
+// 删光全部行必须报 broken(证据丢失),而不是 OK+Checked=0。
+func TestAuditChain_RetentionPruneHead(t *testing.T) {
+	svc, db := setupOpLogSvc(t)
+
+	var lastID uint
+	for i := 0; i < 3; i++ {
+		e := &model.OperationLog{Action: "create", ResourceType: "repo", ResourceKey: "r", Actor: "a"}
+		require.NoError(t, svc.Record(t.Context(), e))
+		lastID = e.ID
+	}
+	// 保留期裁剪:删掉前两条(链头)
+	require.NoError(t, db.Where("id < ?", lastID).Delete(&model.OperationLog{}).Error)
+	res, err := svc.VerifyAuditChain()
+	require.NoError(t, err)
+	assert.True(t, res.OK, "链头被保留期裁剪不是篡改: %s", res.Message)
+	assert.Contains(t, res.Message, "head trimmed", "必须给出裁剪说明")
+	assert.Equal(t, 1, res.Checked, "剩余 1 行仍要校验")
+
+	// 中间行篡改仍能检出(裁剪不放松剩余链)
+	mid := &model.OperationLog{}
+	require.NoError(t, db.Where("id = ?", lastID).First(mid).Error)
+	require.NoError(t, db.Model(&model.OperationLog{}).Where("id = ?", mid.ID).
+		Update("resource", "hacked").Error)
+	res, err = svc.VerifyAuditChain()
+	require.NoError(t, err)
+	assert.False(t, res.OK, "剩余链内部的篡改必须检出")
+
+	// 重建干净链后删光全部行:锚仍在 ⇒ broken(证据丢失可检出)
+	require.NoError(t, svc.Record(t.Context(), &model.OperationLog{Action: "create", ResourceType: "repo", ResourceKey: "r2", Actor: "a"}))
+	require.NoError(t, db.Where("1 = 1").Delete(&model.OperationLog{}).Error)
+	res, err = svc.VerifyAuditChain()
+	require.NoError(t, err)
+	assert.False(t, res.OK, "记录删光但锚仍在 ⇒ 必须报 broken")
+	assert.Contains(t, res.Message, "deleted")
 }

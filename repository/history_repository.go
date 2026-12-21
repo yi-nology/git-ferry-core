@@ -196,11 +196,16 @@ func (d *HistoryRunRepository) MarkStuckFailed(olderThan time.Duration, reason s
 	if len(stale) == 0 {
 		return 0, nil
 	}
-	res := d.db.Model(&model.HistoryRun{}).Where("id IN ?", stale).Updates(map[string]any{
-		"status":      model.HistoryRunFailed,
-		"error":       reason,
-		"finished_at": time.Now(),
-	})
+	// 终态守卫(P3):同 mirror —— Pluck 与 UPDATE 之间的正常完成不得被
+	// 覆写成 failed(覆盖会连带打断 history 审计链的 entry_hash)。
+	res := d.db.Model(&model.HistoryRun{}).
+		Where("id IN ? AND status IN ?", stale,
+			[]string{model.HistoryRunPending, model.HistoryRunRunning}).
+		Updates(map[string]any{
+			"status":      model.HistoryRunFailed,
+			"error":       reason,
+			"finished_at": time.Now(),
+		})
 	return res.RowsAffected, res.Error
 }
 

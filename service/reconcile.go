@@ -271,7 +271,12 @@ func (s *Service) TriggerReconcileOnce(taskKey string) {
 	if s.reconciles == nil {
 		return // 对账存储未接线(裸构造/测试路径):静默跳过
 	}
+	// 纳入 wg(P3,2026-12-21 core 深扫):内部 recordReconcile 要落库,
+	// 优雅停机序列是 wg.Wait → 关 DB —— 未跟踪的 goroutine 可在 DB 关闭后
+	// 继续写(sql: database is closed),与停机幂等声明不符。
+	s.wg.Add(1)
 	async.GoSafe(func() {
+		defer s.wg.Done()
 		ctx, cancel := context.WithTimeout(s.bgCtx, reconcileOnceTimeout)
 		defer cancel()
 		res, err := s.ReconcileTask(ctx, taskKey)

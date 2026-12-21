@@ -313,6 +313,14 @@ var migrations = []Migration{
 		Apply: func(tx *gorm.DB) error {
 			return tx.AutoMigrate(&LoginThrottle{})
 		}},
+	// v27 (2026-12-21, P2):audit_chain_meta —— 审计链尾锚(单行)。
+	// 保留期清理物理删链头后 VerifyAuditChain 从 prev="" 起步必报
+	// prev_hash mismatch;删光全部行反而显示 OK。锚让「截断」可检出
+	// (与 history 通道 last_entry_hash / 演练链 .anchor 同一设计)。
+	{Version: 26, Name: "create audit_chain_meta (audit chain tail anchor)",
+		Apply: func(tx *gorm.DB) error {
+			return tx.AutoMigrate(&AuditChainMeta{})
+		}},
 	// v24 (2026-12-06, TD-9):execution_attempts.task_key —— 尝试历史冗余任务
 	// key。作业本体 7 天清理、尝试历史保留 30 天;没有该列时作业删除后无法
 	// 按任务聚合(毒丸路径 run_id 为空,连 run 反查都没有)。存量行按
