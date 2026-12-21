@@ -1,0 +1,226 @@
+package service
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"github.com/oekit/pkg/errors"
+	"github.com/oekit/pkg/ptrx"
+	"github.com/oekit/pkg/stringx"
+
+	"github.com/yi-nology/git-ferry-core/migration"
+	"github.com/yi-nology/git-ferry-core/model"
+)
+
+// prepareWebhookEvents 迁移源仓订阅的 webhook 事件(与 GitLab adapter 的事件名一致)。
+var prepareWebhookEvents = []string{"push", "tag_push", "issues", "merge_requests", "note"}
+
+// PrepareMigration 执行 prepare 阶段:预检 + 目标仓准备 + Git 种子 + webhook/规则接线。
+// 可重入:已完成(dual_write)的仓库对跳过;失败项记录在报告,活动保持 prepare。
+func (s *Service) PrepareMigration(ctx context.Context, campaignID uint) (*migration.PrepareReport, error) {
+	c, err := s.GetMigrationCampaign(ctx, campaignID)
+	if err != nil {
+		return nil, err
+	}
+	if c.Phase != model.MigrationPhasePrepare {
+		return nil, fmt.Errorf("prepare requires campaign phase=prepare (got %s)", c.Phase)
+	}
+	policy, err := model.ParseMigrationPolicy(c.Policy)
+	if err != nil {
+		return nil, err
+	}
+	if len(policy.MetadataTypes) != 0 {
+		return nil, ErrMigrationMetadataUnsupported
+	}
+	if strings.TrimSpace(policy.CallbackURL) == "" {
+		return nil, errors.New("policy.callback_url is required for source webhook")
+	}
+	srcPlat, err := s.GetPlatformByID(ctx, c.SourcePlatformID)
+	if err != nil {
+		return nil, errors.Wrap(err, "load source platform")
+	}
+	tgtPlat, err := s.GetPlatformByID(ctx, c.TargetPlatformID)
+	if err != nil {
+		return nil, errors.Wrap(err, "load target platform")
+	}
+	repos, err := s.migrationRepos.ListByCampaign(ctx, campaignID)
+	if err != nil {
+		return nil, err
+	}
+	if len(repos) == 0 {
+		return nil, errors.New("campaign has no repos; add one first")
+	}
+
+	report := &migration.PrepareReport{CampaignID: c.ID, Passed: true}
+	for _, mr := range repos {
+		rr := migration.PrepareRepoReport{RepoID: mr.ID, SourceRepoKey: mr.SourceRepoKey, TargetRepoKey: mr.TargetRepoKey}
+		if mr.State == model.MigrationPhaseDualWrite {
+			rr.Seeded = true
+			rr.SeedTaskKey = mr.SyncTaskKey
+			report.Repos = append(report.Repos, rr)
+			continue
+		}
+		if err := s.prepareRepo(ctx, c, policy, mr, srcPlat, tgtPlat); err != nil {
+			rr.Error = err.Error()
+			report.Passed = false
+			_ = s.migrationRepos.UpdateFields(ctx, mr.ID, map[string]any{
+				"state": model.MigrationPhaseFailed, "last_error": err.Error(),
+			})
+			report.Repos = append(report.Repos, rr)
+			continue
+		}
+		rr.Seeded = true
+		rr.TargetRepoKey = mr.TargetRepoKey
+		rr.SeedTaskKey = mr.SyncTaskKey
+		report.Repos = append(report.Repos, rr)
+	}
+	if report.Passed {
+		if err := s.setCampaignPhase(ctx, c, model.MigrationPhaseDualWrite); err != nil {
+			return report, err
+		}
+	}
+	return report, nil
+}
+
+func (s *Service) prepareRepo(ctx context.Context, c *model.MigrationCampaign, policy model.MigrationPolicy, mr *model.MigrationRepo, srcPlat, tgtPlat *model.Platform) error {
+	run, err := s.startMigrationRun(ctx, c.ID, mr.ID, model.MigrationRunKindPreflight, "prepare", "")
+	if err != nil {
+		return err
+	}
+	if err := s.prepareRepoSteps(ctx, c, policy, mr, srcPlat, tgtPlat); err != nil {
+		s.finishMigrationRun(ctx, run, model.MigrationRunStatusFailed, "", err)
+		return err
+	}
+	s.finishMigrationRun(ctx, run, model.MigrationRunStatusSuccess, "prepared", nil)
+	return nil
+}
+
+func (s *Service) prepareRepoSteps(ctx context.Context, c *model.MigrationCampaign, policy model.MigrationPolicy, mr *model.MigrationRepo, srcPlat, tgtPlat *model.Platform) error {
+	// 1) 源仓预检:存在、未归档、属于源平台。
+	srcRepo, err := s.GetRepo(ctx, mr.SourceRepoKey)
+	if err != nil {
+		return errors.Wrap(err, "load source repo")
+	}
+	if srcRepo.PlatformID != srcPlat.ID {
+		return errors.New("source repo does not belong to campaign source platform")
+	}
+	srcRemote, err := s.migPlatform.CheckRepo(ctx, srcPlat, srcRepo.PlatformOwner, srcRepo.PlatformRepo)
+	if err != nil {
+		return errors.Wrap(err, "source repo preflight failed")
+	}
+	if srcRemote.Archived {
+		return errors.New("source repo is archived")
+	}
+
+	// 2) 目标仓:已绑定则校验空仓;未绑定则创建平台仓 + 本地 Repo 记录。
+	if mr.TargetRepoKey == "" {
+		created, cerr := s.migPlatform.CreateRepo(ctx, tgtPlat, mr.TargetOwner, mr.TargetName)
+		if cerr != nil {
+			return errors.Wrap(cerr, "create target repo on platform")
+		}
+		local, lerr := s.CreateRepo(ctx, &model.CreateRepoRequest{
+			ProjectID: c.ProjectID, Name: mr.TargetName,
+			RemoteURL: created.CloneURL, PlatformID: tgtPlat.ID,
+		})
+		if lerr != nil {
+			return errors.Wrap(lerr, "create target repo record")
+		}
+		mr.TargetRepoKey = local.Key
+		if err := s.migrationRepos.UpdateFields(ctx, mr.ID, map[string]any{
+			"target_repo_key": mr.TargetRepoKey, "target_owner": mr.TargetOwner, "target_name": mr.TargetName,
+		}); err != nil {
+			return err
+		}
+	}
+	tgtRepo, err := s.GetRepo(ctx, mr.TargetRepoKey)
+	if err != nil {
+		return errors.Wrap(err, "load target repo")
+	}
+	branches, err := s.migPlatform.ListBranches(ctx, tgtPlat, tgtRepo.PlatformOwner, tgtRepo.PlatformRepo)
+	if err != nil {
+		return errors.Wrap(err, "list target branches")
+	}
+	if len(branches) > 0 {
+		return fmt.Errorf("target repository %s/%s is not empty (%d branches)", tgtRepo.PlatformOwner, tgtRepo.PlatformRepo, len(branches))
+	}
+
+	// 3) 托管 Git 同步任务(幂等:按确定性 key 复用/创建)。
+	taskKey := fmt.Sprintf("mig-%d-%d", c.ID, mr.ID)
+	task, err := s.GetTask(ctx, taskKey)
+	if err != nil {
+		if !errors.Is(err, ErrTaskNotFound) {
+			return err
+		}
+		task, err = s.CreateTask(ctx, &model.CreateTaskRequest{
+			ProjectID: c.ProjectID, Key: taskKey,
+			Name:          "migration:" + c.Key + ":" + mr.SourceRepoKey,
+			SourceRepoKey: mr.SourceRepoKey, SourceBranch: "*",
+			TargetRepoKey: tgtRepo.Key, TargetBranch: "*",
+			SyncMode: "all", Cron: "*/10 * * * *",
+			GitTags: true, GitForce: true, Submodules: true, GitPushPrune: true,
+			ForcePushPolicy: policy.ForcePushPolicy,
+		})
+		if err != nil {
+			return errors.Wrap(err, "create migration sync task")
+		}
+	}
+	mr.SyncTaskKey = task.Key
+
+	// 4) 源仓 webhook + 触发规则(先接线再跑种子,避免种子期间漏事件)。
+	if mr.SourceWebhookID == 0 {
+		secret := stringx.UUIDv4()
+		wh, werr := s.migPlatform.CreateWebhook(ctx, srcPlat, srcRepo.PlatformOwner, srcRepo.PlatformRepo,
+			policy.CallbackURL, secret, prepareWebhookEvents)
+		if werr != nil {
+			return errors.Wrap(werr, "create source webhook")
+		}
+		if serr := s.repos.SetWebhookSecret(mr.SourceRepoKey, secret); serr != nil {
+			return errors.Wrap(serr, "persist source webhook secret")
+		}
+		mr.SourceWebhookID = wh.ID
+	}
+	ruleName := "migration:" + c.Key
+	rules, rerr := s.ListRules(ctx, mr.SourceRepoKey)
+	if rerr != nil {
+		return errors.Wrap(rerr, "list existing webhook rules")
+	}
+	hasRule := false
+	for _, r := range rules {
+		if r.Name == ruleName {
+			hasRule = true
+			break
+		}
+	}
+	if !hasRule {
+		if _, cerr := s.CreateRule(ctx, &model.CreateRuleRequest{
+			ProjectID: c.ProjectID, Name: ruleName, RepoKey: mr.SourceRepoKey,
+			EventType: "push,branch.*,tag.*", Action: "sync",
+			TaskKeys: []string{taskKey}, MinInterval: ptrx.Of(0), Enabled: ptrx.Of(true),
+		}); cerr != nil {
+			return errors.Wrap(cerr, "create migration webhook rule")
+		}
+	}
+
+	// 5) Git 种子全量同步(在 phase 切换前完成;失败保持 prepare 可重试)。
+	seedRun, err := s.startMigrationRun(ctx, c.ID, mr.ID, model.MigrationRunKindSeedGit, "prepare", "task="+taskKey)
+	if err != nil {
+		return err
+	}
+	if err := s.migGit.RunAndWait(ctx, taskKey); err != nil {
+		s.finishMigrationRun(ctx, seedRun, model.MigrationRunStatusFailed, "", err)
+		return errors.Wrap(err, "seed git sync")
+	}
+	s.finishMigrationRun(ctx, seedRun, model.MigrationRunStatusSuccess, "seeded", nil)
+
+	// 6) 持久化仓库对状态并进入 dual_write。
+	if err := s.migrationRepos.UpdateFields(ctx, mr.ID, map[string]any{
+		"state": model.MigrationPhaseDualWrite, "sync_task_key": mr.SyncTaskKey,
+		"source_webhook_id": mr.SourceWebhookID, "seed_strategy_used": policy.SeedStrategy,
+		"last_error": "",
+	}); err != nil {
+		return err
+	}
+	mr.State = model.MigrationPhaseDualWrite
+	return nil
+}

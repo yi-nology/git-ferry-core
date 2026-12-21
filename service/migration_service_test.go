@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/yi-nology/git-ferry-core/model"
+	sdkmodel "github.com/yi-nology/go-git-platform/model"
 )
 
 func seedMigrationPlatforms(t *testing.T, svc *Service) (*model.Platform, *model.Platform, *model.Repo) {
@@ -269,4 +270,113 @@ func TestWaitTaskRunSuccess_Success(t *testing.T) {
 	start := time.Now()
 	require.NoError(t, svc.waitTaskRunSuccess(ctx, taskKey, time.Now().Add(-time.Minute)))
 	require.Less(t, time.Since(start), time.Second)
+}
+
+func createMigrationCampaignWithRepo(t *testing.T, svc *Service, srcID, tgtID uint) *model.MigrationCampaign {
+	t.Helper()
+	ctx := context.Background()
+	c, err := svc.CreateMigrationCampaign(ctx, &model.CreateMigrationCampaignRequest{
+		ProjectID: 1, Name: "m1", SourcePlatformID: srcID, TargetPlatformID: tgtID,
+		CallbackURL: "https://ferry.example/api/webhook/receive/src/app",
+	})
+	require.NoError(t, err)
+	_, err = svc.AddMigrationRepo(ctx, c.ID, &model.AddMigrationRepoRequest{
+		SourceRepoKey: "src/app", TargetOwner: "dst-group", TargetName: "app",
+	})
+	require.NoError(t, err)
+	return c
+}
+
+func TestPrepareMigration_SeedsGitAndWiresWebhook(t *testing.T) {
+	svc, fp, fg := newMigrationTestService(t)
+	ctx := context.Background()
+	src, tgt, _ := seedMigrationPlatforms(t, svc)
+	fp.repoByPath["src-group/app"] = &sdkmodel.PlatformRepo{
+		Owner: "src-group", Name: "app", CloneURL: "https://old.gitlab.example/src-group/app.git", DefaultBranch: "main",
+	}
+	fp.created = &sdkmodel.PlatformRepo{
+		Owner: "dst-group", Name: "app", CloneURL: "https://new.gitlab.example/dst-group/app.git", DefaultBranch: "main",
+	}
+	fp.branchesByPath["dst-group/app"] = nil
+	c := createMigrationCampaignWithRepo(t, svc, src.ID, tgt.ID)
+
+	rep, err := svc.PrepareMigration(ctx, c.ID)
+	require.NoError(t, err)
+	require.True(t, rep.Passed, "report: %+v", rep)
+
+	got, err := svc.GetMigrationCampaign(ctx, c.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.MigrationPhaseDualWrite, got.Phase)
+
+	mrs, err := svc.migrationRepos.ListByCampaign(ctx, c.ID)
+	require.NoError(t, err)
+	require.Len(t, mrs, 1)
+	mr := mrs[0]
+	require.Equal(t, model.MigrationPhaseDualWrite, mr.State)
+	require.NotEmpty(t, mr.SyncTaskKey)
+	require.NotEmpty(t, mr.TargetRepoKey)
+	require.EqualValues(t, 77, mr.SourceWebhookID)
+	require.Equal(t, []string{mr.SyncTaskKey}, fg.ran)
+
+	task, err := svc.GetTask(ctx, mr.SyncTaskKey)
+	require.NoError(t, err)
+	require.Equal(t, "*", task.SourceBranch)
+	require.Equal(t, "all", task.SyncMode)
+	require.True(t, task.GitTags)
+	require.True(t, task.GitPushPrune)
+	require.True(t, task.Submodules)
+	require.True(t, task.GitForce)
+	require.Equal(t, "allow", task.ForcePushPolicy)
+	require.Equal(t, "*/10 * * * *", task.Cron)
+
+	rules, err := svc.ListRules(ctx, "src/app")
+	require.NoError(t, err)
+	require.Len(t, rules, 1)
+	require.Equal(t, "push,branch.*,tag.*", rules[0].EventType)
+	require.Equal(t, []string{mr.SyncTaskKey}, rules[0].GetTaskKeys())
+
+	// 目标 Repo 记录已建
+	tgtRepo, err := svc.GetRepo(ctx, mr.TargetRepoKey)
+	require.NoError(t, err)
+	require.Equal(t, tgt.ID, tgtRepo.PlatformID)
+	require.Equal(t, "dst-group", tgtRepo.PlatformOwner)
+
+	// prepare 可重入(已完成仓库对直接跳过,不再重复建任务/规则)
+	rep2, err := svc.PrepareMigration(ctx, c.ID)
+	require.Error(t, err, "prepare after dual_write must be rejected by phase guard")
+	require.Nil(t, rep2)
+}
+
+func TestPrepareMigration_RejectsMetadataTypesInM1(t *testing.T) {
+	svc, fp, _ := newMigrationTestService(t)
+	ctx := context.Background()
+	src, tgt, _ := seedMigrationPlatforms(t, svc)
+	fp.repoByPath["src-group/app"] = &sdkmodel.PlatformRepo{Owner: "src-group", Name: "app", DefaultBranch: "main"}
+	c, err := svc.CreateMigrationCampaign(ctx, &model.CreateMigrationCampaignRequest{
+		ProjectID: 1, Name: "m1", SourcePlatformID: src.ID, TargetPlatformID: tgt.ID,
+		MetadataTypes: []string{"issue"}, CallbackURL: "https://ferry.example/hook",
+	})
+	require.NoError(t, err)
+	_, err = svc.AddMigrationRepo(ctx, c.ID, &model.AddMigrationRepoRequest{SourceRepoKey: "src/app", TargetOwner: "dst-group", TargetName: "app"})
+	require.NoError(t, err)
+
+	_, err = svc.PrepareMigration(ctx, c.ID)
+	require.ErrorIs(t, err, ErrMigrationMetadataUnsupported)
+}
+
+func TestPrepareMigration_RejectsNonEmptyTarget(t *testing.T) {
+	svc, fp, _ := newMigrationTestService(t)
+	ctx := context.Background()
+	src, tgt, _ := seedMigrationPlatforms(t, svc)
+	fp.repoByPath["src-group/app"] = &sdkmodel.PlatformRepo{Owner: "src-group", Name: "app", DefaultBranch: "main"}
+	fp.created = &sdkmodel.PlatformRepo{Owner: "dst-group", Name: "app", CloneURL: "https://new.gitlab.example/dst-group/app.git"}
+	fp.branchesByPath["dst-group/app"] = []*sdkmodel.PlatformBranch{{Name: "main"}}
+	c := createMigrationCampaignWithRepo(t, svc, src.ID, tgt.ID)
+
+	rep, err := svc.PrepareMigration(ctx, c.ID)
+	require.NoError(t, err)
+	require.False(t, rep.Passed)
+	require.Contains(t, rep.Repos[0].Error, "not empty")
+	got, _ := svc.GetMigrationCampaign(ctx, c.ID)
+	require.Equal(t, model.MigrationPhasePrepare, got.Phase)
 }
