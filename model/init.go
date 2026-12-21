@@ -50,6 +50,7 @@ var allModels = []any{
 	&MigrationRepo{},
 	&MigrationRun{},
 	&MigrationEventJob{},
+	&MigrationWaiver{},
 	&ReconcileRecord{},
 	&RecoveryPoint{},
 	&ExecutionAttempt{},

@@ -4,8 +4,16 @@ import "time"
 
 // 迁移对象类型(见 MigrationMapping)。
 const (
-	MigrationObjectIssue = "issue"
-	MigrationObjectPR    = "pull_request"
+	MigrationObjectIssue           = "issue"
+	MigrationObjectPR              = "pull_request"
+	MigrationObjectIssueComment    = "issue_comment"
+	MigrationObjectCRComment       = "cr_comment"
+	MigrationObjectRelease         = "release"
+	MigrationObjectWikiPage        = "wiki_page"
+	MigrationObjectLabel           = "label"
+	MigrationObjectMilestone       = "milestone"
+	MigrationObjectProtectedBranch = "protected_branch"
+	MigrationObjectMember          = "member"
 )
 
 // 映射状态。

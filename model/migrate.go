@@ -355,6 +355,24 @@ var migrations = []Migration{
 			}
 			return migrateV25WidenMappingKeys(tx)
 		}},
+	// v27 (2026-12-21, M2):元数据双写 —— 豁免表 migration_waivers(唯一索引
+	// (repo_id, category, key))与 migration_repos.event_watermark(事件增量水位列,
+	// 存量表加列走显式 ALTER ADD,见 v8 注)。
+	{Version: 27, Name: "create migration_waivers and add migration_repos.event_watermark",
+		Apply: func(tx *gorm.DB) error {
+			if err := tx.AutoMigrate(&MigrationWaiver{}); err != nil {
+				return err
+			}
+			if !tx.Migrator().HasIndex(&MigrationWaiver{}, "uk_migration_waivers_key") {
+				if err := tx.Exec("CREATE UNIQUE INDEX uk_migration_waivers_key ON " +
+					TableMigrationWaivers + " (repo_id, category, `key`)").Error; err != nil {
+					return err
+				}
+			}
+			return addTableColumnsIfMissing(tx, TableMigrationRepos, &MigrationRepo{}, map[string]string{
+				"event_watermark": "integer NOT NULL DEFAULT 0",
+			})
+		}},
 }
 
 // hotPathIndex 一条热路径复合索引定义。

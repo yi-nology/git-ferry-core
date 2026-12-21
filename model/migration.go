@@ -115,6 +115,7 @@ type MigrationRepo struct {
 	SourceWebhookID   int64      `json:"source_webhook_id"`
 	SeedStrategyUsed  string     `json:"seed_strategy_used" gorm:"size:32"`
 	MetadataWatermark string     `json:"metadata_watermark" gorm:"type:text"`
+	EventWatermark    uint       `json:"event_watermark" gorm:"not null;default:0"`
 	Parity            string     `json:"parity" gorm:"type:text"`
 	ParityCheckedAt   *time.Time `json:"parity_checked_at"`
 	TargetWritable    bool       `json:"target_writable" gorm:"not null;default:false"`

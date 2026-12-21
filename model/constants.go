@@ -163,6 +163,7 @@ const (
 	TableMigrationRepos      = "migration_repos"
 	TableMigrationRuns       = "migration_runs"
 	TableMigrationEventJobs  = "migration_event_jobs"
+	TableMigrationWaivers    = "migration_waivers"
 )
 
 // Model default value constants

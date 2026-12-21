@@ -2,10 +2,12 @@ package repository
 
 import (
 	"context"
+	"time"
 
 	"github.com/oekit/pkg/contextx"
 	"github.com/yi-nology/git-ferry-core/model"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type MigrationCampaignRepository struct {
@@ -88,6 +90,26 @@ func (r *MigrationRepoRepository) ListByCampaign(ctx context.Context, campaignID
 	err := r.db.WithContext(ctx).Where("campaign_id = ?", campaignID).Order("id ASC").Find(&out).Error
 	return out, err
 }
+
+// ListActive 列出处于双写/校验/切换阶段的仓库对(M2 事件投递/回扫/门禁候选)。
+func (r *MigrationRepoRepository) ListActive(ctx context.Context) ([]*model.MigrationRepo, error) {
+	var out []*model.MigrationRepo
+	err := r.db.WithContext(contextx.OrBackground(ctx)).
+		Where("state IN ?", []string{
+			model.MigrationPhaseDualWrite, model.MigrationPhaseVerifying, model.MigrationPhaseCutover,
+		}).
+		Order("id ASC").Find(&out).Error
+	return out, err
+}
+
+// ListBySourceRepo 按源仓库键列出全部活动内的仓库对(跨活动查历史/冲突)。
+func (r *MigrationRepoRepository) ListBySourceRepo(ctx context.Context, sourceRepoKey string) ([]*model.MigrationRepo, error) {
+	var out []*model.MigrationRepo
+	err := r.db.WithContext(contextx.OrBackground(ctx)).
+		Where("source_repo_key = ?", sourceRepoKey).
+		Order("id ASC").Find(&out).Error
+	return out, err
+}
 func (r *MigrationRepoRepository) UpdateFields(ctx context.Context, id uint, fields map[string]any) error {
 	_, err := r.updateFields(ctx, id, fields)
 	return err
@@ -122,4 +144,193 @@ func (r *MigrationRunRepository) ListByCampaign(ctx context.Context, campaignID,
 		return nil, 0, err
 	}
 	return out, total, nil
+}
+
+// MigrationWaiverRepository 元数据豁免仓储(表 migration_waivers)。
+// 唯一键 (repo_id, category, key);Upsert 命中冲突时更新 reason/waived_by。
+type MigrationWaiverRepository struct {
+	base[model.MigrationWaiver, uint]
+}
+
+func NewMigrationWaiverRepository(db *gorm.DB) *MigrationWaiverRepository {
+	return &MigrationWaiverRepository{base: newBase[model.MigrationWaiver, uint](db)}
+}
+
+// Upsert 登记/刷新豁免:同 (repo_id, category, key) 已存在时更新 reason/waived_by。
+func (r *MigrationWaiverRepository) Upsert(ctx context.Context, w *model.MigrationWaiver) error {
+	return r.db.WithContext(contextx.OrBackground(ctx)).Clauses(clause.OnConflict{
+		Columns: []clause.Column{{Name: "repo_id"}, {Name: "category"}, {Name: "key"}},
+		DoUpdates: clause.Assignments(map[string]any{
+			"reason":    w.Reason,
+			"waived_by": w.WaivedBy,
+		}),
+	}).Create(w).Error
+}
+
+// ListByRepo 列出某仓库对下的全部豁免。
+func (r *MigrationWaiverRepository) ListByRepo(ctx context.Context, repoID uint) ([]*model.MigrationWaiver, error) {
+	var out []*model.MigrationWaiver
+	err := r.db.WithContext(contextx.OrBackground(ctx)).
+		Where("repo_id = ?", repoID).Order("id ASC").Find(&out).Error
+	return out, err
+}
+
+// Delete 撤销指定豁免(repo_id, category, key);不存在时静默成功。
+func (r *MigrationWaiverRepository) Delete(ctx context.Context, repoID uint, category, key string) error {
+	return r.db.WithContext(contextx.OrBackground(ctx)).
+		Where("repo_id = ? AND category = ? AND `key` = ?", repoID, category, key).
+		Delete(&model.MigrationWaiver{}).Error
+}
+
+// MigrationEventJobRepository 元数据增量事件/回扫作业持久队列。
+type MigrationEventJobRepository struct {
+	base[model.MigrationEventJob, uint]
+}
+
+func NewMigrationEventJobRepository(db *gorm.DB) *MigrationEventJobRepository {
+	return &MigrationEventJobRepository{base: newBase[model.MigrationEventJob, uint](db)}
+}
+
+// EnqueueEvent 事件作业入队:(repo_id, event_id) 冲突 DoNothing,返回是否新插入。
+func (r *MigrationEventJobRepository) EnqueueEvent(ctx context.Context, job *model.MigrationEventJob) (bool, error) {
+	if job.Status == "" {
+		job.Status = model.MigrationEventStatusPending
+	}
+	res := r.db.WithContext(contextx.OrBackground(ctx)).Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "repo_id"}, {Name: "event_id"}},
+		DoNothing: true,
+	}).Create(job)
+	if res.Error != nil {
+		return false, res.Error
+	}
+	return res.RowsAffected == 1, nil
+}
+
+// EnqueueSweep 回扫作业入队(无 event_id 唯一约束,允许多条)。
+func (r *MigrationEventJobRepository) EnqueueSweep(ctx context.Context, job *model.MigrationEventJob) error {
+	if job.Status == "" {
+		job.Status = model.MigrationEventStatusPending
+	}
+	return r.db.WithContext(contextx.OrBackground(ctx)).Create(job).Error
+}
+
+// migrationEventClaimCond 可认领判据(需绑定 6 个参数:pending, failed, now, running, now):
+//   - pending/failed 且 next_attempt_at 为空或已到点;
+//   - running 且 lease_until 已过期(崩溃/驱逐后接管)。
+const migrationEventClaimCond = "((status IN (?, ?) AND (next_attempt_at IS NULL OR next_attempt_at <= ?)) OR (status = ? AND lease_until IS NOT NULL AND lease_until < ?))"
+
+// ClaimDue 认领到期的元数据事件作业:按 id 顺序取候选,逐条条件 UPDATE CAS
+// 成 running + owner + lease_until + attempt+1;CAS 失败(被并发认领/状态已变
+// 或租约被续)的跳过。返回本次认领成功的作业(内存态与库内一致)。
+func (r *MigrationEventJobRepository) ClaimDue(ctx context.Context, owner string, now time.Time, lease time.Duration, limit int) ([]*model.MigrationEventJob, error) {
+	page := DefaultPagination(0, limit)
+	db := r.db.WithContext(contextx.OrBackground(ctx))
+	var candidates []*model.MigrationEventJob
+	if err := db.Where(migrationEventClaimCond,
+		model.MigrationEventStatusPending, model.MigrationEventStatusFailed, now,
+		model.MigrationEventStatusRunning, now).
+		Order("id ASC").Limit(page.Limit).Find(&candidates).Error; err != nil {
+		return nil, err
+	}
+	claimed := make([]*model.MigrationEventJob, 0, len(candidates))
+	for _, job := range candidates {
+		leaseUntil := now.Add(lease)
+		res := db.Model(&model.MigrationEventJob{}).
+			Where("id = ? AND "+migrationEventClaimCond,
+				job.ID,
+				model.MigrationEventStatusPending, model.MigrationEventStatusFailed, now,
+				model.MigrationEventStatusRunning, now).
+			Updates(map[string]any{
+				"status":      model.MigrationEventStatusRunning,
+				"owner":       owner,
+				"lease_until": leaseUntil,
+				"attempt":     gorm.Expr("attempt + 1"),
+			})
+		if res.Error != nil {
+			return claimed, res.Error
+		}
+		if res.RowsAffected != 1 {
+			continue
+		}
+		job.Status = model.MigrationEventStatusRunning
+		job.Owner = owner
+		job.LeaseUntil = &leaseUntil
+		job.Attempt++
+		claimed = append(claimed, job)
+	}
+	return claimed, nil
+}
+
+// Complete 完成作业:置 succeeded,清 lease_until 与 last_error。
+func (r *MigrationEventJobRepository) Complete(ctx context.Context, jobID uint) error {
+	return r.db.WithContext(contextx.OrBackground(ctx)).Model(&model.MigrationEventJob{}).
+		Where("id = ?", jobID).
+		Updates(map[string]any{
+			"status":      model.MigrationEventStatusSucceeded,
+			"lease_until": nil,
+			"last_error":  "",
+		}).Error
+}
+
+// RequeueOrExhaust 失败后重排:attempt >= MaxAttempts 进入 exhausted 终态;
+// 否则回到 pending,next_attempt_at = now + 30s*2^(attempt-1)(封顶 10m),
+// 记录 last_error 并清空 owner/lease_until。
+func (r *MigrationEventJobRepository) RequeueOrExhaust(ctx context.Context, jobID uint, cause error, now time.Time) error {
+	db := r.db.WithContext(contextx.OrBackground(ctx))
+	var job model.MigrationEventJob
+	if err := db.Select("id", "attempt").First(&job, jobID).Error; err != nil {
+		return err
+	}
+	msg := ""
+	if cause != nil {
+		msg = cause.Error()
+	}
+	if job.Attempt >= model.MigrationEventMaxAttempts {
+		return db.Model(&model.MigrationEventJob{}).Where("id = ?", jobID).
+			Updates(map[string]any{
+				"status":      model.MigrationEventStatusExhausted,
+				"last_error":  msg,
+				"owner":       "",
+				"lease_until": nil,
+			}).Error
+	}
+	return db.Model(&model.MigrationEventJob{}).Where("id = ?", jobID).
+		Updates(map[string]any{
+			"status":          model.MigrationEventStatusPending,
+			"next_attempt_at": now.Add(migrationEventRetryBackoff(job.Attempt)),
+			"last_error":      msg,
+			"owner":           "",
+			"lease_until":     nil,
+		}).Error
+}
+
+// migrationEventRetryBackoff 指数退避:30s * 2^(attempt-1),上限 10m。
+func migrationEventRetryBackoff(attempt int) time.Duration {
+	const (
+		base = 30 * time.Second
+		max  = 10 * time.Minute
+	)
+	if attempt < 1 {
+		attempt = 1
+	}
+	d := base
+	for i := 1; i < attempt; i++ {
+		d *= 2
+		if d >= max {
+			return max
+		}
+	}
+	if d > max {
+		return max
+	}
+	return d
+}
+
+// ListByRepo 列出某仓库对的事件作业(按 id 倒序,limit 走统一分页口径)。
+func (r *MigrationEventJobRepository) ListByRepo(ctx context.Context, repoID uint, limit int) ([]*model.MigrationEventJob, error) {
+	page := DefaultPagination(0, limit)
+	var out []*model.MigrationEventJob
+	err := r.db.WithContext(contextx.OrBackground(ctx)).
+		Where("repo_id = ?", repoID).Order("id DESC").Limit(page.Limit).Find(&out).Error
+	return out, err
 }
