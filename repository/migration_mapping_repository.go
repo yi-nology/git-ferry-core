@@ -64,6 +64,12 @@ func (d *MigrationMappingRepository) Save(m *model.MigrationMapping) error {
 	}).Create(m).Error
 }
 
+// DeleteBySource 删除指定源对象映射(降级跳过的成员等不保留失败/占位行)。
+func (d *MigrationMappingRepository) DeleteBySource(sourcePlatform, sourceRepo, objectType, sourceNumber string) error {
+	return d.db.Where("source_platform = ? AND source_repo = ? AND object_type = ? AND source_number = ?",
+		sourcePlatform, sourceRepo, objectType, sourceNumber).Delete(&model.MigrationMapping{}).Error
+}
+
 // MarkFailed 创建失败:保留身份键与失败原因,下次迁移可重试。
 func (d *MigrationMappingRepository) MarkFailed(sourcePlatform, sourceRepo, objectType, sourceNumber string, cause error) error {
 	msg := ""

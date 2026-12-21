@@ -14,6 +14,7 @@ import (
 	"github.com/yi-nology/git-ferry-core/model"
 	"github.com/yi-nology/git-ferry-core/repository"
 	sdkmodel "github.com/yi-nology/go-git-platform/model"
+	sdkprov "github.com/yi-nology/go-git-platform/provider"
 )
 
 type migrationSeedFixture struct {
@@ -688,6 +689,14 @@ func TestSeedRepoMetadata_ChangeRequestConvergenceAndNotes(t *testing.T) {
 	require.Equal(t, 0, fm.writeCount("CloseCR"))
 	require.Equal(t, sdkmodel.CRStateOpened, fm.storedCR("dst-group", "app", targetCRNum).State)
 
+	// 源目标分支变更 → UpdateCR 收敛 TargetBranch(否则指纹长期不一致)。
+	srcCR.TargetBranch = "develop"
+	fm.resetCounts()
+	_, err = fx.seed(t)
+	require.NoError(t, err)
+	require.Equal(t, 1, fm.writeCount("UpdateCR"))
+	require.Equal(t, "develop", fm.storedCR("dst-group", "app", targetCRNum).TargetBranch)
+
 	// 稳态重跑无写入。
 	fm.resetCounts()
 	_, err = fx.seed(t)
@@ -1144,4 +1153,223 @@ func TestPrepareMigration_MetadataSeedDegradedSummary(t *testing.T) {
 	require.Equal(t, model.MigrationRunStatusSuccess, run.Status)
 	require.Contains(t, run.Summary, "draft")
 	require.Contains(t, run.Summary, "!1")
+}
+
+func TestSeedRepoMetadata_CRFailedEmptyTargetRetryAdoption(t *testing.T) {
+	fx := setupMigrationSeedFixture(t, []string{model.MigrationMetadataPullRequest}, nil)
+	fm := fx.meta
+	fm.seedCR("src-group", "app", sdkmodel.ChangeRequest{
+		Number: "1", Title: "MR one", Description: "body", State: sdkmodel.CRStateOpened,
+		SourceBranch: "feat/one", TargetBranch: "main",
+	})
+	// 上次 CreateCR 报错但平台侧已创建目标 MR #5;映射 failed 且 target_number 为空。
+	fm.seedCR("dst-group", "app", sdkmodel.ChangeRequest{
+		Number: "5", Title: "MR one", Description: "body", State: sdkmodel.CRStateOpened,
+		SourceBranch: "feat/one", TargetBranch: "main",
+	})
+	seedFailedMappingRow(t, fx.svc, fx.c.ID, model.MigrationObjectPR, "1")
+
+	_, err := fx.seed(t)
+	require.NoError(t, err)
+	require.Equal(t, 0, fm.writeCount("CreateCR"), "failed-empty-target retry must adopt existing target CR")
+	require.Len(t, fm.bucket("dst-group", "app").crs, 1)
+	row := getMappingRow(t, fx.svc, model.MigrationObjectPR, "1")
+	require.Equal(t, model.MigrationMappingConverged, row.Status)
+	require.Equal(t, "5", row.TargetNumber)
+}
+
+func TestSeedRepoMetadata_CRNoteFailedEmptyTargetRetryAdoption(t *testing.T) {
+	fx := setupMigrationSeedFixture(t, []string{
+		model.MigrationMetadataPullRequest, model.MigrationMetadataCRComment,
+	}, nil)
+	fm := fx.meta
+	fm.seedCR("src-group", "app", sdkmodel.ChangeRequest{
+		Number: "1", Title: "MR one", Description: "body", SourceBranch: "feat/one", TargetBranch: "main",
+	})
+	fm.seedCRNote("src-group", "app", "1", sdkmodel.IssueComment{ID: 101, Body: "note body"})
+	fm.seedCR("dst-group", "app", sdkmodel.ChangeRequest{
+		Number: "5", Title: "MR one", Description: "body", SourceBranch: "feat/one", TargetBranch: "main",
+	})
+	// 上次 CreateCRNote 报错但目标备注已创建(ID 50);映射 failed 且 target_number 为空。
+	fm.seedCRNote("dst-group", "app", "5", sdkmodel.IssueComment{ID: 50, Body: "note body"})
+	seedMappingRow(t, fx.svc, fx.c.ID, model.MigrationObjectPR, "1", "5", model.MigrationMappingConverged)
+	seedFailedMappingRow(t, fx.svc, fx.c.ID, model.MigrationObjectCRComment, "101")
+
+	_, err := fx.seed(t)
+	require.NoError(t, err)
+	require.Equal(t, 0, fm.writeCount("CreateCR"))
+	require.Equal(t, 0, fm.writeCount("CreateCRNote"), "failed-empty-target retry must adopt existing target note")
+	require.Len(t, fm.crNotes("dst-group", "app", "5"), 1)
+	row := getMappingRow(t, fx.svc, model.MigrationObjectCRComment, "101")
+	require.Equal(t, model.MigrationMappingConverged, row.Status)
+	require.Equal(t, "50", row.TargetNumber)
+}
+
+func TestSeedRepoMetadata_ChangeRequestPendingMappingResume(t *testing.T) {
+	fx := setupMigrationSeedFixture(t, []string{
+		model.MigrationMetadataPullRequest, model.MigrationMetadataCRComment,
+	}, nil)
+	fm := fx.meta
+	fm.seedCR("src-group", "app", sdkmodel.ChangeRequest{
+		Number: "1", Title: "MR one", Description: "body", SourceBranch: "feat/one", TargetBranch: "main",
+	})
+	fm.seedCRNote("src-group", "app", "1", sdkmodel.IssueComment{ID: 101, Body: "note body"})
+	// 目标侧已有同分支+标题 MR #5 与同正文备注 ID 50,映射仍为 pending 空编号(上次崩溃)。
+	fm.seedCR("dst-group", "app", sdkmodel.ChangeRequest{
+		Number: "5", Title: "MR one", Description: "body", SourceBranch: "feat/one", TargetBranch: "main",
+	})
+	fm.seedCRNote("dst-group", "app", "5", sdkmodel.IssueComment{ID: 50, Body: "note body"})
+	seedPendingMappingRow(t, fx.svc, fx.c.ID, model.MigrationObjectPR, "1", "")
+	seedPendingMappingRow(t, fx.svc, fx.c.ID, model.MigrationObjectCRComment, "101", "")
+
+	_, err := fx.seed(t)
+	require.NoError(t, err)
+	require.Equal(t, 0, fm.writeCount("CreateCR"))
+	require.Equal(t, 0, fm.writeCount("CreateCRNote"))
+	require.Len(t, fm.bucket("dst-group", "app").crs, 1)
+	require.Len(t, fm.crNotes("dst-group", "app", "5"), 1)
+	mCR := getMappingRow(t, fx.svc, model.MigrationObjectPR, "1")
+	require.Equal(t, model.MigrationMappingConverged, mCR.Status)
+	require.Equal(t, "5", mCR.TargetNumber)
+	mNote := getMappingRow(t, fx.svc, model.MigrationObjectCRComment, "101")
+	require.Equal(t, model.MigrationMappingConverged, mNote.Status)
+	require.Equal(t, "50", mNote.TargetNumber)
+}
+
+func TestSeedRepoMetadata_AdoptedCRConvergeFailureRetryNoDuplicate(t *testing.T) {
+	fx := setupMigrationSeedFixture(t, []string{model.MigrationMetadataPullRequest}, nil)
+	fm := fx.meta
+	fm.seedCR("src-group", "app", sdkmodel.ChangeRequest{
+		Number: "1", Title: "MR one", Description: "source body", State: sdkmodel.CRStateOpened,
+		SourceBranch: "feat/one", TargetBranch: "main",
+	})
+	// 目标侧同分支+标题 MR #5 但描述不同:收养后收敛需要 UpdateCR。
+	fm.seedCR("dst-group", "app", sdkmodel.ChangeRequest{
+		Number: "5", Title: "MR one", Description: "old body", State: sdkmodel.CRStateOpened,
+		SourceBranch: "feat/one", TargetBranch: "main",
+	})
+	seedPendingMappingRow(t, fx.svc, fx.c.ID, model.MigrationObjectPR, "1", "")
+	fm.setMethodError("UpdateCR", errors.New("boom converge update"))
+
+	_, err := fx.seed(t)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "boom converge update")
+	failed := getMappingRow(t, fx.svc, model.MigrationObjectPR, "1")
+	require.Equal(t, model.MigrationMappingFailed, failed.Status)
+	require.Equal(t, "5", failed.TargetNumber, "adopted target number must be persisted before convergence")
+	require.Len(t, fm.bucket("dst-group", "app").crs, 1)
+
+	fm.clearMethodError("UpdateCR")
+	_, err = fx.seed(t)
+	require.NoError(t, err)
+	require.Equal(t, 0, fm.writeCount("CreateCR"), "retry after adopted converge failure must not create a duplicate CR")
+	require.Equal(t, 1, fm.writeCount("UpdateCR"))
+	require.Len(t, fm.bucket("dst-group", "app").crs, 1)
+	converged := getMappingRow(t, fx.svc, model.MigrationObjectPR, "1")
+	require.Equal(t, model.MigrationMappingConverged, converged.Status)
+	require.Equal(t, "5", converged.TargetNumber)
+	require.Equal(t, "source body", fm.storedCR("dst-group", "app", "5").Description)
+}
+
+func TestSeedRepoMetadata_CRNoteStaleTargetResetOnCreateFailure(t *testing.T) {
+	fx := setupMigrationSeedFixture(t, []string{
+		model.MigrationMetadataPullRequest, model.MigrationMetadataCRComment,
+	}, nil)
+	fm := fx.meta
+	fm.seedCR("src-group", "app", sdkmodel.ChangeRequest{
+		Number: "1", Title: "MR one", Description: "body", SourceBranch: "feat/one", TargetBranch: "main",
+	})
+	fm.seedCRNote("src-group", "app", "1", sdkmodel.IssueComment{ID: 101, Body: "note body"})
+	fm.seedCR("dst-group", "app", sdkmodel.ChangeRequest{
+		Number: "5", Title: "MR one", Description: "body", SourceBranch: "feat/one", TargetBranch: "main",
+	})
+	seedMappingRow(t, fx.svc, fx.c.ID, model.MigrationObjectPR, "1", "5", model.MigrationMappingConverged)
+	// 映射指向目标不存在的备注 ID 50;重建失败时旧编号必须已被清空持久化。
+	seedMappingRow(t, fx.svc, fx.c.ID, model.MigrationObjectCRComment, "101", "50", model.MigrationMappingConverged)
+	fm.setMethodError("CreateCRNote", errors.New("boom note create"))
+
+	_, err := fx.seed(t)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "boom note create")
+	failed := getMappingRow(t, fx.svc, model.MigrationObjectCRComment, "101")
+	require.Equal(t, model.MigrationMappingFailed, failed.Status)
+	require.Empty(t, failed.TargetNumber, "stale target number must be cleared before create failure")
+	require.Contains(t, failed.LastError, "boom note create")
+	require.Empty(t, fm.crNotes("dst-group", "app", "5"))
+
+	fm.clearMethodError("CreateCRNote")
+	_, err = fx.seed(t)
+	require.NoError(t, err)
+	notes := fm.crNotes("dst-group", "app", "5")
+	require.Len(t, notes, 1)
+	require.Equal(t, "note body", notes[0].Body)
+	converged := getMappingRow(t, fx.svc, model.MigrationObjectCRComment, "101")
+	require.Equal(t, model.MigrationMappingConverged, converged.Status)
+	require.Equal(t, "1", converged.TargetNumber)
+}
+
+func TestSeedRepoMetadata_MembersNotFoundDegraded(t *testing.T) {
+	t.Run("not found skipped without failed mapping row", func(t *testing.T) {
+		fx := setupMigrationSeedFixture(t, []string{model.MigrationMetadataMember}, nil)
+		fm := fx.meta
+		fm.seedCollaborator("src-group", "app", "ghost", "read")
+		fm.seedCollaborator("src-group", "app", "bob", "read")
+		fm.seedCollaborator("dst-group", "app", "bob", "reporter")
+		seedFailedMappingRow(t, fx.svc, fx.c.ID, model.MigrationObjectMember, "ghost")
+		fm.setMethodError("AddCollaborator", sdkprov.ErrNotFound)
+
+		e, err := fx.seed(t)
+		require.NoError(t, err)
+		degraded := strings.Join(e.degraded, "\n")
+		require.Contains(t, degraded, "ghost")
+		require.Contains(t, degraded, "not found")
+		require.Contains(t, degraded, "skipped")
+		assertMappingAbsent(t, fx.svc, model.MigrationObjectMember, "ghost")
+		require.Nil(t, fm.collaborator("dst-group", "app", "ghost"))
+		mBob := getMappingRow(t, fx.svc, model.MigrationObjectMember, "bob")
+		require.Equal(t, model.MigrationMappingConverged, mBob.Status)
+		require.Equal(t, "bob", mBob.TargetNumber)
+	})
+
+	t.Run("other add errors still fail", func(t *testing.T) {
+		fx := setupMigrationSeedFixture(t, []string{model.MigrationMetadataMember}, nil)
+		fm := fx.meta
+		fm.seedCollaborator("src-group", "app", "alice", "read")
+		fm.setMethodError("AddCollaborator", errors.New("boom add collaborator"))
+
+		_, err := fx.seed(t)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "boom add collaborator")
+		assertMappingAbsent(t, fx.svc, model.MigrationObjectMember, "alice")
+	})
+}
+
+func TestPrepareMigration_MemberNotFoundDegradesWithoutFailure(t *testing.T) {
+	svc, fp, _ := newMigrationTestService(t)
+	ctx := context.Background()
+	src, tgt, _ := seedMigrationPlatforms(t, svc)
+	fp.repoByPath["src-group/app"] = &sdkmodel.PlatformRepo{
+		Owner: "src-group", Name: "app", CloneURL: "https://old.gitlab.example/src-group/app.git", DefaultBranch: "main",
+	}
+	fp.created = &sdkmodel.PlatformRepo{
+		Owner: "dst-group", Name: "app", CloneURL: "https://new.gitlab.example/dst-group/app.git", DefaultBranch: "main",
+	}
+	fp.branchesByPath["dst-group/app"] = nil
+	c := prepareMetadataTestCampaign(t, svc, src.ID, tgt.ID, []string{model.MigrationMetadataMember})
+	fm := svc.migMeta.(*fakeMigrationMetadata)
+	fm.seedCollaborator("src-group", "app", "ghost", "read")
+	fm.setMethodError("AddCollaborator", sdkprov.ErrNotFound)
+
+	rep, err := svc.PrepareMigration(ctx, c.ID)
+	require.NoError(t, err)
+	require.True(t, rep.Passed, "report: %+v", rep)
+	got, err := svc.GetMigrationCampaign(ctx, c.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.MigrationPhaseDualWrite, got.Phase)
+	run := latestMigrationRunByKind(t, svc, c.ID, model.MigrationRunKindSeedMeta)
+	require.NotNil(t, run)
+	require.Equal(t, model.MigrationRunStatusSuccess, run.Status)
+	require.Contains(t, run.Summary, "ghost")
+	require.Contains(t, run.Summary, "not found")
+	assertMappingAbsent(t, svc, model.MigrationObjectMember, "ghost")
 }

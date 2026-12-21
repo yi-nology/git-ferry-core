@@ -1375,6 +1375,10 @@ func (e *metaSync) ensureCR(ctx context.Context, src *sdkmodel.ChangeRequest) (s
 	if err != nil {
 		return "", err
 	}
+	// 断点/模糊失败续迁:映射已存在但目标编号为空(pending,或上次 CreateCR
+	// 返回错误但平台侧其实已创建导致 failed)时,先收养目标侧同分支+标题对象,绝不重复创建。
+	adoptable := existing != nil && existing.TargetNumber == "" &&
+		(existing.Status == model.MigrationMappingPending || existing.Status == model.MigrationMappingFailed)
 	if existing != nil && existing.TargetNumber != "" {
 		targetNumber, cerr := e.convergeCR(ctx, existing, src)
 		if cerr != nil {
@@ -1390,6 +1394,30 @@ func (e *metaSync) ensureCR(ctx context.Context, src *sdkmodel.ChangeRequest) (s
 	m, err := e.beginMapping(ctx, model.MigrationObjectPR, key)
 	if err != nil {
 		return "", err
+	}
+	if adoptable && m.TargetNumber == "" {
+		tgt, ferr := e.findTargetCRCandidate(ctx, src)
+		if ferr != nil {
+			return "", ferr
+		}
+		if tgt != nil && strings.TrimSpace(tgt.Number) != "" {
+			m.TargetNumber = tgt.Number
+			// 先持久化采纳的目标编号:后续收敛失败时 markMappingFailed 仍保留
+			// target_number,重试走收敛分支而不是再次创建。
+			if serr := e.persistMapping(ctx, m); serr != nil {
+				return "", serr
+			}
+			targetNumber, cerr := e.convergeCR(ctx, m, src)
+			if cerr != nil {
+				e.markMappingFailed(ctx, m, cerr)
+				return "", cerr
+			}
+			m.SourceUpdatedAt = src.UpdatedAt
+			if serr := e.saveConverged(ctx, m, migration.CRFingerprint(src)); serr != nil {
+				return "", serr
+			}
+			return targetNumber, nil
+		}
 	}
 	if m.TargetNumber != "" {
 		targetNumber, cerr := e.convergeCR(ctx, m, src)
@@ -1440,6 +1468,30 @@ func (e *metaSync) ensureCR(ctx context.Context, src *sdkmodel.ChangeRequest) (s
 	return created.Number, nil
 }
 
+// findTargetCRCandidate 在目标 CR 中查找收养候选:源/目标分支与标题同时唯一匹配。
+func (e *metaSync) findTargetCRCandidate(ctx context.Context, src *sdkmodel.ChangeRequest) (*sdkmodel.ChangeRequest, error) {
+	owner, repo := e.tgtOwnerRepo()
+	list, err := e.meta.ListCRs(ctx, e.tgtPlat, owner, repo)
+	if err != nil {
+		return nil, errors.Wrap(err, "list target change requests")
+	}
+	var match *sdkmodel.ChangeRequest
+	count := 0
+	for _, cr := range list {
+		if cr == nil || strings.TrimSpace(cr.Number) == "" {
+			continue
+		}
+		if cr.SourceBranch == src.SourceBranch && cr.TargetBranch == src.TargetBranch && cr.Title == src.Title {
+			match = cr
+			count++
+		}
+	}
+	if count == 1 {
+		return match, nil
+	}
+	return nil, nil
+}
+
 func (e *metaSync) convergeCR(ctx context.Context, m *model.MigrationMapping, src *sdkmodel.ChangeRequest) (string, error) {
 	targetNumber := m.TargetNumber
 	owner, repo := e.tgtOwnerRepo()
@@ -1459,6 +1511,10 @@ func (e *metaSync) convergeCR(ctx context.Context, m *model.MigrationMapping, sr
 	if src.Description != cur.Description {
 		d := src.Description
 		opts.DescriptionPatch = &d
+		changed = true
+	}
+	if src.TargetBranch != "" && src.TargetBranch != cur.TargetBranch {
+		opts.TargetBranch = src.TargetBranch
 		changed = true
 	}
 	if changed {
@@ -1583,10 +1639,15 @@ func (e *metaSync) ensureCRComment(ctx context.Context, targetCRNumber string, c
 		return errors.New("source change request note id is empty")
 	}
 	key := strconv.FormatInt(c.ID, 10)
+	owner, repo := e.tgtOwnerRepo()
 	existing, err := e.findMapping(ctx, model.MigrationObjectCRComment, key)
 	if err != nil {
 		return err
 	}
+	// 断点/模糊失败续迁:映射已存在但目标编号为空(pending 或 CreateCRNote
+	// 返回错误但平台侧已创建导致 failed)时,先收养目标侧同正文备注,绝不重复创建。
+	adoptable := existing != nil && existing.TargetNumber == "" &&
+		(existing.Status == model.MigrationMappingPending || existing.Status == model.MigrationMappingFailed)
 	if existing != nil && existing.TargetNumber != "" {
 		handled, cerr := e.convergeCRComment(ctx, existing, targetCRNumber, c)
 		if cerr != nil {
@@ -1596,13 +1657,40 @@ func (e *metaSync) ensureCRComment(ctx context.Context, targetCRNumber string, c
 		if handled {
 			return nil
 		}
+		// 目标备注已不存在:清空编号重置 pending 并持久化,重建失败时不会残留旧编号。
+		existing.TargetNumber = ""
+		existing.Status = model.MigrationMappingPending
+		existing.LastError = ""
+		existing.MigratedAt = nil
+		if serr := e.persistMapping(ctx, existing); serr != nil {
+			return serr
+		}
 	}
 	m, err := e.beginMapping(ctx, model.MigrationObjectCRComment, key)
 	if err != nil {
 		return err
 	}
-	m.TargetNumber = ""
-	owner, repo := e.tgtOwnerRepo()
+	if adoptable && m.TargetNumber == "" {
+		notes, lerr := e.meta.ListCRNotes(ctx, e.tgtPlat, owner, repo, targetCRNumber)
+		if lerr != nil {
+			return errors.Wrap(lerr, "list target change request notes")
+		}
+		if match := findTargetCommentCandidate(notes, c); match != nil && match.ID != 0 {
+			m.TargetNumber = strconv.FormatInt(match.ID, 10)
+			m.SourceUpdatedAt = c.UpdatedAt
+			return e.saveConverged(ctx, m, migration.CRCommentFingerprint(c))
+		}
+	}
+	if m.TargetNumber != "" {
+		handled, cerr := e.convergeCRComment(ctx, m, targetCRNumber, c)
+		if cerr != nil {
+			e.markMappingFailed(ctx, m, cerr)
+			return cerr
+		}
+		if handled {
+			return nil
+		}
+	}
 	noteID, cerr := e.meta.CreateCRNote(ctx, e.tgtPlat, owner, repo, targetCRNumber, c.Body)
 	if cerr != nil {
 		e.markMappingFailed(ctx, m, cerr)
@@ -2003,6 +2091,35 @@ func (e *metaSync) seedProtectedBranches(ctx context.Context) error {
 
 // --- Collaborators ensure ---
 
+func (e *metaSync) saveMemberMapping(ctx context.Context, srcUser, targetUser string) error {
+	m, err := e.beginMapping(ctx, model.MigrationObjectMember, srcUser)
+	if err != nil {
+		return err
+	}
+	m.TargetNumber = targetUser
+	m.SourceUpdatedAt = time.Time{}
+	return e.saveConverged(ctx, m, memberMappingFingerprint(targetUser))
+}
+
+// dropSkippedMemberMapping 清理该成员残留的 pending/failed 占位映射;
+// 已收敛映射(目标成员曾存在)不删除,避免掩盖历史迁移记录。
+func (e *metaSync) dropSkippedMemberMapping(ctx context.Context, srcUser string) error {
+	if e.svc == nil || e.svc.migrationMappings == nil {
+		return nil
+	}
+	existing, err := e.findMapping(ctx, model.MigrationObjectMember, srcUser)
+	if err != nil {
+		return err
+	}
+	if existing == nil || (existing.Status != model.MigrationMappingPending && existing.Status != model.MigrationMappingFailed) {
+		return nil
+	}
+	if derr := e.svc.migrationMappings.DeleteBySource(e.srcPlatformType(), e.srcRepoKey(), model.MigrationObjectMember, srcUser); derr != nil {
+		return errors.Wrapf(derr, "drop skipped member mapping %s", srcUser)
+	}
+	return nil
+}
+
 func memberMappingFingerprint(targetUser string) string {
 	sum := sha256.Sum256([]byte("member:" + targetUser + ":read"))
 	return hex.EncodeToString(sum[:])
@@ -2049,32 +2166,32 @@ func (e *metaSync) seedMembers(ctx context.Context) error {
 			e.noteDegraded("member %q unmapped, skipped", srcUser)
 			continue
 		}
-		m, merr := e.beginMapping(ctx, model.MigrationObjectMember, srcUser)
-		if merr != nil {
-			return merr
-		}
 		cur := tgtByLower[strings.ToLower(targetUser)]
 		if cur != nil && migration.NormalizeMemberPermission(cur.Permission) == "read" {
-			m.TargetNumber = targetUser
-			if serr := e.saveConverged(ctx, m, memberMappingFingerprint(targetUser)); serr != nil {
+			if serr := e.saveMemberMapping(ctx, srcUser, targetUser); serr != nil {
 				return serr
 			}
 			continue
 		}
 		if cur != nil {
 			if rerr := e.meta.RemoveCollaborator(ctx, e.tgtPlat, tgtOwner, tgtRepo, cur.Username); rerr != nil {
-				e.markMappingFailed(ctx, m, rerr)
 				return errors.Wrapf(rerr, "remove target collaborator %s", cur.Username)
 			}
 			delete(tgtByLower, strings.ToLower(cur.Username))
 		}
 		if aerr := e.meta.AddCollaborator(ctx, e.tgtPlat, tgtOwner, tgtRepo, targetUser, sdkprov.AddCollaboratorOptions{Permission: "read"}); aerr != nil {
-			e.markMappingFailed(ctx, m, aerr)
+			if errors.Is(aerr, sdkprov.ErrNotFound) || sdkprov.IsNotFound(aerr) {
+				// 跨实例迁移时源用户常不存在于目标平台:降级跳过,不产生失败映射行。
+				e.noteDegraded("member %q not found on target, skipped", srcUser)
+				if ferr := e.dropSkippedMemberMapping(ctx, srcUser); ferr != nil {
+					return ferr
+				}
+				continue
+			}
 			return errors.Wrapf(aerr, "add target collaborator %s", targetUser)
 		}
 		tgtByLower[strings.ToLower(targetUser)] = &sdkmodel.Collaborator{Username: targetUser, Permission: "read"}
-		m.TargetNumber = targetUser
-		if serr := e.saveConverged(ctx, m, memberMappingFingerprint(targetUser)); serr != nil {
+		if serr := e.saveMemberMapping(ctx, srcUser, targetUser); serr != nil {
 			return serr
 		}
 	}

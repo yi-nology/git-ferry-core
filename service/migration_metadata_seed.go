@@ -8,9 +8,10 @@ import (
 	"github.com/yi-nology/git-ferry-core/model"
 )
 
-// seedRepoMetadata 元数据种子入口:按策略类型依次补齐 label/milestone/issue/comment。
-// Task 4 会在 prepare 中接入并记录 seed_meta 运行记录;本函数自身幂等,
-// 失败重试不会重复创建目标对象(映射断点续迁)。
+// seedRepoMetadata 元数据种子入口:按策略类型依次补齐 labels/milestones/
+// issues/change requests/releases/settings/protections/members。prepare 阶段已接入
+// 并记录 seed_meta 运行记录;本函数自身幂等,失败重试不会重复创建目标对象
+// (映射断点续迁/目标侧收养)。
 func (s *Service) seedRepoMetadata(ctx context.Context, c *model.MigrationCampaign, policy model.MigrationPolicy,
 	mr *model.MigrationRepo, srcPlat, tgtPlat *model.Platform, srcRepo, tgtRepo *model.Repo) error {
 	_, err := s.runSeedRepoMetadata(ctx, c, policy, mr, srcPlat, tgtPlat, srcRepo, tgtRepo)
