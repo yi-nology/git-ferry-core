@@ -356,7 +356,6 @@ func (s *Service) CutoverMigration(ctx context.Context, campaignID uint) (*migra
 			s.publishMigrationOutbox(ctx, model.OutboxTopicMigrationParityFailed, c.Key, parity)
 			return rollback(errors.New("final parity gate failed"))
 		}
-		s.publishMigrationOutbox(ctx, model.OutboxTopicMigrationParityPassed, c.Key, parity)
 
 		// 4) 恢复目标成员角色(双写期统一 read → 源实时权限),再启用目标。
 		// 恢复失败必须回滚(源仓解冻、目标保持只读),绝不在角色未恢复时放写。
@@ -373,10 +372,16 @@ func (s *Service) CutoverMigration(ctx context.Context, campaignID uint) (*migra
 		if uerr := s.migrationRepos.UpdateFields(ctx, mr.ID, map[string]any{"target_writable": true}); uerr != nil {
 			rr.Error = "persist target_writable: " + uerr.Error()
 			report.Repos = append(report.Repos, rr)
+			s.publishMigrationOutbox(ctx, model.OutboxTopicMigrationParityFailed, c.Key, map[string]any{
+				"repo_id": mr.ID, "source_repo_key": mr.SourceRepoKey, "error": uerr.Error(),
+			})
 			return rollback(errors.Wrap(uerr, "persist target_writable"))
 		}
 		mr.TargetWritable = true
 		rr.TargetWritable = true
+		// 仅在成员角色恢复 + 目标可写持久化均成功后发布 parity_passed;
+		// 任一后续/前置失败只发布 parity_failed,避免 passed→failed 抖动。
+		s.publishMigrationOutbox(ctx, model.OutboxTopicMigrationParityPassed, c.Key, parity)
 		report.Repos = append(report.Repos, rr)
 	}
 

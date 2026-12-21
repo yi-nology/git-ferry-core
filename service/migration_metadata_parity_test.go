@@ -189,7 +189,7 @@ func TestMigrationMetadataParity_FullPass(t *testing.T) {
 		categories[ck.Category] = true
 	}
 	for _, want := range []string{
-		"label", "milestone", "issue", "issue_comment",
+		"iid", "label", "milestone", "issue", "issue_comment",
 		"pull_request", "cr_comment", "release", "setting",
 		"protected_branch", "member", "wiki", "refs",
 	} {
@@ -249,6 +249,14 @@ func TestMigrationMetadataParity_FailureCases(t *testing.T) {
 				seedMappingRow(t, fx.svc, fx.c.ID, model.MigrationObjectLabel, "bug", "bug", model.MigrationMappingPending)
 			},
 			wantBlock: "mapping/src/app:label/bug",
+		},
+		{
+			name: "iid mismatch for mapped issue",
+			mutate: func(t *testing.T, fx *migrationParityFixture) {
+				// 目标 issue #2 存在但映射把源 #1 指到目标 #2:不可豁免 iid 检查必须拦住。
+				seedMappingRow(t, fx.svc, fx.c.ID, model.MigrationObjectIssue, "1", "2", model.MigrationMappingConverged)
+			},
+			wantBlock: "iid/src/app:issue/1",
 		},
 		{
 			name: "extra target issue",
@@ -628,6 +636,23 @@ func TestCutoverMigration_MetadataParityFailureRollsBack(t *testing.T) {
 	require.Equal(t, "migration:"+fx.c.Key, ev.TaskKey)
 }
 
+// failOnceAddCollaborator 仅对指定用户+权限的首次 AddCollaborator 注入失败,
+// 其余调用(含补偿回 read)正常委派,用于验证成员角色恢复失败后的补偿路径。
+type failOnceAddCollaborator struct {
+	*fakeMigrationMetadata
+	failUser string
+	failPerm string
+	failed   bool
+}
+
+func (f *failOnceAddCollaborator) AddCollaborator(ctx context.Context, p *model.Platform, owner, repo, username string, opts sdkprov.AddCollaboratorOptions) error {
+	if !f.failed && username == f.failUser && opts.Permission == f.failPerm {
+		f.failed = true
+		return errors.New("role update denied")
+	}
+	return f.fakeMigrationMetadata.AddCollaborator(ctx, p, owner, repo, username, opts)
+}
+
 func TestCutoverMigration_MemberRestoreFailureRollsBack(t *testing.T) {
 	fx := prepareFullParityFixture(t)
 	ctx := context.Background()
@@ -635,7 +660,11 @@ func TestCutoverMigration_MemberRestoreFailureRollsBack(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, rep.Passed, "blocking: %v", rep.Blocking)
 
-	fx.fm.setMethodError("AddCollaborator", errors.New("role update denied"))
+	// alice-tgt 已先提升为 write;bob 升 admin 失败 → 必须触发补偿:
+	// alice-tgt 降回 read,bob 补回 read。
+	fx.svc.migMeta = &failOnceAddCollaborator{
+		fakeMigrationMetadata: fx.fm, failUser: "bob", failPerm: "admin",
+	}
 	cut, err := fx.svc.CutoverMigration(ctx, fx.c.ID)
 	require.NoError(t, err)
 	require.False(t, cut.Completed)
@@ -643,6 +672,14 @@ func TestCutoverMigration_MemberRestoreFailureRollsBack(t *testing.T) {
 	require.Contains(t, cut.Repos[0].Error, "restore target member roles")
 	require.Equal(t, []string{"src-group/app"}, fx.fp.archived)
 	require.Equal(t, []string{"src-group/app"}, fx.fp.unarchived)
+
+	// 目标成员必须完整回到双写期只读状态:无缺失、无 elevated 角色。
+	collabs := fx.fm.bucket("dst-group", "app").collaborators
+	require.Len(t, collabs, 2)
+	require.NotNil(t, collabs["alice-tgt"])
+	require.Equal(t, "read", collabs["alice-tgt"].Permission, "earlier elevated member must be compensated back to read")
+	require.NotNil(t, collabs["bob"])
+	require.Equal(t, "read", collabs["bob"].Permission, "member removed before failed Add must be restored as read")
 
 	got, err := fx.svc.GetMigrationCampaign(ctx, fx.c.ID)
 	require.NoError(t, err)
@@ -653,4 +690,13 @@ func TestCutoverMigration_MemberRestoreFailureRollsBack(t *testing.T) {
 	require.Equal(t, model.MigrationPhaseDualWrite, mrs[0].State)
 	require.False(t, mrs[0].TargetWritable)
 	require.Nil(t, mrs[0].SourceFrozenAt)
+
+	// 失败 cutover 不得发布 parity_passed(仅 Verify 的 1 条),失败路径发布 parity_failed。
+	var passedCount, failedCount int64
+	require.NoError(t, fx.svc.db.Model(&model.OutboxEvent{}).
+		Where("topic = ?", model.OutboxTopicMigrationParityPassed).Count(&passedCount).Error)
+	require.NoError(t, fx.svc.db.Model(&model.OutboxEvent{}).
+		Where("topic = ?", model.OutboxTopicMigrationParityFailed).Count(&failedCount).Error)
+	require.Equal(t, int64(1), passedCount, "rollback cutover must not publish parity_passed")
+	require.GreaterOrEqual(t, failedCount, int64(1))
 }

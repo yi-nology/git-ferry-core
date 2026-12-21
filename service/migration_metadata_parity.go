@@ -258,8 +258,19 @@ func (pc *metadataParityChecker) checkMappings() {
 			pc.fail("mapping", key, fmt.Sprintf("mapping status=%s", m.Status))
 			continue
 		}
-		if strings.TrimSpace(m.TargetNumber) == "" {
+		targetNumber := strings.TrimSpace(m.TargetNumber)
+		if targetNumber == "" {
 			pc.fail("mapping", key, "mapping target_number is empty")
+			continue
+		}
+		// IID 一致性(不可豁免):issue/MR 的源/目标编号应保持同一数值语义
+		// (plan §8.6;非数值平台标识退化为字符串比较)。
+		if m.ObjectType == model.MigrationObjectIssue || m.ObjectType == model.MigrationObjectPR {
+			if !migration.IIDEqual(m.SourceNumber, targetNumber) {
+				pc.fail("iid", key, fmt.Sprintf("source iid=%s target iid=%s", m.SourceNumber, targetNumber))
+			} else {
+				pc.pass("iid", key)
+			}
 		}
 	}
 }
@@ -1342,9 +1353,21 @@ func (s *Service) publishMigrationOutbox(ctx context.Context, topic, campaignKey
 
 // --- Cutover 成员角色恢复 ---
 
+// memberRolePlanItem 单个目标成员的角色恢复计划(先规划/校验,再统一执行)。
+type memberRolePlanItem struct {
+	targetUser  string
+	currentPerm string
+	desiredPerm string
+	exists      bool
+}
+
 // restoreTargetMemberRoles 在目标启用前把目标成员角色恢复为源仓实时权限
 // (双写期目标统一 read;cutover 后按源权限归一 write/admin/read 回收)。
 // 仅恢复存在映射的成员;源侧已消失或未映射成员跳过。
+//
+// 两阶段执行:先完成整份计划与目标成员存在性校验(任一缺失直接失败,零改动);
+// 执行中任一成员变更失败则确定性补偿——把所有计划成员恢复到双写期只读状态
+// (缺失的补回 read,已提升的降回 read),保证失败回滚后目标成员既不缺失也不带写权限。
 func (s *Service) restoreTargetMemberRoles(ctx context.Context, c *model.MigrationCampaign, policy model.MigrationPolicy, mr *model.MigrationRepo) error {
 	e, err := s.loadMetaSync(ctx, c, policy, mr)
 	if err != nil {
@@ -1373,6 +1396,18 @@ func (s *Service) restoreTargetMemberRoles(ctx context.Context, c *model.Migrati
 	if err != nil {
 		return err
 	}
+	tgtOwner, tgtRepo := e.tgtOwnerRepo()
+	tgtList, err := e.meta.ListCollaborators(ctx, e.tgtPlat, tgtOwner, tgtRepo)
+	if err != nil {
+		return errors.Wrap(err, "list target collaborators")
+	}
+	tgtByLower := map[string]*sdkmodel.Collaborator{}
+	for _, collab := range tgtList {
+		if collab != nil && strings.TrimSpace(collab.Username) != "" {
+			tgtByLower[strings.ToLower(strings.TrimSpace(collab.Username))] = collab
+		}
+	}
+	planByLower := map[string]*memberRolePlanItem{}
 	for i := range mappings.all {
 		m := &mappings.all[i]
 		if m.ObjectType != model.MigrationObjectMember {
@@ -1399,9 +1434,72 @@ func (s *Service) restoreTargetMemberRoles(ctx context.Context, c *model.Migrati
 		if desired == "" {
 			continue
 		}
-		if rerr := e.setCollaboratorRole(ctx, targetUser, desired); rerr != nil {
-			return rerr
+		lower := strings.ToLower(targetUser)
+		if existing, ok := planByLower[lower]; ok {
+			if existing.desiredPerm != desired {
+				return errors.Newf("conflicting restored roles for target member %s: %s vs %s",
+					targetUser, existing.desiredPerm, desired)
+			}
+			continue
 		}
+		item := &memberRolePlanItem{targetUser: targetUser, desiredPerm: desired}
+		if cur := tgtByLower[lower]; cur != nil {
+			item.exists = true
+			item.currentPerm = migration.NormalizeMemberPermission(cur.Permission)
+			if actual := strings.TrimSpace(cur.Username); actual != "" {
+				item.targetUser = actual
+			}
+		}
+		planByLower[lower] = item
+	}
+	plan := make([]*memberRolePlanItem, 0, len(planByLower))
+	for _, item := range planByLower {
+		if !item.exists {
+			return errors.Newf("target member %q is not a collaborator; refusing partial role restore", item.targetUser)
+		}
+		plan = append(plan, item)
+	}
+	// 确定性顺序(按目标用户名小写排序),便于补偿与审计可复现。
+	sort.SliceStable(plan, func(i, j int) bool {
+		return strings.ToLower(plan[i].targetUser) < strings.ToLower(plan[j].targetUser)
+	})
+	for _, item := range plan {
+		if item.currentPerm == item.desiredPerm {
+			continue
+		}
+		if aerr := e.applyCollaboratorRole(ctx, item.targetUser, item.desiredPerm); aerr != nil {
+			if compErr := restoreMembersReadOnly(ctx, e, plan); compErr != nil {
+				return errors.Wrapf(aerr, "restore target member roles; compensation failed: %v", compErr)
+			}
+			return aerr
+		}
+		item.currentPerm = item.desiredPerm
+	}
+	return nil
+}
+
+// restoreMembersReadOnly 失败补偿:把所有计划成员确定性重置回双写期只读状态
+// (缺失成员补回 read,已提升成员降回 read,已是 read 的 no-op)。
+func restoreMembersReadOnly(ctx context.Context, e *metaSync, plan []*memberRolePlanItem) error {
+	var firstErr error
+	for _, item := range plan {
+		if err := e.setCollaboratorRole(ctx, item.targetUser, "read"); err != nil {
+			if firstErr == nil {
+				firstErr = errors.Wrapf(err, "restore target collaborator %s to read", item.targetUser)
+			}
+		}
+	}
+	return firstErr
+}
+
+// applyCollaboratorRole 已确认成员存在且角色需变更:先移除再按期望角色添加。
+func (e *metaSync) applyCollaboratorRole(ctx context.Context, username, desired string) error {
+	owner, repo := e.tgtOwnerRepo()
+	if err := e.meta.RemoveCollaborator(ctx, e.tgtPlat, owner, repo, username); err != nil {
+		return errors.Wrapf(err, "remove target collaborator %s", username)
+	}
+	if err := e.meta.AddCollaborator(ctx, e.tgtPlat, owner, repo, username, sdkprov.AddCollaboratorOptions{Permission: desired}); err != nil {
+		return errors.Wrapf(err, "add target collaborator %s", username)
 	}
 	return nil
 }
