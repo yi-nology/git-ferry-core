@@ -59,6 +59,15 @@ func (s *Service) PrepareMigration(ctx context.Context, campaignID uint) (*migra
 	if len(repos) == 0 {
 		return nil, migrationInvalid("campaign has no repos; add one first")
 	}
+	// preflight:源仓不得同时绑定其它非终态活动(映射身份键全局唯一)。
+	for _, mr := range repos {
+		if mr == nil {
+			continue
+		}
+		if err := s.ensureMigrationSourceRepoUnbound(ctx, campaignID, mr.SourceRepoKey); err != nil {
+			return nil, err
+		}
+	}
 
 	report := &migration.PrepareReport{CampaignID: c.ID, Passed: true}
 	for _, mr := range repos {
@@ -106,6 +115,25 @@ func (s *Service) prepareRepo(ctx context.Context, c *model.MigrationCampaign, p
 		return err
 	}
 	s.finishMigrationRun(ctx, run, model.MigrationRunStatusSuccess, "prepared", nil)
+	return nil
+}
+
+// initializeMigrationEventWatermark 在种子开始前记录源仓 webhook 历史最大 ID
+// 作为 EventWatermark 起点:迁移前的历史事件不回放,种子/迁移期间新到达的事件
+// 由补偿扫描按水位补齐。已有非零水位(prepare 重试)保留,避免跳过失败尝试期间的事件。
+func (s *Service) initializeMigrationEventWatermark(ctx context.Context, mr *model.MigrationRepo) error {
+	if mr == nil || mr.EventWatermark != 0 || s.migrationRepos == nil ||
+		s.webhooks == nil || s.webhooks.eventRepository == nil {
+		return nil
+	}
+	maxID, err := s.webhooks.eventRepository.MaxEventIDByRepo(ctx, mr.SourceRepoKey)
+	if err != nil {
+		return errors.Wrap(err, "max source webhook event id")
+	}
+	if err := s.migrationRepos.UpdateFields(ctx, mr.ID, map[string]any{"event_watermark": maxID}); err != nil {
+		return errors.Wrap(err, "persist migration event watermark")
+	}
+	mr.EventWatermark = maxID
 	return nil
 }
 
@@ -292,6 +320,11 @@ func (s *Service) prepareRepoSteps(ctx context.Context, c *model.MigrationCampai
 	}
 
 	// 5) Git 种子全量同步(在 phase 切换前完成;失败保持 prepare 可重试)。
+	// 种子开始前以源仓历史 webhook 事件最大 ID 初始化事件水位:迁移前历史不重放,
+	// 种子期间到达的新事件由补偿扫描按水位安全回放。
+	if err := s.initializeMigrationEventWatermark(ctx, mr); err != nil {
+		return err
+	}
 	seedRun, err := s.startMigrationRun(ctx, c.ID, mr.ID, model.MigrationRunKindSeedGit, "prepare", "task="+taskKey)
 	if err != nil {
 		return err

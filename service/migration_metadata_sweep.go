@@ -28,8 +28,12 @@ type migrationSweepSummary struct {
 	Created      int      `json:"created"`
 	Updated      int      `json:"updated"`
 	Deleted      int      `json:"deleted"`
-	Warnings     []string `json:"warnings"`
+	Warnings     []string `json:"warnings"` // drift/deletion/source_missing/target_drift 告警
 	WarningCount int      `json:"warning_count"`
+	// Degraded 元数据降级说明(release assets/draft MR/未映射成员等),
+	// 与 drift 告警分离,不触发 migration.drift outbox。
+	Degraded      []string `json:"degraded"`
+	DegradedCount int      `json:"degraded_count"`
 }
 
 // sweepMetaCounter 包装 migrationMetadata 统计回扫期间的目标写入次数。
@@ -107,7 +111,7 @@ func (c *sweepMetaCounter) UpdateIssue(ctx context.Context, p *model.Platform, o
 func (c *sweepMetaCounter) CloseIssue(ctx context.Context, p *model.Platform, owner, repo, number string) (*sdkmodel.Issue, error) {
 	v, err := c.migrationMetadata.CloseIssue(ctx, p, owner, repo, number)
 	if err == nil {
-		c.deleted++
+		c.updated++
 	}
 	return v, err
 }
@@ -171,7 +175,7 @@ func (c *sweepMetaCounter) UpdateCRLabels(ctx context.Context, p *model.Platform
 func (c *sweepMetaCounter) CloseCR(ctx context.Context, p *model.Platform, owner, repo, number string) (*sdkmodel.ChangeRequest, error) {
 	v, err := c.migrationMetadata.CloseCR(ctx, p, owner, repo, number)
 	if err == nil {
-		c.deleted++
+		c.updated++
 	}
 	return v, err
 }
@@ -280,9 +284,17 @@ func (c *sweepMetaCounter) RemoveCollaborator(ctx context.Context, p *model.Plat
 	return err
 }
 
+func setMigrationFirstErr(dst *error, err error) {
+	if err != nil && *dst == nil {
+		*dst = err
+	}
+}
+
 // scheduleDueMigrationSweeps 对到期的活动内仓库对入队周期回扫作业:
 // 依据 policy.SweepIntervalSec(默认 300s)与 MetadataWatermark 判断到期,
 // 且通过 HasActiveSweep 避免已有待执行/执行中回扫时重复入队。
+// 检查+入队在活动锁(lockMigrationCampaign,进程闸门+Redis 跨实例)内串行执行,
+// 避免多副本同时看到无 active sweep 而重复入队;锁冲突跳过该仓库不中断其它仓库。
 func (s *Service) scheduleDueMigrationSweeps(ctx context.Context, now time.Time) (int, error) {
 	if s == nil || s.migrationRepos == nil || s.migrationCampaigns == nil || s.migrationJobs == nil {
 		return 0, nil
@@ -295,59 +307,89 @@ func (s *Service) scheduleDueMigrationSweeps(ctx context.Context, now time.Time)
 		now = time.Now()
 	}
 	enqueued := 0
+	var firstErr error
 	for _, mr := range repos {
 		if mr == nil {
 			continue
 		}
-		c, cerr := s.migrationCampaigns.Get(ctx, mr.CampaignID)
-		if cerr != nil {
-			if errors.Is(cerr, repository.ErrNotFound) {
-				continue
+		if ctx.Err() != nil {
+			setMigrationFirstErr(&firstErr, ctx.Err())
+			break
+		}
+		func() {
+			release, lerr := s.lockMigrationCampaign(ctx, mr.CampaignID)
+			if lerr != nil {
+				if errors.Is(lerr, ErrMigrationConflict) {
+					return // 其它实例正在操作该活动:跳过本轮,下轮重试
+				}
+				setMigrationFirstErr(&firstErr, lerr)
+				return
 			}
-			return enqueued, errors.Wrap(cerr, "load migration campaign")
-		}
-		if !migrationPhaseAllowsMetadataSync(c.Phase) {
-			continue
-		}
-		policy, perr := model.ParseMigrationPolicy(c.Policy)
-		if perr != nil {
-			return enqueued, perr
-		}
-		if len(policy.MetadataTypes) == 0 {
-			continue
-		}
-		interval := policy.SweepIntervalSec
-		if interval <= 0 {
-			interval = migrationDefaultSweepIntervalSec
-		}
-		if wm := strings.TrimSpace(mr.MetadataWatermark); wm != "" {
-			if ts, terr := time.Parse(time.RFC3339, wm); terr == nil {
-				if now.Sub(ts) < time.Duration(interval)*time.Second {
-					continue
+			defer release()
+
+			// 持锁后重新加载最新状态,避免使用加锁前快照。
+			freshMR, gerr := s.migrationRepos.Get(ctx, mr.ID)
+			if gerr != nil {
+				if errors.Is(gerr, repository.ErrNotFound) {
+					return
+				}
+				setMigrationFirstErr(&firstErr, errors.Wrap(gerr, "reload migration repo"))
+				return
+			}
+			c, cerr := s.migrationCampaigns.Get(ctx, freshMR.CampaignID)
+			if cerr != nil {
+				if errors.Is(cerr, repository.ErrNotFound) {
+					return
+				}
+				setMigrationFirstErr(&firstErr, errors.Wrap(cerr, "load migration campaign"))
+				return
+			}
+			if !migrationPhaseAllowsMetadataSync(c.Phase) || !migrationPhaseAllowsMetadataSync(freshMR.State) {
+				return
+			}
+			policy, perr := model.ParseMigrationPolicy(c.Policy)
+			if perr != nil {
+				setMigrationFirstErr(&firstErr, perr)
+				return
+			}
+			if len(policy.MetadataTypes) == 0 {
+				return
+			}
+			interval := policy.SweepIntervalSec
+			if interval <= 0 {
+				interval = migrationDefaultSweepIntervalSec
+			}
+			if wm := strings.TrimSpace(freshMR.MetadataWatermark); wm != "" {
+				if ts, terr := time.Parse(time.RFC3339, wm); terr == nil {
+					if now.Sub(ts) < time.Duration(interval)*time.Second {
+						return
+					}
 				}
 			}
-		}
-		active, herr := s.migrationJobs.HasActiveSweep(ctx, mr.ID)
-		if herr != nil {
-			return enqueued, errors.Wrap(herr, "check active migration sweep")
-		}
-		if active {
-			continue
-		}
-		job := &model.MigrationEventJob{
-			CampaignID: c.ID,
-			RepoID:     mr.ID,
-			Kind:       model.MigrationEventKindSweep,
-			ObjectType: "repo",
-			SourceKey:  strconv.FormatUint(uint64(mr.ID), 10),
-			Status:     model.MigrationEventStatusPending,
-		}
-		if eerr := s.migrationJobs.EnqueueSweep(ctx, job); eerr != nil {
-			return enqueued, errors.Wrap(eerr, "enqueue migration sweep job")
-		}
-		enqueued++
+			active, herr := s.migrationJobs.HasActiveSweep(ctx, freshMR.ID)
+			if herr != nil {
+				setMigrationFirstErr(&firstErr, errors.Wrap(herr, "check active migration sweep"))
+				return
+			}
+			if active {
+				return
+			}
+			job := &model.MigrationEventJob{
+				CampaignID: c.ID,
+				RepoID:     freshMR.ID,
+				Kind:       model.MigrationEventKindSweep,
+				ObjectType: "repo",
+				SourceKey:  strconv.FormatUint(uint64(freshMR.ID), 10),
+				Status:     model.MigrationEventStatusPending,
+			}
+			if eerr := s.migrationJobs.EnqueueSweep(ctx, job); eerr != nil {
+				setMigrationFirstErr(&firstErr, errors.Wrap(eerr, "enqueue migration sweep job"))
+				return
+			}
+			enqueued++
+		}()
 	}
-	return enqueued, nil
+	return enqueued, firstErr
 }
 
 // applySweepJob 应用单条回扫作业。
@@ -376,6 +418,21 @@ func (s *Service) SweepMigrationRepo(ctx context.Context, repoID uint) error {
 			return ErrMigrationNotFound
 		}
 		return errors.Wrap(err, "load migration repo")
+	}
+	// 回扫与 Prepare/Verify/Cutover/其它回扫按活动串行:同实例排队,跨实例冲突
+	// 返回 ErrMigrationConflict 由 worker 重排重试;重复回扫串行后幂等收敛。
+	release, lerr := s.lockMigrationCampaign(ctx, mr.CampaignID)
+	if lerr != nil {
+		return lerr
+	}
+	defer release()
+	// 持锁后重新加载最新阶段/策略/水位。
+	mr, err = s.migrationRepos.Get(ctx, repoID)
+	if err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			return ErrMigrationNotFound
+		}
+		return errors.Wrap(err, "reload migration repo")
 	}
 	c, err := s.migrationCampaigns.Get(ctx, mr.CampaignID)
 	if err != nil {
@@ -426,10 +483,16 @@ func (s *Service) SweepMigrationRepo(ctx context.Context, repoID uint) error {
 		Updated:  counter.updated,
 		Deleted:  counter.deleted,
 		Warnings: []string{},
+		Degraded: []string{},
 	}
-	summary.Warnings = append(summary.Warnings, ms.degraded...)
-	summary.Warnings = append(summary.Warnings, warnings...)
+	if len(warnings) > 0 {
+		summary.Warnings = append(summary.Warnings, warnings...)
+	}
 	summary.WarningCount = len(summary.Warnings)
+	if len(ms.degraded) > 0 {
+		summary.Degraded = append(summary.Degraded, ms.degraded...)
+	}
+	summary.DegradedCount = len(summary.Degraded)
 	raw, _ := json.Marshal(summary)
 
 	now := time.Now()
@@ -452,6 +515,8 @@ func (s *Service) SweepMigrationRepo(ctx context.Context, repoID uint) error {
 			"deleted":            summary.Deleted,
 			"warnings":           summary.Warnings,
 			"warning_count":      summary.WarningCount,
+			"degraded":           summary.Degraded,
+			"degraded_count":     summary.DegradedCount,
 			"metadata_watermark": watermark,
 		})
 	}
@@ -612,7 +677,13 @@ func (p *metadataDeletePropagator) targetIssueComments(ctx context.Context, issu
 	}
 	list, err := p.ms.meta.ListIssueComments(ctx, p.ms.tgtPlat, p.tgtOwner, p.tgtRepo, issueNumber)
 	if err != nil {
-		return nil, errors.Wrapf(err, "list target issue comments for #%s", issueNumber)
+		if isMigrationNotFound(err) {
+			// 保留映射可能指向已不存在的目标父对象(陈旧映射):按无评论处理,
+			// 不因单个陈旧目标中断整次回扫。
+			list = nil
+		} else {
+			return nil, errors.Wrapf(err, "list target issue comments for #%s", issueNumber)
+		}
 	}
 	p.tgtIssueComments[issueNumber] = list
 	return list, nil
@@ -624,7 +695,11 @@ func (p *metadataDeletePropagator) targetCRNotes(ctx context.Context, crNumber s
 	}
 	list, err := p.ms.meta.ListCRNotes(ctx, p.ms.tgtPlat, p.tgtOwner, p.tgtRepo, crNumber)
 	if err != nil {
-		return nil, errors.Wrapf(err, "list target change request notes for !%s", crNumber)
+		if isMigrationNotFound(err) {
+			list = nil
+		} else {
+			return nil, errors.Wrapf(err, "list target change request notes for !%s", crNumber)
+		}
 	}
 	p.tgtCRNotes[crNumber] = list
 	return list, nil

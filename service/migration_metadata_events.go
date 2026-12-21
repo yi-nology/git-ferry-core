@@ -189,73 +189,100 @@ func (s *Service) scanMissedMigrationEvents(ctx context.Context) (int, error) {
 		return 0, errors.Wrap(err, "list active migration repos")
 	}
 	enqueued := 0
+	var firstErr error
 	for _, mr := range repos {
 		if mr == nil {
 			continue
 		}
-		c, cerr := s.migrationCampaigns.Get(ctx, mr.CampaignID)
-		if cerr != nil {
-			if errors.Is(cerr, repository.ErrNotFound) {
-				continue
-			}
-			return enqueued, errors.Wrap(cerr, "load migration campaign")
+		if ctx.Err() != nil {
+			setMigrationFirstErr(&firstErr, ctx.Err())
+			break
 		}
-		if !migrationPhaseAllowsMetadataSync(c.Phase) {
+		n, rerr := s.scanMigrationRepoEvents(ctx, mr)
+		enqueued += n
+		if rerr != nil {
+			// 单仓库失败不阻断其它仓库扫描:记录首个错误后继续。
+			setMigrationFirstErr(&firstErr, rerr)
+		}
+	}
+	return enqueued, firstErr
+}
+
+// scanMigrationRepoEvents 补偿扫描单个仓库对:按 EventWatermark 游标补齐漏投事件
+// 并推进水位;返回本仓库新入队作业数。
+func (s *Service) scanMigrationRepoEvents(ctx context.Context, mr *model.MigrationRepo) (int, error) {
+	c, cerr := s.migrationCampaigns.Get(ctx, mr.CampaignID)
+	if cerr != nil {
+		if errors.Is(cerr, repository.ErrNotFound) {
+			return 0, nil
+		}
+		return 0, errors.Wrap(cerr, "load migration campaign")
+	}
+	if !migrationPhaseAllowsMetadataSync(c.Phase) {
+		return 0, nil
+	}
+	policy, perr := model.ParseMigrationPolicy(c.Policy)
+	if perr != nil {
+		return 0, perr
+	}
+	if len(policy.MetadataTypes) == 0 {
+		return 0, nil
+	}
+	maxID, merr := s.webhooks.eventRepository.MaxEventIDByRepo(ctx, mr.SourceRepoKey)
+	if merr != nil {
+		return 0, errors.Wrapf(merr, "max webhook event id for %s", mr.SourceRepoKey)
+	}
+	after := mr.EventWatermark
+	if after > maxID {
+		after = maxID
+		if uerr := s.migrationRepos.UpdateFields(ctx, mr.ID, map[string]any{"event_watermark": maxID}); uerr != nil {
+			return 0, errors.Wrap(uerr, "clamp migration event watermark")
+		}
+	}
+	if maxID <= after {
+		return 0, nil
+	}
+	events, lerr := s.webhooks.eventRepository.ListEventsAfter(ctx, mr.SourceRepoKey, after, migrationEventScanBatch)
+	if lerr != nil {
+		return 0, errors.Wrapf(lerr, "list webhook events after %d for %s", after, mr.SourceRepoKey)
+	}
+	enqueued := 0
+	watermark := after
+	persistWatermark := func() error {
+		if watermark <= mr.EventWatermark {
+			return nil
+		}
+		if uerr := s.migrationRepos.UpdateFields(ctx, mr.ID, map[string]any{"event_watermark": watermark}); uerr != nil {
+			return errors.Wrap(uerr, "advance migration event watermark")
+		}
+		return nil
+	}
+	for _, ev := range events {
+		if ev == nil {
 			continue
 		}
-		policy, perr := model.ParseMigrationPolicy(c.Policy)
-		if perr != nil {
-			return enqueued, perr
+		if ev.ID > maxID {
+			break
 		}
-		if len(policy.MetadataTypes) == 0 {
-			continue
+		if ctx.Err() != nil {
+			_ = persistWatermark()
+			return enqueued, ctx.Err()
 		}
-		maxID, merr := s.webhooks.eventRepository.MaxEventIDByRepo(ctx, mr.SourceRepoKey)
-		if merr != nil {
-			return enqueued, errors.Wrapf(merr, "max webhook event id for %s", mr.SourceRepoKey)
+		n, eerr := s.enqueueMigrationEventCount(ctx, mr.SourceRepoKey, ev)
+		if eerr != nil {
+			_ = persistWatermark()
+			return enqueued, eerr
 		}
-		after := mr.EventWatermark
-		if after > maxID {
-			after = maxID
-			if uerr := s.migrationRepos.UpdateFields(ctx, mr.ID, map[string]any{"event_watermark": maxID}); uerr != nil {
-				return enqueued, errors.Wrap(uerr, "clamp migration event watermark")
-			}
+		enqueued += n
+		if ev.ID > watermark {
+			watermark = ev.ID
 		}
-		if maxID <= after {
-			continue
-		}
-		events, lerr := s.webhooks.eventRepository.ListEventsAfter(ctx, mr.SourceRepoKey, after, migrationEventScanBatch)
-		if lerr != nil {
-			return enqueued, errors.Wrapf(lerr, "list webhook events after %d for %s", after, mr.SourceRepoKey)
-		}
-		watermark := after
-		for _, ev := range events {
-			if ev == nil {
-				continue
-			}
-			if ev.ID > maxID {
-				break
-			}
-			n, eerr := s.enqueueMigrationEventCount(ctx, mr.SourceRepoKey, ev)
-			if eerr != nil {
-				if watermark > mr.EventWatermark {
-					_ = s.migrationRepos.UpdateFields(ctx, mr.ID, map[string]any{"event_watermark": watermark})
-				}
-				return enqueued, eerr
-			}
-			enqueued += n
-			if ev.ID > watermark {
-				watermark = ev.ID
-			}
-		}
-		if len(events) < migrationEventScanBatch && maxID > watermark {
-			watermark = maxID
-		}
-		if watermark > mr.EventWatermark {
-			if uerr := s.migrationRepos.UpdateFields(ctx, mr.ID, map[string]any{"event_watermark": watermark}); uerr != nil {
-				return enqueued, errors.Wrap(uerr, "advance migration event watermark")
-			}
-		}
+	}
+	if len(events) < migrationEventScanBatch && maxID > watermark {
+		watermark = maxID
+	}
+	if err := persistWatermark(); err != nil {
+		return enqueued, err
 	}
 	return enqueued, nil
 }

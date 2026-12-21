@@ -218,6 +218,38 @@ func (s *Service) UpdateMigrationCampaign(ctx context.Context, id uint, req *mod
 	return c, nil
 }
 
+// ensureMigrationSourceRepoUnbound 校验源仓未被其它非终态搬迁活动绑定:
+// 元数据映射身份键 (source_platform, source_repo, object_type, source_number)
+// 全局唯一(不含 campaign_id),同一源仓同时绑定多个活动会造成映射互串/目标错配。
+// 终态活动(completed/rolled_back/failed)的历史绑定忽略。
+func (s *Service) ensureMigrationSourceRepoUnbound(ctx context.Context, campaignID uint, sourceRepoKey string) error {
+	if s.migrationRepos == nil || s.migrationCampaigns == nil {
+		return nil
+	}
+	rows, err := s.migrationRepos.ListBySourceRepo(ctx, sourceRepoKey)
+	if err != nil {
+		return errors.Wrap(err, "list migration repos by source repo")
+	}
+	for _, row := range rows {
+		if row == nil || row.CampaignID == campaignID {
+			continue
+		}
+		other, cerr := s.migrationCampaigns.Get(ctx, row.CampaignID)
+		if cerr != nil {
+			if errors.Is(cerr, repository.ErrNotFound) {
+				continue
+			}
+			return errors.Wrap(cerr, "load conflicting migration campaign")
+		}
+		if isMigrationTerminalPhase(other.Phase) {
+			continue
+		}
+		return migrationInvalid("source repo %s is already bound to migration campaign %s (phase=%s)",
+			sourceRepoKey, other.Key, other.Phase)
+	}
+	return nil
+}
+
 func (s *Service) AddMigrationRepo(ctx context.Context, campaignID uint, req *model.AddMigrationRepoRequest) (*model.MigrationRepo, error) {
 	c, err := s.GetMigrationCampaign(ctx, campaignID)
 	if err != nil {
@@ -243,6 +275,9 @@ func (s *Service) AddMigrationRepo(ctx context.Context, campaignID uint, req *mo
 	if _, err := s.migrationRepos.FindByCampaignAndSource(ctx, campaignID, req.SourceRepoKey); err == nil {
 		return nil, migrationInvalid("source repo already exists in this campaign")
 	} else if !errors.Is(err, repository.ErrNotFound) {
+		return nil, err
+	}
+	if err := s.ensureMigrationSourceRepoUnbound(ctx, campaignID, req.SourceRepoKey); err != nil {
 		return nil, err
 	}
 	mr := &model.MigrationRepo{

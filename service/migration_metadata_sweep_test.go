@@ -8,10 +8,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/oekit/concurrency/async"
+	"github.com/oekit/redisx/distlock"
 	"github.com/stretchr/testify/require"
 
 	"github.com/yi-nology/git-ferry-core/model"
 	sdkmodel "github.com/yi-nology/go-git-platform/model"
+	sdkprov "github.com/yi-nology/go-git-platform/provider"
 )
 
 func sweepMetadataTypes() []string {
@@ -149,6 +152,7 @@ func TestMigrationSweep_RepairsTargetDriftAndIsIdempotent(t *testing.T) {
 	require.GreaterOrEqual(t, summary.Updated, 3)
 	require.Equal(t, summary.WarningCount, len(summary.Warnings))
 	require.Zero(t, summary.WarningCount, "clean fixture must not warn: %v", summary.Warnings)
+	require.Zero(t, summary.DegradedCount)
 	require.Zero(t, countOutboxTopic(t, fx.svc, model.OutboxTopicMigrationDrift))
 
 	reloaded, err := fx.svc.migrationRepos.Get(ctx, fx.mr.ID)
@@ -209,7 +213,8 @@ func TestMigrationSweep_DeletePropagationEnabled(t *testing.T) {
 	require.NotNil(t, run)
 	require.Equal(t, model.MigrationRunStatusSuccess, run.Status)
 	summary := parseSweepSummary(t, run)
-	require.GreaterOrEqual(t, summary.Deleted, 5)
+	require.GreaterOrEqual(t, summary.Deleted, 3, "deleted comments/notes/release")
+	require.GreaterOrEqual(t, summary.Updated, 2, "closed issues/MRs counted as state updates")
 	require.Zero(t, summary.WarningCount, "warnings: %v", summary.Warnings)
 
 	fx.fm.resetCounts()
@@ -408,4 +413,88 @@ func TestMigrationSweepPhaseNoop(t *testing.T) {
 
 	err := fx.svc.SweepMigrationRepo(ctx, 999999)
 	require.ErrorIs(t, err, ErrMigrationNotFound)
+}
+
+// TestMigrationSweep_DegradedNotesDoNotPublishDrift 验证降级说明与 drift 告警
+// 分离:仅有 degraded(如 release assets)时不写 migration.drift outbox。
+func TestMigrationSweep_DegradedNotesDoNotPublishDrift(t *testing.T) {
+	fx := setupMigrationSweepFixture(t, true)
+	ctx := context.Background()
+
+	fx.fm.seedRelease("src-group", "app", sdkmodel.ReleaseInfo{
+		TagName: "v2.0.0", Title: "Release 2.0.0", Body: "with assets",
+		Assets: []*sdkmodel.ReleaseAsset{{Name: "app.tar.gz"}},
+	})
+	require.NoError(t, fx.svc.SweepMigrationRepo(ctx, fx.mr.ID))
+
+	run := latestMigrationRunByKind(t, fx.svc, fx.c.ID, model.MigrationRunKindSweep)
+	require.NotNil(t, run)
+	require.Equal(t, model.MigrationRunStatusSuccess, run.Status)
+	summary := parseSweepSummary(t, run)
+	require.Zero(t, summary.WarningCount)
+	require.Empty(t, summary.Warnings)
+	require.Greater(t, summary.DegradedCount, 0)
+	require.Equal(t, summary.DegradedCount, len(summary.Degraded))
+	require.Contains(t, strings.Join(summary.Degraded, "\n"), "release assets not replicated")
+	require.Zero(t, countOutboxTopic(t, fx.svc, model.OutboxTopicMigrationDrift),
+		"degraded notes alone must not publish drift outbox")
+}
+
+// TestMigrationSweep_CampaignLockSerialization 验证回扫调度与执行使用活动锁:
+// 跨实例锁冲突时调度跳过该仓库、回扫返回冲突错误;同实例并发回扫按锁串行。
+func TestMigrationSweep_CampaignLockSerialization(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("cross-instance conflict skips schedule and sweep returns conflict", func(t *testing.T) {
+		fx := setupMigrationSweepFixture(t, true)
+		fx.svc.migrationLocker = fakeRemoteLocker{err: distlock.ErrLockNotAcquired}
+
+		n, err := fx.svc.scheduleDueMigrationSweeps(ctx, time.Now().UTC())
+		require.NoError(t, err, "conflict on one campaign must skip repo without error")
+		require.Equal(t, 0, n)
+		require.EqualValues(t, 0, countMigrationJobs(t, fx.svc))
+
+		err = fx.svc.SweepMigrationRepo(ctx, fx.mr.ID)
+		require.ErrorIs(t, err, ErrMigrationConflict)
+	})
+
+	t.Run("same-instance sweep waits for campaign lock", func(t *testing.T) {
+		fx := setupMigrationSweepFixture(t, true)
+		release, err := fx.svc.lockMigrationCampaign(ctx, fx.c.ID)
+		require.NoError(t, err)
+
+		done := make(chan error, 1)
+		async.GoSafe(func() { done <- fx.svc.SweepMigrationRepo(ctx, fx.mr.ID) })
+		select {
+		case serr := <-done:
+			release()
+			t.Fatalf("sweep should wait for campaign lock, returned %v", serr)
+		case <-time.After(40 * time.Millisecond):
+		}
+		release()
+		select {
+		case serr := <-done:
+			require.NoError(t, serr)
+		case <-time.After(5 * time.Second):
+			t.Fatal("sweep did not finish after campaign lock release")
+		}
+		require.EqualValues(t, 1, countMigrationRuns(t, fx.svc, fx.mr.ID, model.MigrationRunKindSweep))
+	})
+}
+
+// TestMigrationSweep_ToleratesStaleTargetParentNotFound 验证遍历保留映射的
+// 陈旧目标父对象时 ListIssueComments 返回 not-found 不会中断整次回扫。
+func TestMigrationSweep_ToleratesStaleTargetParentNotFound(t *testing.T) {
+	fx := setupMigrationSweepFixture(t, true)
+	ctx := context.Background()
+
+	bucket := fx.fm.bucket("src-group", "app")
+	delete(bucket.issues, "1")
+	delete(bucket.issues, "2")
+	fx.fm.setMethodError("ListIssueComments", sdkprov.ErrNotFound)
+
+	require.NoError(t, fx.svc.SweepMigrationRepo(ctx, fx.mr.ID))
+	run := latestMigrationRunByKind(t, fx.svc, fx.c.ID, model.MigrationRunKindSweep)
+	require.NotNil(t, run)
+	require.Equal(t, model.MigrationRunStatusSuccess, run.Status)
 }

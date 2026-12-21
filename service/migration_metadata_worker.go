@@ -19,7 +19,18 @@ const (
 	migrationSweepTick = 15 * time.Second
 	// migrationJobWriteTimeout 作业状态回写(Complete/Requeue)脱钩超时上界。
 	migrationJobWriteTimeout = 5 * time.Second
+	// migrationSweepJobTimeout 全量元数据回扫作业处理超时上界(与回扫租约对齐)。
+	migrationSweepJobTimeout = 30 * time.Minute
 )
+
+// migrationJobTimeoutFor 按作业类型返回单条处理超时:回扫 30m(可远超事件作业),
+// 事件作业 2m。
+func migrationJobTimeoutFor(kind string) time.Duration {
+	if kind == model.MigrationEventKindSweep {
+		return migrationSweepJobTimeout
+	}
+	return migrationJobTimeout
+}
 
 // startMigrationWorker 启动后台元数据事件 worker(含补偿扫描与回扫调度)。
 // 生命周期随 Service bgCtx:Stop 取消 bgCtx 后循环退出并由 wg 回收。
@@ -49,6 +60,9 @@ func (s *Service) migrationWorkerLoop(ctx context.Context) {
 	sweepTicker := time.NewTicker(migrationSweepTick)
 	defer sweepTicker.Stop()
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -78,23 +92,45 @@ func (s *Service) processMigrationJobsOnce(ctx context.Context) (int, error) {
 	if s == nil || s.migrationJobs == nil {
 		return 0, errors.New("migration event job repository is not configured")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	now := time.Now()
 	jobs, err := s.migrationJobs.ClaimDue(ctx, s.instanceID, now, migrationJobLease, migrationJobBatch)
 	if err != nil {
 		return 0, errors.Wrap(err, "claim migration event jobs")
 	}
 	processed := 0
-	for _, job := range jobs {
+	for i, job := range jobs {
 		if job == nil {
 			continue
 		}
+		if ctx.Err() != nil {
+			// 停机/取消:尚未开始的已认领作业归还且不消耗 attempt。
+			s.releaseMigrationClaims(ctx, jobs[i:])
+			break
+		}
 		processed++
-		jobCtx, cancel := context.WithTimeout(ctx, migrationJobTimeout)
+		jobCtx, cancel := context.WithTimeout(ctx, migrationJobTimeoutFor(job.Kind))
 		jerr := s.applyMigrationEventJob(jobCtx, job)
 		cancel()
 
-		// 状态回写必须脱离父 ctx 取消(Stop 期间也能完成 requeue/complete)。
+		// 状态回写必须脱离父 ctx 取消(Stop 期间也能完成 complete/release/requeue)。
 		writeCtx, writeCancel := async.DetachedWithTimeout(ctx, migrationJobWriteTimeout)
+		if ctx.Err() != nil {
+			// 停机打断当前作业:已成功则 Complete;未成功则归还认领不扣 attempt,
+			// 本轮剩余已认领作业一并归还,不再继续消耗尝试次数。
+			if jerr == nil {
+				if cerr := s.migrationJobs.Complete(writeCtx, job.ID); cerr != nil {
+					logx.Error("migration metadata job complete failed", "job_id", job.ID, "error", cerr)
+				}
+			} else if rerr := s.migrationJobs.ReleaseClaim(writeCtx, job.ID); rerr != nil {
+				logx.Error("migration metadata job release failed", "job_id", job.ID, "error", rerr)
+			}
+			writeCancel()
+			s.releaseMigrationClaims(ctx, jobs[i+1:])
+			break
+		}
 		if jerr != nil {
 			logx.Warn("migration metadata job failed",
 				"job_id", job.ID, "kind", job.Kind, "object_type", job.ObjectType,
@@ -108,6 +144,23 @@ func (s *Service) processMigrationJobsOnce(ctx context.Context) (int, error) {
 		writeCancel()
 	}
 	return processed, nil
+}
+
+// releaseMigrationClaims 归还一批已认领未处理的作业(停机/取消),不消耗重试预算。
+func (s *Service) releaseMigrationClaims(ctx context.Context, jobs []*model.MigrationEventJob) {
+	if s == nil || s.migrationJobs == nil || len(jobs) == 0 {
+		return
+	}
+	writeCtx, cancel := async.DetachedWithTimeout(ctx, migrationJobWriteTimeout)
+	defer cancel()
+	for _, job := range jobs {
+		if job == nil {
+			continue
+		}
+		if err := s.migrationJobs.ReleaseClaim(writeCtx, job.ID); err != nil {
+			logx.Error("migration metadata job release failed", "job_id", job.ID, "error", err)
+		}
+	}
 }
 
 // applyMigrationEventJob 按作业类型分发:event 走权威回查收敛/删除传播,

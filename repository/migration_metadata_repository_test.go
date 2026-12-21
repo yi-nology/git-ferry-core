@@ -140,14 +140,14 @@ func TestMigrationEventJobRepositoryClaimComplete(t *testing.T) {
 
 	// due pending
 	duePending := &model.MigrationEventJob{
-		CampaignID: 1, RepoID: 1, Kind: model.MigrationEventKindSweep,
+		CampaignID: 1, RepoID: 1, Kind: model.MigrationEventKindEvent,
 		ObjectType: model.MigrationMetadataLabel, SourceKey: "due-pending",
 	}
 	require.NoError(t, r.EnqueueSweep(ctx, duePending))
 
 	// due failed (next_attempt_at 已到)
 	dueFailed := &model.MigrationEventJob{
-		CampaignID: 1, RepoID: 1, Kind: model.MigrationEventKindSweep,
+		CampaignID: 1, RepoID: 1, Kind: model.MigrationEventKindEvent,
 		ObjectType: model.MigrationMetadataLabel, SourceKey: "due-failed",
 		Status: model.MigrationEventStatusFailed, NextAttemptAt: timePtr(now.Add(-time.Minute)),
 	}
@@ -155,7 +155,7 @@ func TestMigrationEventJobRepositoryClaimComplete(t *testing.T) {
 
 	// pending 但尚未到重试时间
 	futurePending := &model.MigrationEventJob{
-		CampaignID: 1, RepoID: 1, Kind: model.MigrationEventKindSweep,
+		CampaignID: 1, RepoID: 1, Kind: model.MigrationEventKindEvent,
 		ObjectType: model.MigrationMetadataLabel, SourceKey: "future-pending",
 		NextAttemptAt: timePtr(now.Add(time.Minute)),
 	}
@@ -163,7 +163,7 @@ func TestMigrationEventJobRepositoryClaimComplete(t *testing.T) {
 
 	// running 且租约仍有效
 	activeRunning := &model.MigrationEventJob{
-		CampaignID: 1, RepoID: 1, Kind: model.MigrationEventKindSweep,
+		CampaignID: 1, RepoID: 1, Kind: model.MigrationEventKindEvent,
 		ObjectType: model.MigrationMetadataLabel, SourceKey: "active-running",
 		Status: model.MigrationEventStatusRunning, Owner: "other",
 		LeaseUntil: timePtr(now.Add(time.Minute)), Attempt: 1,
@@ -172,7 +172,7 @@ func TestMigrationEventJobRepositoryClaimComplete(t *testing.T) {
 
 	// running 且租约过期(崩溃接管)
 	expiredRunning := &model.MigrationEventJob{
-		CampaignID: 1, RepoID: 1, Kind: model.MigrationEventKindSweep,
+		CampaignID: 1, RepoID: 1, Kind: model.MigrationEventKindEvent,
 		ObjectType: model.MigrationMetadataLabel, SourceKey: "expired-running",
 		Status: model.MigrationEventStatusRunning, Owner: "dead",
 		LeaseUntil: timePtr(now.Add(-time.Second)), Attempt: 1,
@@ -308,6 +308,60 @@ func TestMigrationEventJobRepositoryRequeueOrExhaust(t *testing.T) {
 	require.NoError(t, db.First(&stored, backoff4.ID).Error)
 	require.NotNil(t, stored.NextAttemptAt)
 	require.WithinDuration(t, now.Add(240*time.Second), *stored.NextAttemptAt, time.Second)
+}
+
+func TestMigrationEventJobRepositoryClaimSweepLongLeaseAndRelease(t *testing.T) {
+	db := setupMigrationMetadataDB(t)
+	r := NewMigrationEventJobRepository(db)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	sweepJob := &model.MigrationEventJob{
+		CampaignID: 1, RepoID: 1, Kind: model.MigrationEventKindSweep,
+		ObjectType: "repo", SourceKey: "1",
+	}
+	require.NoError(t, r.EnqueueSweep(ctx, sweepJob))
+	eventID := uint(9001)
+	eventJob := &model.MigrationEventJob{
+		CampaignID: 1, RepoID: 2, EventID: &eventID, Kind: model.MigrationEventKindEvent,
+		ObjectType: model.MigrationObjectIssue, SourceKey: "1",
+	}
+	created, err := r.EnqueueEvent(ctx, eventJob)
+	require.NoError(t, err)
+	require.True(t, created)
+
+	baseLease := 2 * time.Minute
+	claimed, err := r.ClaimDue(ctx, "w", now, baseLease, 10)
+	require.NoError(t, err)
+	require.Len(t, claimed, 2)
+	leaseByKind := map[string]time.Time{}
+	for _, j := range claimed {
+		require.NotNil(t, j.LeaseUntil)
+		leaseByKind[j.Kind] = *j.LeaseUntil
+	}
+	require.WithinDuration(t, now.Add(30*time.Minute), leaseByKind[model.MigrationEventKindSweep], time.Second,
+		"sweep job must get long lease (30m)")
+	require.WithinDuration(t, now.Add(2*time.Minute), leaseByKind[model.MigrationEventKindEvent], time.Second,
+		"event job keeps base lease (2m)")
+
+	// ReleaseClaim:归还认领,attempt 回退不消耗重试预算。
+	var claimedEvent *model.MigrationEventJob
+	for _, j := range claimed {
+		if j.ID == eventJob.ID {
+			claimedEvent = j
+		}
+	}
+	require.NotNil(t, claimedEvent)
+	require.Equal(t, 1, claimedEvent.Attempt)
+	require.NoError(t, r.ReleaseClaim(ctx, claimedEvent.ID))
+	var stored model.MigrationEventJob
+	require.NoError(t, db.First(&stored, claimedEvent.ID).Error)
+	require.Equal(t, model.MigrationEventStatusPending, stored.Status)
+	require.Equal(t, 0, stored.Attempt)
+	require.Empty(t, stored.Owner)
+	require.Nil(t, stored.LeaseUntil)
+	require.Nil(t, stored.NextAttemptAt)
+	require.Empty(t, stored.LastError)
 }
 
 func TestMigrationRepoRepositoryListActiveAndBySource(t *testing.T) {

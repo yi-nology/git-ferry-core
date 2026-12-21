@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -197,4 +198,69 @@ func TestMigrationWorker_Lifecycle(t *testing.T) {
 		// Stop 幂等,再次调用不阻塞/不 panic。
 		svc.Stop()
 	})
+}
+
+// blockingIssueMeta 在 GetIssue 阻塞直到 ctx 取消,用于模拟作业执行中停机。
+type blockingIssueMeta struct {
+	migrationMetadata
+	started chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingIssueMeta) GetIssue(ctx context.Context, _ *model.Platform, _, _, _ string) (*sdkmodel.Issue, error) {
+	b.once.Do(func() { close(b.started) })
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// TestMigrationWorker_ShutdownReleasesClaimsWithoutAttemptConsumption 验证作业
+// 执行中停机/ctx 取消:当前作业归还 pending 且不消耗 attempt,不继续处理后续作业。
+func TestMigrationWorker_ShutdownReleasesClaimsWithoutAttemptConsumption(t *testing.T) {
+	fx := setupMigrationEventFixture(t, []string{model.MigrationMetadataIssue}, true)
+	blocker := &blockingIssueMeta{migrationMetadata: fx.fm, started: make(chan struct{})}
+	fx.svc.migMeta = blocker
+
+	job := &model.MigrationEventJob{
+		CampaignID: fx.c.ID, RepoID: fx.mr.ID, Kind: model.MigrationEventKindEvent,
+		ObjectType: model.MigrationObjectIssue, SourceKey: "1",
+		Status: model.MigrationEventStatusPending,
+	}
+	require.NoError(t, fx.svc.db.Create(job).Error)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	var processed int
+	var derr error
+	async.GoSafe(func() {
+		processed, derr = fx.svc.processMigrationJobsOnce(ctx)
+		close(done)
+	})
+	select {
+	case <-blocker.started:
+	case <-time.After(2 * time.Second):
+		cancel()
+		t.Fatal("job did not start")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("processMigrationJobsOnce did not return after cancellation")
+	}
+	require.NoError(t, derr)
+	require.Equal(t, 1, processed)
+
+	var got model.MigrationEventJob
+	require.NoError(t, fx.svc.db.First(&got, job.ID).Error)
+	require.Equal(t, model.MigrationEventStatusPending, got.Status)
+	require.Equal(t, 0, got.Attempt, "shutdown release must not consume attempt budget")
+	require.Empty(t, got.Owner)
+	require.Nil(t, got.LeaseUntil)
+	require.Nil(t, got.NextAttemptAt)
+}
+
+// TestMigrationWorker_TimeoutForKind 验证 sweep 作业使用 30m 超时,事件作业 2m。
+func TestMigrationWorker_TimeoutForKind(t *testing.T) {
+	require.Equal(t, 2*time.Minute, migrationJobTimeoutFor(model.MigrationEventKindEvent))
+	require.Equal(t, 30*time.Minute, migrationJobTimeoutFor(model.MigrationEventKindSweep))
 }

@@ -219,6 +219,18 @@ func (r *MigrationEventJobRepository) EnqueueSweep(ctx context.Context, job *mod
 //   - running 且 lease_until 已过期(崩溃/驱逐后接管)。
 const migrationEventClaimCond = "((status IN (?, ?) AND (next_attempt_at IS NULL OR next_attempt_at <= ?)) OR (status = ? AND lease_until IS NOT NULL AND lease_until < ?))"
 
+// migrationSweepJobLease 回扫作业最小租约:全量元数据回扫可能远超事件作业,
+// 避免运行中被其它 worker 误判过期接管。
+const migrationSweepJobLease = 30 * time.Minute
+
+// migrationLeaseForKind 按作业类型取租约:回扫至少 30m,事件沿用调用方给定租约。
+func migrationLeaseForKind(kind string, base time.Duration) time.Duration {
+	if kind == model.MigrationEventKindSweep && base < migrationSweepJobLease {
+		return migrationSweepJobLease
+	}
+	return base
+}
+
 // HasActiveSweep 判断仓库对是否已有待执行/执行中的回扫作业(pending/running),
 // 避免调度周期重复入队回扫。
 func (r *MigrationEventJobRepository) HasActiveSweep(ctx context.Context, repoID uint) (bool, error) {
@@ -245,7 +257,7 @@ func (r *MigrationEventJobRepository) ClaimDue(ctx context.Context, owner string
 	}
 	claimed := make([]*model.MigrationEventJob, 0, len(candidates))
 	for _, job := range candidates {
-		leaseUntil := now.Add(lease)
+		leaseUntil := now.Add(migrationLeaseForKind(job.Kind, lease))
 		res := db.Model(&model.MigrationEventJob{}).
 			Where("id = ? AND "+migrationEventClaimCond,
 				job.ID,
@@ -280,6 +292,20 @@ func (r *MigrationEventJobRepository) Complete(ctx context.Context, jobID uint) 
 			"status":      model.MigrationEventStatusSucceeded,
 			"lease_until": nil,
 			"last_error":  "",
+		}).Error
+}
+
+// ReleaseClaim 归还已认领但未处理完的作业(进程停机/取消):回到 pending、
+// 清 owner/lease/next_attempt_at,并回退本次 claim 的 attempt(不消耗重试预算)。
+func (r *MigrationEventJobRepository) ReleaseClaim(ctx context.Context, jobID uint) error {
+	return r.db.WithContext(contextx.OrBackground(ctx)).Model(&model.MigrationEventJob{}).
+		Where("id = ? AND status = ?", jobID, model.MigrationEventStatusRunning).
+		Updates(map[string]any{
+			"status":          model.MigrationEventStatusPending,
+			"owner":           "",
+			"lease_until":     nil,
+			"next_attempt_at": nil,
+			"attempt":         gorm.Expr("CASE WHEN attempt > 0 THEN attempt - 1 ELSE 0 END"),
 		}).Error
 }
 

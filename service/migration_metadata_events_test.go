@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -258,16 +259,17 @@ func TestMigrationEvents_ReceiveWebhookEnqueuesJobs(t *testing.T) {
 			MetadataTypes: []string{model.MigrationMetadataIssue}, CallbackURL: "https://ferry.example/hook2",
 		})
 		require.NoError(t, err)
-		mr2, err := fx.svc.AddMigrationRepo(ctx, c2.ID, &model.AddMigrationRepoRequest{
-			SourceRepoKey: fx.srcRepo.Key, TargetOwner: "dst-group", TargetName: "app2",
-		})
-		require.NoError(t, err)
 		require.NoError(t, fx.svc.migrationCampaigns.UpdateFields(ctx, c2.ID, map[string]any{
 			"phase": model.MigrationPhaseDualWrite,
 		}))
-		require.NoError(t, fx.svc.migrationRepos.UpdateFields(ctx, mr2.ID, map[string]any{
-			"state": model.MigrationPhaseDualWrite,
-		}))
+		// 模拟遗留/旁路写入的重复绑定(AddMigrationRepo 现在会拒绝同源仓绑定到
+		// 第二个非终态活动;此处绕过守卫直接落库验证入队仍按 repo_id 隔离)。
+		mr2 := &model.MigrationRepo{
+			CampaignID: c2.ID, SourceRepoKey: fx.srcRepo.Key,
+			TargetOwner: "dst-group", TargetName: "app2",
+			State: model.MigrationPhaseDualWrite,
+		}
+		require.NoError(t, fx.svc.migrationRepos.Create(ctx, mr2))
 
 		deliverGitLabWebhook(t, fx.svc, fx.srcRepo.Key, secret, "evt-two-campaigns", gitlabIssueWebhookBody(8, "update"))
 		require.Len(t, listMigrationJobsByRepo(t, fx.svc, fx.mr.ID, 10), 1)
@@ -618,4 +620,148 @@ func TestMigrationProcessEvent_CRComments(t *testing.T) {
 	tgt301 := getMappingRow(t, fx.svc, model.MigrationObjectCRComment, "301").TargetNumber
 	require.EqualValues(t, 1, fx.fm.writeCount("DeleteCRNote"))
 	require.Nil(t, findFakeCommentByID(fx.fm.crNotes("dst-group", "app", tgtMRNum), tgt301))
+}
+
+// TestMigrationEvents_PrepareInitializesEventWatermark 验证 prepare 在种子开始前
+// 用源仓历史 webhook 事件最大 ID 初始化 EventWatermark:历史事件不回放,
+// prepare 之后到达的事件由扫描按水位补齐。
+func TestMigrationEvents_PrepareInitializesEventWatermark(t *testing.T) {
+	fx := setupMigrationParityFixture(t, []string{model.MigrationMetadataIssue}, nil)
+	ctx := context.Background()
+
+	_ = createWebhookEventRow(t, fx.svc, fx.srcRepo.Key, "prep-hist-1", "issue.updated",
+		gitlabIssueWebhookBody(1, "update"))
+	e2 := createWebhookEventRow(t, fx.svc, fx.srcRepo.Key, "prep-hist-2", "issue.updated",
+		gitlabIssueWebhookBody(1, "update"))
+
+	rep, err := fx.svc.PrepareMigration(ctx, fx.c.ID)
+	require.NoError(t, err)
+	require.True(t, rep.Passed, "prepare report: %+v", rep)
+
+	mr, err := fx.svc.migrationRepos.Get(ctx, fx.mr.ID)
+	require.NoError(t, err)
+	require.Equal(t, e2.ID, mr.EventWatermark, "prepare must initialize event watermark to history max id")
+	require.Equal(t, model.MigrationPhaseDualWrite, mr.State)
+
+	// prepare 之后的新事件可被扫描到,历史事件不重放入队。
+	e3 := createWebhookEventRow(t, fx.svc, fx.srcRepo.Key, "prep-after-1", "issue.updated",
+		gitlabIssueWebhookBody(2, "update"))
+	n, err := fx.svc.scanMissedMigrationEvents(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 1, n, "only the post-prepare event should be enqueued")
+	jobs := listMigrationJobsByRepo(t, fx.svc, fx.mr.ID, 10)
+	require.Len(t, jobs, 1)
+	require.NotNil(t, jobs[0].EventID)
+	require.Equal(t, e3.ID, *jobs[0].EventID)
+	require.Equal(t, "2", jobs[0].SourceKey)
+
+	mr, err = fx.svc.migrationRepos.Get(ctx, fx.mr.ID)
+	require.NoError(t, err)
+	require.Equal(t, e3.ID, mr.EventWatermark)
+}
+
+// TestAddMigrationRepo_RejectsSourceRepoBoundByOtherActiveCampaign 验证同一源仓
+// 不能被两个非终态活动同时绑定(AddMigrationRepo 守卫 + Prepare preflight)。
+func TestAddMigrationRepo_RejectsSourceRepoBoundByOtherActiveCampaign(t *testing.T) {
+	svc, _, _ := newMigrationTestService(t)
+	ctx := context.Background()
+	srcPlat, tgtPlat, srcRepo := seedMigrationPlatforms(t, svc)
+
+	c1, err := svc.CreateMigrationCampaign(ctx, &model.CreateMigrationCampaignRequest{
+		ProjectID: 1, Name: "c1", SourcePlatformID: srcPlat.ID, TargetPlatformID: tgtPlat.ID,
+		CallbackURL: "https://ferry.example/hook",
+	})
+	require.NoError(t, err)
+	_, err = svc.AddMigrationRepo(ctx, c1.ID, &model.AddMigrationRepoRequest{
+		SourceRepoKey: srcRepo.Key, TargetOwner: "dst-group", TargetName: "app",
+	})
+	require.NoError(t, err)
+
+	c2, err := svc.CreateMigrationCampaign(ctx, &model.CreateMigrationCampaignRequest{
+		ProjectID: 1, Name: "c2", SourcePlatformID: srcPlat.ID, TargetPlatformID: tgtPlat.ID,
+		CallbackURL: "https://ferry.example/hook2",
+	})
+	require.NoError(t, err)
+	_, err = svc.AddMigrationRepo(ctx, c2.ID, &model.AddMigrationRepoRequest{
+		SourceRepoKey: srcRepo.Key, TargetOwner: "dst-group", TargetName: "app",
+	})
+	require.ErrorIs(t, err, ErrMigrationInvalid)
+	require.Contains(t, err.Error(), "already bound")
+
+	// 终态活动的历史绑定不阻塞新活动。
+	require.NoError(t, svc.migrationCampaigns.UpdateFields(ctx, c1.ID, map[string]any{
+		"phase": model.MigrationPhaseCompleted,
+	}))
+	mr2, err := svc.AddMigrationRepo(ctx, c2.ID, &model.AddMigrationRepoRequest{
+		SourceRepoKey: srcRepo.Key, TargetOwner: "dst-group", TargetName: "app",
+	})
+	require.NoError(t, err)
+	require.Equal(t, model.MigrationRepoStatePending, mr2.State)
+
+	// Prepare preflight:绕过 AddMigrationRepo 直接落库的重复绑定必须被拒绝。
+	c3, err := svc.CreateMigrationCampaign(ctx, &model.CreateMigrationCampaignRequest{
+		ProjectID: 1, Name: "c3", SourcePlatformID: srcPlat.ID, TargetPlatformID: tgtPlat.ID,
+		CallbackURL: "https://ferry.example/hook3",
+	})
+	require.NoError(t, err)
+	require.NoError(t, svc.migrationRepos.Create(ctx, &model.MigrationRepo{
+		CampaignID: c3.ID, SourceRepoKey: srcRepo.Key,
+		TargetOwner: "dst-group", TargetName: "app3", State: model.MigrationRepoStatePending,
+	}))
+	_, err = svc.PrepareMigration(ctx, c3.ID)
+	require.ErrorIs(t, err, ErrMigrationInvalid)
+	require.Contains(t, err.Error(), "already bound")
+}
+
+// TestMigrationEvents_ScanAndScheduleAccumulateRepoErrors 验证扫描/调度按仓库
+// 累计首个错误并继续处理其它仓库,不因单个仓库异常中断整轮。
+func TestMigrationEvents_ScanAndScheduleAccumulateRepoErrors(t *testing.T) {
+	fx := setupMigrationEventFixture(t, []string{model.MigrationMetadataIssue}, true)
+	ctx := context.Background()
+
+	require.NoError(t, fx.svc.db.Create(&model.Repo{
+		Key: "src/app2", ProjectID: 1, Name: "app2", PlatformID: fx.srcPlat.ID,
+		Platform: model.PlatformTypeGitLab, PlatformOwner: "src-group", PlatformRepo: "app2",
+	}).Error)
+	c2, err := fx.svc.CreateMigrationCampaign(ctx, &model.CreateMigrationCampaignRequest{
+		ProjectID: 1, Name: "second-ok", SourcePlatformID: fx.srcPlat.ID, TargetPlatformID: fx.tgtPlat.ID,
+		MetadataTypes: []string{model.MigrationMetadataIssue}, CallbackURL: "https://ferry.example/hook2",
+	})
+	require.NoError(t, err)
+	mr2, err := fx.svc.AddMigrationRepo(ctx, c2.ID, &model.AddMigrationRepoRequest{
+		SourceRepoKey: "src/app2", TargetOwner: "dst-group", TargetName: "app2",
+	})
+	require.NoError(t, err)
+	require.NoError(t, fx.svc.migrationCampaigns.UpdateFields(ctx, c2.ID, map[string]any{
+		"phase": model.MigrationPhaseDualWrite,
+	}))
+	require.NoError(t, fx.svc.migrationRepos.UpdateFields(ctx, mr2.ID, map[string]any{
+		"state": model.MigrationPhaseDualWrite,
+	}))
+	// 损坏首个活动的策略 JSON,第二个活动保持正常。
+	require.NoError(t, fx.svc.migrationCampaigns.UpdateFields(ctx, fx.c.ID, map[string]any{
+		"policy": "{broken",
+	}))
+	ev2 := createWebhookEventRow(t, fx.svc, "src/app2", "accum-1", "issue.updated",
+		gitlabIssueWebhookBody(4, "update"))
+
+	n, err := fx.svc.scanMissedMigrationEvents(ctx)
+	require.Error(t, err, "broken first repo error must be returned")
+	require.Equal(t, 1, n, "healthy second repo must still be scanned")
+	jobs := listMigrationJobsByRepo(t, fx.svc, mr2.ID, 10)
+	require.Len(t, jobs, 1)
+	require.NotNil(t, jobs[0].EventID)
+	require.Equal(t, ev2.ID, *jobs[0].EventID)
+
+	n, err = fx.svc.scheduleDueMigrationSweeps(ctx, time.Now().UTC())
+	require.Error(t, err, "broken first repo error must be returned")
+	require.Equal(t, 1, n, "healthy second repo must still be scheduled")
+	jobs = listMigrationJobsByRepo(t, fx.svc, mr2.ID, 10)
+	sweepJobs := 0
+	for _, j := range jobs {
+		if j.Kind == model.MigrationEventKindSweep {
+			sweepJobs++
+		}
+	}
+	require.Equal(t, 1, sweepJobs)
 }
