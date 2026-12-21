@@ -291,6 +291,26 @@ func (s *Service) AddMigrationRepo(ctx context.Context, campaignID uint, req *mo
 	return mr, nil
 }
 
+// ListMigrationRepos 列出活动下的全部仓库对(campaign 不存在返回 ErrMigrationNotFound)。
+func (s *Service) ListMigrationRepos(ctx context.Context, campaignID uint) ([]*model.MigrationRepo, error) {
+	if _, err := s.GetMigrationCampaign(ctx, campaignID); err != nil {
+		return nil, err
+	}
+	return s.migrationRepos.ListByCampaign(ctx, campaignID)
+}
+
+// GetMigrationRepo 按 ID 取搬迁仓库对;不存在映射为 ErrMigrationNotFound。
+func (s *Service) GetMigrationRepo(ctx context.Context, repoID uint) (*model.MigrationRepo, error) {
+	mr, err := s.migrationRepos.Get(ctx, repoID)
+	if err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			return nil, ErrMigrationNotFound
+		}
+		return nil, err
+	}
+	return mr, nil
+}
+
 func (s *Service) ListMigrationRuns(ctx context.Context, campaignID, repoID uint, offset, limit int) ([]*model.MigrationRun, int64, error) {
 	return s.migrationRuns.ListByCampaign(ctx, campaignID, repoID, offset, limit)
 }

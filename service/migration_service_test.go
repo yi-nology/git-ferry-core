@@ -895,3 +895,36 @@ func TestRollbackMigration_RejectsTerminalPhase(t *testing.T) {
 	require.Equal(t, model.MigrationRunStatusFailed, run.Status)
 	require.NotNil(t, run.FinishedAt)
 }
+
+func TestListMigrationReposAndGetMigrationRepo(t *testing.T) {
+	svc, _, _ := newMigrationTestService(t)
+	ctx := context.Background()
+	src, tgt, repo := seedMigrationPlatforms(t, svc)
+
+	c, err := svc.CreateMigrationCampaign(ctx, &model.CreateMigrationCampaignRequest{
+		ProjectID: 1, Name: "m-list-repos", SourcePlatformID: src.ID, TargetPlatformID: tgt.ID,
+	})
+	require.NoError(t, err)
+	mr, err := svc.AddMigrationRepo(ctx, c.ID, &model.AddMigrationRepoRequest{
+		SourceRepoKey: repo.Key, TargetOwner: "dst-group", TargetName: "app",
+	})
+	require.NoError(t, err)
+
+	repos, err := svc.ListMigrationRepos(ctx, c.ID)
+	require.NoError(t, err)
+	require.Len(t, repos, 1)
+	require.Equal(t, mr.ID, repos[0].ID)
+	require.Equal(t, repo.Key, repos[0].SourceRepoKey)
+	require.Equal(t, "dst-group", repos[0].TargetOwner)
+
+	got, err := svc.GetMigrationRepo(ctx, mr.ID)
+	require.NoError(t, err)
+	require.Equal(t, mr.ID, got.ID)
+	require.Equal(t, c.ID, got.CampaignID)
+
+	_, err = svc.ListMigrationRepos(ctx, 999999)
+	require.ErrorIs(t, err, ErrMigrationNotFound, "unknown campaign must map to ErrMigrationNotFound")
+
+	_, err = svc.GetMigrationRepo(ctx, 999999)
+	require.ErrorIs(t, err, ErrMigrationNotFound, "unknown repo must map to ErrMigrationNotFound")
+}
