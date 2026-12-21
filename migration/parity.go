@@ -34,15 +34,23 @@ type ParityReport struct {
 }
 
 // BuildParityReport 按 checks 生成报告:任一 CheckFail => Passed=false。
+// Category=unsupported 的 warn/skip 检查同步记入 Unsupported(能力降级提示,
+// 不阻塞门禁);warn 同时照常进入 Warnings。
 func BuildParityReport(checks []Check) *ParityReport {
 	rep := &ParityReport{GeneratedAt: time.Now().UTC(), Checks: checks, Passed: true}
 	for _, c := range checks {
+		line := fmt.Sprintf("%s/%s: %s", c.Category, c.Key, c.Detail)
 		switch c.Status {
 		case CheckFail:
 			rep.Passed = false
-			rep.Blocking = append(rep.Blocking, fmt.Sprintf("%s/%s: %s", c.Category, c.Key, c.Detail))
+			rep.Blocking = append(rep.Blocking, line)
 		case CheckWarn:
-			rep.Warnings = append(rep.Warnings, fmt.Sprintf("%s/%s: %s", c.Category, c.Key, c.Detail))
+			rep.Warnings = append(rep.Warnings, line)
+		case CheckSkip:
+			// skip 不阻塞也不告警,仅 unsupported 类别在下方记入 Unsupported。
+		}
+		if c.Category == "unsupported" && (c.Status == CheckWarn || c.Status == CheckSkip) {
+			rep.Unsupported = append(rep.Unsupported, line)
 		}
 	}
 	return rep

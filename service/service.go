@@ -70,6 +70,8 @@ type Service struct {
 	migrationCampaigns *repository.MigrationCampaignRepository
 	migrationRepos     *repository.MigrationRepoRepository
 	migrationRuns      *repository.MigrationRunRepository
+	// migrationWaivers 元数据奇偶校验豁免项仓储(表 migration_waivers)。
+	migrationWaivers *repository.MigrationWaiverRepository
 	// migPlatform / migGit / migOps / migMeta 搬迁编排的平台适配与同步执行缝(测试可注入)。
 	migPlatform migrationPlatform
 	migGit      migrationGitSyncer
@@ -270,6 +272,7 @@ func NewService(cfg *Config, opts ...Option) (*Service, error) {
 		migrationCampaigns: repositories.migrationCampaign,
 		migrationRepos:     repositories.migrationRepoPair,
 		migrationRuns:      repositories.migrationRun,
+		migrationWaivers:   repositories.migrationWaiver,
 		instanceID:         newInstanceID(),
 		reconciles:         repositories.reconcile,
 		recovery:           repositories.recovery,

@@ -1578,6 +1578,20 @@ func (e *metaSync) convergeCRState(ctx context.Context, targetNumber string, cur
 	return nil
 }
 
+// mergedMirrorNoteBody 源已合并 MR 在目标侧补的合并说明正文(幂等判据,
+// 也供 parity 把该生成备注排除在「目标多出备注」之外)。
+func mergedMirrorNoteBody(src *sdkmodel.ChangeRequest) string {
+	if src == nil {
+		return ""
+	}
+	srcNumber := strings.TrimSpace(src.Number)
+	body := fmt.Sprintf("Mirrored from source merged MR !%s", srcNumber)
+	if sha := strings.TrimSpace(src.HeadSHA); sha != "" {
+		body = fmt.Sprintf("Mirrored from source merged MR !%s (%s)", srcNumber, sha)
+	}
+	return body
+}
+
 // ensureMergedMirrorNote 为源已合并 MR 在目标 MR 上补一条合并说明(幂等:
 // 目标已有同正文备注时跳过,绝不重复追加)。
 func (e *metaSync) ensureMergedMirrorNote(ctx context.Context, targetNumber string, src *sdkmodel.ChangeRequest) error {
@@ -1585,10 +1599,7 @@ func (e *metaSync) ensureMergedMirrorNote(ctx context.Context, targetNumber stri
 		return nil
 	}
 	srcNumber := strings.TrimSpace(src.Number)
-	body := fmt.Sprintf("Mirrored from source merged MR !%s", srcNumber)
-	if sha := strings.TrimSpace(src.HeadSHA); sha != "" {
-		body = fmt.Sprintf("Mirrored from source merged MR !%s (%s)", srcNumber, sha)
-	}
+	body := mergedMirrorNoteBody(src)
 	owner, repo := e.tgtOwnerRepo()
 	notes, err := e.meta.ListCRNotes(ctx, e.tgtPlat, owner, repo, targetNumber)
 	if err != nil {

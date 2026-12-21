@@ -49,6 +49,7 @@ func TestNewService_WiresAllStores(t *testing.T) {
 	assert.NotNil(t, svc.migrationCampaigns, "migration campaigns Repository 必须接线")
 	assert.NotNil(t, svc.migrationRepos, "migration repos Repository 必须接线")
 	assert.NotNil(t, svc.migrationRuns, "migration runs Repository 必须接线")
+	assert.NotNil(t, svc.migrationWaivers, "migration waivers Repository 必须接线")
 	assert.NotNil(t, svc.migPlatform, "migration platform adapter 必须接线")
 	assert.NotNil(t, svc.migGit, "migration git syncer 必须接线")
 	assert.NotNil(t, svc.migOps, "migration ops 必须接线")

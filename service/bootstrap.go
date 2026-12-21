@@ -33,6 +33,7 @@ type appRepositories struct {
 	migrationCampaign *repository.MigrationCampaignRepository
 	migrationRepoPair *repository.MigrationRepoRepository
 	migrationRun      *repository.MigrationRunRepository
+	migrationWaiver   *repository.MigrationWaiverRepository
 	reconcile         *repository.ReconcileRepository
 	recovery          *repository.RecoveryPointRepository
 	drill             *repository.DrillScheduleRepository
@@ -88,6 +89,7 @@ func initRepositories(db *gorm.DB) (*appRepositories, error) {
 		migrationCampaign: repository.NewMigrationCampaignRepository(db),
 		migrationRepoPair: repository.NewMigrationRepoRepository(db),
 		migrationRun:      repository.NewMigrationRunRepository(db),
+		migrationWaiver:   repository.NewMigrationWaiverRepository(db),
 		reconcile:         repository.NewReconcileRepository(db),
 		recovery:          repository.NewRecoveryPointRepository(db),
 		drill:             repository.NewDrillScheduleRepository(db),

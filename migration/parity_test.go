@@ -31,6 +31,26 @@ func TestCompareRefs(t *testing.T) {
 	}
 }
 
+func TestBuildParityReport_Unsupported(t *testing.T) {
+	rep := BuildParityReport([]Check{
+		{Category: "unsupported", Key: "draft/1", Status: CheckWarn, Detail: "draft not mirrored"},
+		{Category: "unsupported", Key: "wiki/refs", Status: CheckSkip, Detail: "not compared"},
+		{Category: "label", Key: "bug", Status: CheckWarn, Detail: "target only"},
+	})
+	if !rep.Passed {
+		t.Fatal("warn/skip only report must pass")
+	}
+	if len(rep.Unsupported) != 2 {
+		t.Fatalf("unsupported = %v, want 2", rep.Unsupported)
+	}
+	if len(rep.Warnings) != 2 {
+		t.Fatalf("warnings = %v, want 2", rep.Warnings)
+	}
+	if rep.Blocking != nil {
+		t.Fatalf("blocking = %v, want nil", rep.Blocking)
+	}
+}
+
 func TestMergeParityReports(t *testing.T) {
 	a := BuildParityReport([]Check{{Category: "refs", Key: "a", Status: CheckWarn, Detail: "warn-a"}})
 	b := BuildParityReport([]Check{{Category: "refs", Key: "b", Status: CheckFail, Detail: "boom"}})

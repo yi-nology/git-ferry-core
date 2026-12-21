@@ -11,8 +11,16 @@ const OutboxTopicRunCompleted = "run.completed"
 const OutboxTopicDrillFailed = "dr.drill_failed"
 
 // OutboxTopicRPOViolated 「RPO 违约」事件主题(#76):备份时效超标进告警
-// 链路,壳层 SubscribeRPORViolations 消费转通知渠道。
+// 链路,壳层 SubscribeRPOViolations 消费转通知渠道。
 const OutboxTopicRPOViolated = "dr.rpo_violated"
+
+// 搬迁元数据 Parity 结果外发事件主题(M2)。事件行按 RunID=0 落库,
+// 壳层/任务 6 消费后按 payload 路由通知。
+const (
+	OutboxTopicMigrationParityPassed = "migration.parity_passed"
+	OutboxTopicMigrationParityFailed = "migration.parity_failed"
+	OutboxTopicMigrationDrift        = "migration.drift"
+)
 
 // OutboxEvent 事务外发盒(outbox)事件:与业务写入同一事务落库,
 // 由后台派发器在提交后投递 —— 保证「运行记录落库」与「通知可恢复」

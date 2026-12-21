@@ -32,9 +32,6 @@ func (s *Service) VerifyMigration(ctx context.Context, campaignID uint) (*migrat
 	if err != nil {
 		return nil, err
 	}
-	if len(policy.MetadataTypes) != 0 {
-		return nil, ErrMigrationMetadataUnsupported
-	}
 	repos, err := s.migrationRepos.ListByCampaign(ctx, campaignID)
 	if err != nil {
 		return nil, err
@@ -49,7 +46,7 @@ func (s *Service) VerifyMigration(ctx context.Context, campaignID uint) (*migrat
 
 	perRepo := make([]*migration.ParityReport, 0, len(repos))
 	for _, mr := range repos {
-		rep, verr := s.verifyRepoRefs(ctx, c, mr)
+		rep, verr := s.verifyRepoParity(ctx, c, policy, mr)
 		if verr != nil {
 			rep = migration.BuildParityReport([]migration.Check{{
 				Category: "refs", Key: mr.SourceRepoKey, Status: migration.CheckFail, Detail: verr.Error(),
@@ -90,6 +87,11 @@ func (s *Service) VerifyMigration(ctx context.Context, campaignID uint) (*migrat
 			s.finishMigrationRun(ctx, run, model.MigrationRunStatusFailed, summary, errors.New("parity gate failed"))
 		}
 	}
+	topic := model.OutboxTopicMigrationParityPassed
+	if !combined.Passed {
+		topic = model.OutboxTopicMigrationParityFailed
+	}
+	s.publishMigrationOutbox(ctx, topic, c.Key, combined)
 	return combined, nil
 }
 
@@ -185,9 +187,6 @@ func (s *Service) CutoverMigration(ctx context.Context, campaignID uint) (*migra
 	policy, err := model.ParseMigrationPolicy(c.Policy)
 	if err != nil {
 		return nil, err
-	}
-	if len(policy.MetadataTypes) != 0 {
-		return nil, ErrMigrationMetadataUnsupported
 	}
 	repos, err := s.migrationRepos.ListByCampaign(ctx, campaignID)
 	if err != nil {
@@ -334,11 +333,14 @@ func (s *Service) CutoverMigration(ctx context.Context, campaignID uint) (*migra
 			return rollback(serr)
 		}
 
-		// 3) 最终门禁(冻结后重跑,不复用 verifying 的旧报告)
-		parity, verr := s.verifyRepoRefs(ctx, c, mr)
+		// 3) 最终门禁(冻结后重跑,不复用 verifying 的旧报告;含元数据 parity 与豁免)
+		parity, verr := s.verifyRepoParity(ctx, c, policy, mr)
 		if verr != nil {
 			rr.Error = "final parity: " + verr.Error()
 			report.Repos = append(report.Repos, rr)
+			s.publishMigrationOutbox(ctx, model.OutboxTopicMigrationParityFailed, c.Key, map[string]any{
+				"repo_id": mr.ID, "source_repo_key": mr.SourceRepoKey, "error": verr.Error(),
+			})
 			return rollback(verr)
 		}
 		rr.Parity = parity
@@ -351,10 +353,23 @@ func (s *Service) CutoverMigration(ctx context.Context, campaignID uint) (*migra
 		if !parity.Passed {
 			rr.Error = "final parity gate failed"
 			report.Repos = append(report.Repos, rr)
+			s.publishMigrationOutbox(ctx, model.OutboxTopicMigrationParityFailed, c.Key, parity)
 			return rollback(errors.New("final parity gate failed"))
 		}
+		s.publishMigrationOutbox(ctx, model.OutboxTopicMigrationParityPassed, c.Key, parity)
 
-		// 4) 启用目标(M1 仅置状态;成员角色恢复在 M2/M3)
+		// 4) 恢复目标成员角色(双写期统一 read → 源实时权限),再启用目标。
+		// 恢复失败必须回滚(源仓解冻、目标保持只读),绝不在角色未恢复时放写。
+		if model.HasMigrationMetadataType(policy.MetadataTypes, model.MigrationMetadataMember) {
+			if rerr := s.restoreTargetMemberRoles(ctx, c, policy, mr); rerr != nil {
+				rr.Error = "restore target member roles: " + rerr.Error()
+				report.Repos = append(report.Repos, rr)
+				s.publishMigrationOutbox(ctx, model.OutboxTopicMigrationParityFailed, c.Key, map[string]any{
+					"repo_id": mr.ID, "source_repo_key": mr.SourceRepoKey, "error": rerr.Error(),
+				})
+				return rollback(errors.Wrap(rerr, "restore target member roles"))
+			}
+		}
 		if uerr := s.migrationRepos.UpdateFields(ctx, mr.ID, map[string]any{"target_writable": true}); uerr != nil {
 			rr.Error = "persist target_writable: " + uerr.Error()
 			report.Repos = append(report.Repos, rr)
