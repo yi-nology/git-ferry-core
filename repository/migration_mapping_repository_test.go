@@ -71,8 +71,10 @@ func TestMigrationMapping_IdentityIsSourceNumberNotTitle(t *testing.T) {
 // TestMigrationMapping_CampaignIDPersists 活动归属必须随映射落库(M2 回扫按活动取映射)。
 func TestMigrationMapping_CampaignIDPersists(t *testing.T) {
 	d := setupMigrationMappingDB(t)
+	// 先以 CampaignID=0 占位落库,再在 Save 时改为 9——确保断言的是 Save 的
+	// upsert 写入 campaign_id,而不是 CreatePending 已经写入的值。
 	m := &model.MigrationMapping{
-		CampaignID: 9, SourcePlatform: "gitlab", SourceRepo: "src/app",
+		SourcePlatform: "gitlab", SourceRepo: "src/app",
 		ObjectType: model.MigrationObjectIssue, SourceNumber: "1", Status: model.MigrationMappingPending,
 	}
 	_, err := d.CreatePending(m)
