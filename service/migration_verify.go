@@ -139,7 +139,7 @@ func (s *Service) GetMigrationParity(ctx context.Context, repoID uint) (*migrati
 }
 
 // CutoverMigration 冻结源仓 → 最终追平 → 最终门禁 → 启用目标 → 收尾禁用任务/删 webhook。
-// 冻结后的任一失败自动回滚(解冻源仓、恢复双写、目标保持只读)。
+// 冻结后的任一失败自动回滚(解冻源仓、目标保持只读、恢复双写)。
 func (s *Service) CutoverMigration(ctx context.Context, campaignID uint) (*migration.CutoverReport, error) {
 	c, err := s.GetMigrationCampaign(ctx, campaignID)
 	if err != nil {
@@ -165,7 +165,9 @@ func (s *Service) CutoverMigration(ctx context.Context, campaignID uint) (*migra
 	}
 	srcPlat, err := s.GetPlatformByID(ctx, c.SourcePlatformID)
 	if err != nil {
-		return nil, errors.Wrap(err, "load source platform")
+		err = errors.Wrap(err, "load source platform")
+		s.finishMigrationRun(ctx, run, model.MigrationRunStatusFailed, "", err)
+		return nil, err
 	}
 	report := &migration.CutoverReport{CampaignID: c.ID}
 	var frozen []cutoverFrozenRepo
@@ -174,19 +176,27 @@ func (s *Service) CutoverMigration(ctx context.Context, campaignID uint) (*migra
 		rbErr := s.rollbackFrozen(ctx, c, frozen)
 		s.finishMigrationRun(ctx, run, model.MigrationRunStatusFailed, "", cause)
 		if rbErr != nil {
-			_ = s.migrationCampaigns.UpdateFields(ctx, c.ID, map[string]any{"phase": model.MigrationPhaseFailed})
-			c.Phase = model.MigrationPhaseFailed
-			return report, errors.Wrap(rbErr, "cutover failed and rollback failed")
+			phaseErr := s.setCampaignPhase(ctx, c, model.MigrationPhaseFailed)
+			msg := "cutover failed (" + cause.Error() + ") and rollback failed"
+			if phaseErr != nil {
+				msg += "; mark campaign failed: " + phaseErr.Error()
+			}
+			return report, errors.Wrap(rbErr, msg)
 		}
 		if c.Phase == model.MigrationPhaseCutover {
-			if err := s.setCampaignPhase(ctx, c, model.MigrationPhaseDualWrite); err != nil {
-				return report, err
+			if terr := s.setCampaignPhase(ctx, c, model.MigrationPhaseDualWrite); terr != nil {
+				return report, errors.Wrap(terr, "cutover failed ("+cause.Error()+"): restore dual_write")
 			}
 		}
 		for _, mr := range repos {
-			if mr.State != model.MigrationPhaseCompleted {
-				_ = s.migrationRepos.UpdateFields(ctx, mr.ID, map[string]any{"state": model.MigrationPhaseDualWrite})
+			if mr.State == model.MigrationPhaseCompleted {
+				continue
 			}
+			_ = s.migrationRepos.UpdateFields(ctx, mr.ID, map[string]any{
+				"state": model.MigrationPhaseDualWrite, "target_writable": false,
+			})
+			mr.State = model.MigrationPhaseDualWrite
+			mr.TargetWritable = false
 		}
 		return report, nil
 	}
@@ -212,11 +222,24 @@ func (s *Service) CutoverMigration(ctx context.Context, campaignID uint) (*migra
 		}
 		// 1) 冻结源仓
 		if aerr := s.migPlatform.ArchiveRepo(ctx, srcPlat, srcRepo.PlatformOwner, srcRepo.PlatformRepo); aerr != nil {
-			// 归档失败:源仓未被改动,无需回滚(保持 verifying 可重试)。
+			// 归档失败:当前源仓未被改动;但此前仓库可能已冻结,必须先解冻回滚。
 			rr.Error = "archive source: " + aerr.Error()
 			report.Repos = append(report.Repos, rr)
+			if len(frozen) > 0 {
+				if rbErr := s.rollbackFrozen(ctx, c, frozen); rbErr != nil {
+					s.finishMigrationRun(ctx, run, model.MigrationRunStatusFailed, "", aerr)
+					phaseErr := s.setCampaignPhase(ctx, c, model.MigrationPhaseFailed)
+					msg := "archive source failed (" + aerr.Error() + ") and rollback failed"
+					if phaseErr != nil {
+						msg += "; mark campaign failed: " + phaseErr.Error()
+					}
+					return report, errors.Wrap(rbErr, msg)
+				}
+			}
 			s.finishMigrationRun(ctx, run, model.MigrationRunStatusFailed, "", aerr)
-			_ = s.setCampaignPhase(ctx, c, model.MigrationPhaseVerifying)
+			if perr := s.setCampaignPhase(ctx, c, model.MigrationPhaseVerifying); perr != nil {
+				return report, errors.Wrap(perr, "archive source failed ("+aerr.Error()+"): restore verifying")
+			}
 			return report, nil
 		}
 		now := time.Now()
@@ -300,7 +323,7 @@ type cutoverFrozenRepo struct {
 	plat *model.Platform
 }
 
-// rollbackFrozen 解冻本次 cutover 已冻结的源仓,并恢复仓库对状态为 dual_write。
+// rollbackFrozen 解冻本次 cutover 已冻结的源仓,清冻结标记并恢复仓库对为只读双写状态。
 func (s *Service) rollbackFrozen(ctx context.Context, _ *model.MigrationCampaign, frozen []cutoverFrozenRepo) error {
 	if len(frozen) == 0 {
 		return nil
@@ -314,49 +337,69 @@ func (s *Service) rollbackFrozen(ctx context.Context, _ *model.MigrationCampaign
 			continue
 		}
 		_ = s.migrationRepos.UpdateFields(ctx, f.mr.ID, map[string]any{
-			"source_frozen_at": nil, "state": model.MigrationPhaseDualWrite, "last_error": "",
+			"source_frozen_at": nil, "target_writable": false,
+			"state": model.MigrationPhaseDualWrite, "last_error": "",
 		})
+		f.mr.SourceFrozenAt = nil
+		f.mr.TargetWritable = false
+		f.mr.State = model.MigrationPhaseDualWrite
 	}
 	return firstErr
 }
 
-// RollbackMigration 人工中止活动:若有冻结源仓先解冻,停止托管任务,活动标 rolled_back。
+// RollbackMigration 人工中止活动:校验转换 → 解冻冻结源仓(失败即 fail-closed) → 停托管任务 → 活动标 rolled_back。
 func (s *Service) RollbackMigration(ctx context.Context, campaignID uint, reason string) error {
 	c, err := s.GetMigrationCampaign(ctx, campaignID)
 	if err != nil {
 		return err
 	}
-	if c.Phase == model.MigrationPhaseCompleted || c.Phase == model.MigrationPhaseRolledBack {
-		return fmt.Errorf("cannot rollback campaign in terminal phase %s", c.Phase)
+	run, err := s.startMigrationRun(ctx, c.ID, 0, model.MigrationRunKindRollback, "api", "reason="+reason)
+	if err != nil {
+		return err
+	}
+	summary := "reason=" + reason
+	failRun := func(cause error) error {
+		s.finishMigrationRun(ctx, run, model.MigrationRunStatusFailed, summary, cause)
+		return cause
+	}
+	failPhase := func(cause error) error {
+		if perr := s.setCampaignPhase(ctx, c, model.MigrationPhaseFailed); perr != nil {
+			cause = errors.Wrap(cause, "mark campaign failed: "+perr.Error())
+		}
+		return failRun(cause)
+	}
+	if !migration.CanTransition(c.Phase, model.MigrationPhaseRolledBack) {
+		return failRun(fmt.Errorf("cannot rollback campaign in phase %s", c.Phase))
 	}
 	srcPlat, err := s.GetPlatformByID(ctx, c.SourcePlatformID)
 	if err != nil {
-		return err
+		return failRun(errors.Wrap(err, "load source platform"))
 	}
 	repos, err := s.migrationRepos.ListByCampaign(ctx, campaignID)
 	if err != nil {
-		return err
+		return failRun(errors.Wrap(err, "list campaign repos"))
 	}
 	for _, mr := range repos {
 		if mr.SourceFrozenAt != nil {
 			srcRepo, rerr := s.GetRepo(ctx, mr.SourceRepoKey)
-			if rerr == nil {
-				if uerr := s.migPlatform.UnarchiveRepo(ctx, srcPlat, srcRepo.PlatformOwner, srcRepo.PlatformRepo); uerr != nil {
-					_ = s.setCampaignPhase(ctx, c, model.MigrationPhaseFailed)
-					return errors.Wrap(uerr, "unarchive source during rollback")
-				}
+			if rerr != nil {
+				return failPhase(errors.Wrap(rerr, "load source repo during rollback"))
+			}
+			if uerr := s.migPlatform.UnarchiveRepo(ctx, srcPlat, srcRepo.PlatformOwner, srcRepo.PlatformRepo); uerr != nil {
+				return failPhase(errors.Wrap(uerr, "unarchive source during rollback"))
 			}
 		}
 		if mr.SyncTaskKey != "" {
 			_ = s.migGit.Disable(ctx, mr.SyncTaskKey)
 		}
 		_ = s.migrationRepos.UpdateFields(ctx, mr.ID, map[string]any{
-			"source_frozen_at": nil, "state": model.MigrationPhaseRolledBack, "last_error": reason,
+			"source_frozen_at": nil, "target_writable": false,
+			"state": model.MigrationPhaseRolledBack, "last_error": reason,
 		})
 	}
 	if err := s.setCampaignPhase(ctx, c, model.MigrationPhaseRolledBack); err != nil {
-		return err
+		return failRun(errors.Wrap(err, "mark campaign rolled_back"))
 	}
-	_, _ = s.startMigrationRun(ctx, c.ID, 0, model.MigrationRunKindRollback, "api", "reason="+reason)
+	s.finishMigrationRun(ctx, run, model.MigrationRunStatusSuccess, summary, nil)
 	return nil
 }

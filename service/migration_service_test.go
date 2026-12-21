@@ -626,3 +626,230 @@ func TestCutoverMigration_AbortsWhenArchiveFails(t *testing.T) {
 	got, _ := svc.GetMigrationCampaign(ctx, c.ID)
 	require.Equal(t, model.MigrationPhaseVerifying, got.Phase, "archive failure leaves source untouched so campaign stays verifying")
 }
+
+func setupTwoRepoReadyForVerify(t *testing.T) (*Service, *fakeMigrationPlatform, *fakeMigrationGitSyncer, *model.MigrationCampaign) {
+	t.Helper()
+	svc, fp, fg := newMigrationTestService(t)
+	ctx := context.Background()
+	src, tgt, _ := seedMigrationPlatforms(t, svc)
+	require.NoError(t, svc.db.Create(&model.Repo{
+		Key: "src/app2", ProjectID: 1, Name: "app2", PlatformID: src.ID,
+		Platform: model.PlatformTypeGitLab, PlatformOwner: "src-group", PlatformRepo: "app2",
+	}).Error)
+	fp.repoByPath["src-group/app"] = &sdkmodel.PlatformRepo{
+		Owner: "src-group", Name: "app", CloneURL: "https://old.gitlab.example/src-group/app.git", DefaultBranch: "main",
+	}
+	fp.repoByPath["src-group/app2"] = &sdkmodel.PlatformRepo{
+		Owner: "src-group", Name: "app2", CloneURL: "https://old.gitlab.example/src-group/app2.git", DefaultBranch: "main",
+	}
+	fp.createdByPath["dst-group/app"] = &sdkmodel.PlatformRepo{
+		Owner: "dst-group", Name: "app", CloneURL: "https://new.gitlab.example/dst-group/app.git", DefaultBranch: "main",
+	}
+	fp.createdByPath["dst-group/app2"] = &sdkmodel.PlatformRepo{
+		Owner: "dst-group", Name: "app2", CloneURL: "https://new.gitlab.example/dst-group/app2.git", DefaultBranch: "main",
+	}
+	fp.branchesByPath["dst-group/app"] = nil
+	fp.branchesByPath["dst-group/app2"] = nil
+	refs := migration.RefSnapshot{
+		DefaultBranch: "main",
+		Branches:      map[string]string{"main": "aaa", "dev": "bbb"},
+		Tags:          map[string]string{"v1.0.0": "ccc"},
+	}
+	fp.refsByPath["src-group/app"] = refs
+	fp.refsByPath["dst-group/app"] = refs
+	fp.refsByPath["src-group/app2"] = refs
+	fp.refsByPath["dst-group/app2"] = refs
+	c := createMigrationCampaignWithRepo(t, svc, src.ID, tgt.ID)
+	_, err := svc.AddMigrationRepo(ctx, c.ID, &model.AddMigrationRepoRequest{
+		SourceRepoKey: "src/app2", TargetOwner: "dst-group", TargetName: "app2",
+	})
+	require.NoError(t, err)
+	rep, err := svc.PrepareMigration(ctx, c.ID)
+	require.NoError(t, err)
+	require.True(t, rep.Passed, "report: %+v", rep)
+	return svc, fp, fg, c
+}
+
+func latestMigrationRunByKind(t *testing.T, svc *Service, campaignID uint, kind string) *model.MigrationRun {
+	t.Helper()
+	runs, _, err := svc.ListMigrationRuns(context.Background(), campaignID, 0, 0, 100)
+	require.NoError(t, err)
+	for _, r := range runs {
+		if r.Kind == kind {
+			return r
+		}
+	}
+	return nil
+}
+
+func TestCutoverMigration_MultiRepoRollbackAcrossRepos(t *testing.T) {
+	svc, fp, fg, c := setupTwoRepoReadyForVerify(t)
+	ctx := context.Background()
+	parity, err := svc.VerifyMigration(ctx, c.ID)
+	require.NoError(t, err)
+	require.True(t, parity.Passed, "blocking: %v", parity.Blocking)
+
+	// 仓库 A 通过并启用目标;仓库 B 最终门禁失败 → 必须回滚 A 的冻结与 target_writable。
+	fp.refsByPath["dst-group/app2"] = migration.RefSnapshot{
+		DefaultBranch: "main",
+		Branches:      map[string]string{"main": "aaa"},
+		Tags:          map[string]string{"v1.0.0": "ccc"},
+	}
+	cut, err := svc.CutoverMigration(ctx, c.ID)
+	require.NoError(t, err)
+	require.False(t, cut.Completed)
+	require.Equal(t, []string{"src-group/app", "src-group/app2"}, fp.archived)
+	require.Equal(t, []string{"src-group/app", "src-group/app2"}, fp.unarchived)
+	require.Empty(t, fp.deletedWebhooks)
+	require.Empty(t, fg.disabled)
+
+	got, err := svc.GetMigrationCampaign(ctx, c.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.MigrationPhaseDualWrite, got.Phase)
+	mrs, err := svc.migrationRepos.ListByCampaign(ctx, c.ID)
+	require.NoError(t, err)
+	require.Len(t, mrs, 2)
+	for _, mr := range mrs {
+		require.Equal(t, model.MigrationPhaseDualWrite, mr.State)
+		require.False(t, mr.TargetWritable)
+		require.Nil(t, mr.SourceFrozenAt)
+	}
+}
+
+func TestCutoverMigration_MultiRepoArchiveFailureRollsBackFrozen(t *testing.T) {
+	svc, fp, fg, c := setupTwoRepoReadyForVerify(t)
+	ctx := context.Background()
+	parity, err := svc.VerifyMigration(ctx, c.ID)
+	require.NoError(t, err)
+	require.True(t, parity.Passed, "blocking: %v", parity.Blocking)
+
+	fp.archiveErrByPath["src-group/app2"] = errors.New("archive denied")
+	cut, err := svc.CutoverMigration(ctx, c.ID)
+	require.NoError(t, err)
+	require.False(t, cut.Completed)
+	require.Equal(t, []string{"src-group/app"}, fp.archived)
+	require.Equal(t, []string{"src-group/app"}, fp.unarchived)
+	require.Empty(t, fp.deletedWebhooks)
+	require.Empty(t, fg.disabled)
+
+	got, err := svc.GetMigrationCampaign(ctx, c.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.MigrationPhaseVerifying, got.Phase)
+	mrs, err := svc.migrationRepos.ListByCampaign(ctx, c.ID)
+	require.NoError(t, err)
+	require.Len(t, mrs, 2)
+	require.Equal(t, model.MigrationPhaseDualWrite, mrs[0].State, "earlier frozen repo rolled back")
+	require.Nil(t, mrs[0].SourceFrozenAt)
+	require.False(t, mrs[0].TargetWritable)
+	require.Equal(t, model.MigrationPhaseVerifying, mrs[1].State, "failed-to-archive repo untouched")
+	require.Nil(t, mrs[1].SourceFrozenAt)
+	require.False(t, mrs[1].TargetWritable)
+}
+
+func TestRollbackMigration_FromVerifying(t *testing.T) {
+	svc, fp, fg, c := setupReadyForVerify(t)
+	ctx := context.Background()
+	parity, err := svc.VerifyMigration(ctx, c.ID)
+	require.NoError(t, err)
+	require.True(t, parity.Passed)
+	mrs, err := svc.migrationRepos.ListByCampaign(ctx, c.ID)
+	require.NoError(t, err)
+	require.Len(t, mrs, 1)
+	frozenAt := time.Now()
+	require.NoError(t, svc.migrationRepos.UpdateFields(ctx, mrs[0].ID, map[string]any{
+		"source_frozen_at": &frozenAt, "target_writable": true,
+	}))
+
+	require.NoError(t, svc.RollbackMigration(ctx, c.ID, "operator abort"))
+	require.Equal(t, []string{"src-group/app"}, fp.unarchived)
+	require.Equal(t, []string{mrs[0].SyncTaskKey}, fg.disabled)
+
+	got, err := svc.GetMigrationCampaign(ctx, c.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.MigrationPhaseRolledBack, got.Phase)
+	mrs, err = svc.migrationRepos.ListByCampaign(ctx, c.ID)
+	require.NoError(t, err)
+	require.Len(t, mrs, 1)
+	require.Equal(t, model.MigrationPhaseRolledBack, mrs[0].State)
+	require.Nil(t, mrs[0].SourceFrozenAt)
+	require.False(t, mrs[0].TargetWritable)
+	require.Equal(t, "operator abort", mrs[0].LastError)
+
+	run := latestMigrationRunByKind(t, svc, c.ID, model.MigrationRunKindRollback)
+	require.NotNil(t, run)
+	require.Equal(t, model.MigrationRunStatusSuccess, run.Status)
+	require.NotNil(t, run.FinishedAt, "rollback run must be finished")
+}
+
+func TestRollbackMigration_FromFailed(t *testing.T) {
+	svc, _, _, c := setupReadyForVerify(t)
+	ctx := context.Background()
+	require.NoError(t, svc.migrationCampaigns.UpdateFields(ctx, c.ID, map[string]any{"phase": model.MigrationPhaseFailed}))
+
+	require.NoError(t, svc.RollbackMigration(ctx, c.ID, "after failure"))
+	got, err := svc.GetMigrationCampaign(ctx, c.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.MigrationPhaseRolledBack, got.Phase)
+	mrs, err := svc.migrationRepos.ListByCampaign(ctx, c.ID)
+	require.NoError(t, err)
+	require.Len(t, mrs, 1)
+	require.Equal(t, model.MigrationPhaseRolledBack, mrs[0].State)
+	run := latestMigrationRunByKind(t, svc, c.ID, model.MigrationRunKindRollback)
+	require.NotNil(t, run)
+	require.Equal(t, model.MigrationRunStatusSuccess, run.Status)
+	require.NotNil(t, run.FinishedAt)
+}
+
+func TestRollbackMigration_UnarchiveFailure(t *testing.T) {
+	svc, fp, fg, c := setupReadyForVerify(t)
+	ctx := context.Background()
+	parity, err := svc.VerifyMigration(ctx, c.ID)
+	require.NoError(t, err)
+	require.True(t, parity.Passed)
+	mrs, err := svc.migrationRepos.ListByCampaign(ctx, c.ID)
+	require.NoError(t, err)
+	require.Len(t, mrs, 1)
+	frozenAt := time.Now()
+	require.NoError(t, svc.migrationRepos.UpdateFields(ctx, mrs[0].ID, map[string]any{
+		"source_frozen_at": &frozenAt, "target_writable": true,
+	}))
+	fp.unarchiveErr = errors.New("unarchive denied")
+
+	err = svc.RollbackMigration(ctx, c.ID, "abort")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "unarchive denied")
+	require.Empty(t, fp.unarchived)
+	require.Empty(t, fg.disabled, "task must not be disabled when unarchive fails")
+
+	got, err := svc.GetMigrationCampaign(ctx, c.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.MigrationPhaseFailed, got.Phase)
+	mrs, err = svc.migrationRepos.ListByCampaign(ctx, c.ID)
+	require.NoError(t, err)
+	require.Len(t, mrs, 1)
+	require.NotEqual(t, model.MigrationPhaseRolledBack, mrs[0].State)
+	require.NotNil(t, mrs[0].SourceFrozenAt, "source_frozen_at must be preserved on unarchive failure")
+	run := latestMigrationRunByKind(t, svc, c.ID, model.MigrationRunKindRollback)
+	require.NotNil(t, run)
+	require.Equal(t, model.MigrationRunStatusFailed, run.Status)
+	require.NotNil(t, run.FinishedAt)
+	require.Contains(t, run.Error, "unarchive denied")
+}
+
+func TestRollbackMigration_RejectsTerminalPhase(t *testing.T) {
+	svc, fp, fg, c := setupReadyForVerify(t)
+	ctx := context.Background()
+	require.NoError(t, svc.migrationCampaigns.UpdateFields(ctx, c.ID, map[string]any{"phase": model.MigrationPhaseCompleted}))
+
+	err := svc.RollbackMigration(ctx, c.ID, "too late")
+	require.Error(t, err)
+	require.Empty(t, fp.unarchived)
+	require.Empty(t, fg.disabled)
+	got, err := svc.GetMigrationCampaign(ctx, c.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.MigrationPhaseCompleted, got.Phase)
+	run := latestMigrationRunByKind(t, svc, c.ID, model.MigrationRunKindRollback)
+	require.NotNil(t, run)
+	require.Equal(t, model.MigrationRunStatusFailed, run.Status)
+	require.NotNil(t, run.FinishedAt)
+}

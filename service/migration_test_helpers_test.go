@@ -15,24 +15,29 @@ import (
 )
 
 type fakeMigrationPlatform struct {
-	repoByPath      map[string]*sdkmodel.PlatformRepo
-	branchesByPath  map[string][]*sdkmodel.PlatformBranch
-	refsByPath      map[string]migration.RefSnapshot
-	created         *sdkmodel.PlatformRepo
-	webhookID       int64
-	webhooks        []string
-	deletedWebhooks []int64
-	archived        []string
-	unarchived      []string
-	archiveErr      error
+	repoByPath       map[string]*sdkmodel.PlatformRepo
+	branchesByPath   map[string][]*sdkmodel.PlatformBranch
+	refsByPath       map[string]migration.RefSnapshot
+	created          *sdkmodel.PlatformRepo
+	createdByPath    map[string]*sdkmodel.PlatformRepo
+	webhookID        int64
+	webhooks         []string
+	deletedWebhooks  []int64
+	archived         []string
+	unarchived       []string
+	archiveErr       error
+	archiveErrByPath map[string]error
+	unarchiveErr     error
 }
 
 func newFakeMigrationPlatform() *fakeMigrationPlatform {
 	return &fakeMigrationPlatform{
-		repoByPath:     map[string]*sdkmodel.PlatformRepo{},
-		branchesByPath: map[string][]*sdkmodel.PlatformBranch{},
-		refsByPath:     map[string]migration.RefSnapshot{},
-		webhookID:      77,
+		repoByPath:       map[string]*sdkmodel.PlatformRepo{},
+		branchesByPath:   map[string][]*sdkmodel.PlatformBranch{},
+		refsByPath:       map[string]migration.RefSnapshot{},
+		createdByPath:    map[string]*sdkmodel.PlatformRepo{},
+		archiveErrByPath: map[string]error{},
+		webhookID:        77,
 	}
 }
 
@@ -45,11 +50,15 @@ func (f *fakeMigrationPlatform) CheckRepo(_ context.Context, _ *model.Platform, 
 }
 
 func (f *fakeMigrationPlatform) CreateRepo(_ context.Context, _ *model.Platform, owner, name string) (*sdkmodel.PlatformRepo, error) {
-	if f.created == nil {
+	created := f.created
+	if r, ok := f.createdByPath[owner+"/"+name]; ok {
+		created = r
+	}
+	if created == nil {
 		return nil, errors.New("no created repo fixture")
 	}
-	f.repoByPath[owner+"/"+name] = f.created
-	return f.created, nil
+	f.repoByPath[owner+"/"+name] = created
+	return created, nil
 }
 
 func (f *fakeMigrationPlatform) ListBranches(_ context.Context, _ *model.Platform, owner, repo string) ([]*sdkmodel.PlatformBranch, error) {
@@ -67,6 +76,9 @@ func (f *fakeMigrationPlatform) DeleteWebhook(_ context.Context, _ *model.Platfo
 }
 
 func (f *fakeMigrationPlatform) ArchiveRepo(_ context.Context, _ *model.Platform, owner, repo string) error {
+	if err := f.archiveErrByPath[owner+"/"+repo]; err != nil {
+		return err
+	}
 	if f.archiveErr != nil {
 		return f.archiveErr
 	}
@@ -75,6 +87,9 @@ func (f *fakeMigrationPlatform) ArchiveRepo(_ context.Context, _ *model.Platform
 }
 
 func (f *fakeMigrationPlatform) UnarchiveRepo(_ context.Context, _ *model.Platform, owner, repo string) error {
+	if f.unarchiveErr != nil {
+		return f.unarchiveErr
+	}
 	f.unarchived = append(f.unarchived, owner+"/"+repo)
 	return nil
 }
