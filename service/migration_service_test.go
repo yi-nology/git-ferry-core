@@ -341,6 +341,11 @@ func TestPrepareMigration_SeedsGitAndWiresWebhook(t *testing.T) {
 	require.Equal(t, tgt.ID, tgtRepo.PlatformID)
 	require.Equal(t, "dst-group", tgtRepo.PlatformOwner)
 
+	// 源仓 webhook 密钥已持久化(供入站验签)。
+	srcRepo, err := svc.GetRepo(ctx, "src/app")
+	require.NoError(t, err)
+	require.NotEmpty(t, srcRepo.WebhookSecret)
+
 	// prepare 可重入(已完成仓库对直接跳过,不再重复建任务/规则)
 	rep2, err := svc.PrepareMigration(ctx, c.ID)
 	require.Error(t, err, "prepare after dual_write must be rejected by phase guard")
@@ -379,4 +384,113 @@ func TestPrepareMigration_RejectsNonEmptyTarget(t *testing.T) {
 	require.Contains(t, rep.Repos[0].Error, "not empty")
 	got, _ := svc.GetMigrationCampaign(ctx, c.ID)
 	require.Equal(t, model.MigrationPhasePrepare, got.Phase)
+}
+
+// errMigrationGitSyncer 给 fakeMigrationGitSyncer 注入可切换的种子执行错误。
+type errMigrationGitSyncer struct {
+	*fakeMigrationGitSyncer
+	err error
+}
+
+func (e *errMigrationGitSyncer) RunAndWait(ctx context.Context, taskKey string) error {
+	if e.err != nil {
+		return e.err
+	}
+	return e.fakeMigrationGitSyncer.RunAndWait(ctx, taskKey)
+}
+
+func TestPrepareMigration_PartialSeedFailureIsRetryable(t *testing.T) {
+	svc, fp, fg := newMigrationTestService(t)
+	ctx := context.Background()
+	src, tgt, _ := seedMigrationPlatforms(t, svc)
+	fp.repoByPath["src-group/app"] = &sdkmodel.PlatformRepo{
+		Owner: "src-group", Name: "app", CloneURL: "https://old.gitlab.example/src-group/app.git", DefaultBranch: "main",
+	}
+	fp.created = &sdkmodel.PlatformRepo{
+		Owner: "dst-group", Name: "app", CloneURL: "https://new.gitlab.example/dst-group/app.git", DefaultBranch: "main",
+	}
+	fp.branchesByPath["dst-group/app"] = nil
+	c := createMigrationCampaignWithRepo(t, svc, src.ID, tgt.ID)
+
+	syncer := &errMigrationGitSyncer{fakeMigrationGitSyncer: fg, err: errors.New("push interrupted")}
+	svc.migGit = syncer
+
+	rep, err := svc.PrepareMigration(ctx, c.ID)
+	require.NoError(t, err)
+	require.False(t, rep.Passed)
+	require.Contains(t, rep.Repos[0].Error, "push interrupted")
+	require.NotEmpty(t, rep.Repos[0].TargetRepoKey, "failure report must carry persisted target repo key")
+
+	mrs, err := svc.migrationRepos.ListByCampaign(ctx, c.ID)
+	require.NoError(t, err)
+	require.Len(t, mrs, 1)
+	mr := mrs[0]
+	require.Equal(t, model.MigrationPhaseFailed, mr.State)
+	require.NotEmpty(t, mr.TargetRepoKey, "target_repo_key must be persisted before seed")
+	require.NotEmpty(t, mr.SyncTaskKey, "sync_task_key must be persisted before seed")
+	require.EqualValues(t, 77, mr.SourceWebhookID, "source_webhook_id must be persisted before seed")
+	require.Len(t, fp.webhooks, 1, "first attempt creates exactly one webhook")
+	srcRepo, err := svc.GetRepo(ctx, "src/app")
+	require.NoError(t, err)
+	require.NotEmpty(t, srcRepo.WebhookSecret)
+	got, err := svc.GetMigrationCampaign(ctx, c.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.MigrationPhasePrepare, got.Phase)
+
+	// 模拟部分种子已写入目标仓(目标分支非空):重试应跳过空仓闸门并收敛。
+	fp.branchesByPath["dst-group/app"] = []*sdkmodel.PlatformBranch{{Name: "main"}}
+	syncer.err = nil
+	rep2, err := svc.PrepareMigration(ctx, c.ID)
+	require.NoError(t, err)
+	require.True(t, rep2.Passed, "report: %+v", rep2)
+
+	mrs, err = svc.migrationRepos.ListByCampaign(ctx, c.ID)
+	require.NoError(t, err)
+	require.Len(t, mrs, 1)
+	mr2 := mrs[0]
+	require.Equal(t, model.MigrationPhaseDualWrite, mr2.State)
+	require.Equal(t, mr.SyncTaskKey, mr2.SyncTaskKey, "retry must reuse same sync task")
+	require.EqualValues(t, 77, mr2.SourceWebhookID, "retry must reuse same source webhook")
+	require.Len(t, fp.webhooks, 1, "retry must not create a second source webhook")
+	require.Equal(t, []string{mr.SyncTaskKey}, fg.ran)
+
+	_, total, err := svc.ListTasks(ctx, "", 0, 10)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), total, "retry must not create a duplicate sync task")
+	rules, err := svc.ListRules(ctx, "src/app")
+	require.NoError(t, err)
+	require.Len(t, rules, 1, "retry must not create a duplicate webhook rule")
+	require.Equal(t, []string{mr.SyncTaskKey}, rules[0].GetTaskKeys())
+
+	got, err = svc.GetMigrationCampaign(ctx, c.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.MigrationPhaseDualWrite, got.Phase)
+}
+
+func TestPrepareMigration_ReusesExistingTargetRepoOnCreateConflict(t *testing.T) {
+	svc, fp, _ := newMigrationTestService(t)
+	ctx := context.Background()
+	src, tgt, _ := seedMigrationPlatforms(t, svc)
+	fp.repoByPath["src-group/app"] = &sdkmodel.PlatformRepo{
+		Owner: "src-group", Name: "app", CloneURL: "https://old.gitlab.example/src-group/app.git", DefaultBranch: "main",
+	}
+	// 目标平台仓已存在:CreateRepo 失败(无 created 夹具),CheckRepo 探测命中后复用。
+	fp.repoByPath["dst-group/app"] = &sdkmodel.PlatformRepo{
+		Owner: "dst-group", Name: "app", CloneURL: "https://new.gitlab.example/dst-group/app.git", DefaultBranch: "main",
+	}
+	c := createMigrationCampaignWithRepo(t, svc, src.ID, tgt.ID)
+
+	rep, err := svc.PrepareMigration(ctx, c.ID)
+	require.NoError(t, err)
+	require.True(t, rep.Passed, "report: %+v", rep)
+
+	mrs, err := svc.migrationRepos.ListByCampaign(ctx, c.ID)
+	require.NoError(t, err)
+	require.Len(t, mrs, 1)
+	tgtRepo, err := svc.GetRepo(ctx, mrs[0].TargetRepoKey)
+	require.NoError(t, err)
+	require.Equal(t, tgt.ID, tgtRepo.PlatformID)
+	require.Equal(t, "dst-group", tgtRepo.PlatformOwner)
+	require.Equal(t, "app", tgtRepo.PlatformRepo)
+	require.Equal(t, "https://new.gitlab.example/dst-group/app.git", tgtRepo.CloneURL)
 }

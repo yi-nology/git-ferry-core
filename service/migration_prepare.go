@@ -62,6 +62,9 @@ func (s *Service) PrepareMigration(ctx context.Context, campaignID uint) (*migra
 			continue
 		}
 		if err := s.prepareRepo(ctx, c, policy, mr, srcPlat, tgtPlat); err != nil {
+			// 失败前已持久化的绑定(目标仓/任务)回填到报告,便于定位重试起点。
+			rr.TargetRepoKey = mr.TargetRepoKey
+			rr.SeedTaskKey = mr.SyncTaskKey
 			rr.Error = err.Error()
 			report.Passed = false
 			_ = s.migrationRepos.UpdateFields(ctx, mr.ID, map[string]any{
@@ -97,6 +100,10 @@ func (s *Service) prepareRepo(ctx context.Context, c *model.MigrationCampaign, p
 }
 
 func (s *Service) prepareRepoSteps(ctx context.Context, c *model.MigrationCampaign, policy model.MigrationPolicy, mr *model.MigrationRepo, srcPlat, tgtPlat *model.Platform) error {
+	// firstAttempt 标记目标仓尚未由本搬迁绑定:仅首次尝试校验目标仓为空;
+	// 重试时目标可能已被部分种子写入,跳过空仓闸门由全量种子同步收敛。
+	firstAttempt := mr.TargetRepoKey == ""
+
 	// 1) 源仓预检:存在、未归档、属于源平台。
 	srcRepo, err := s.GetRepo(ctx, mr.SourceRepoKey)
 	if err != nil {
@@ -113,11 +120,17 @@ func (s *Service) prepareRepoSteps(ctx context.Context, c *model.MigrationCampai
 		return errors.New("source repo is archived")
 	}
 
-	// 2) 目标仓:已绑定则校验空仓;未绑定则创建平台仓 + 本地 Repo 记录。
-	if mr.TargetRepoKey == "" {
+	// 2) 目标仓:已绑定则复用(重试跳过空仓校验);未绑定则创建平台仓 + 本地 Repo 记录。
+	if firstAttempt {
 		created, cerr := s.migPlatform.CreateRepo(ctx, tgtPlat, mr.TargetOwner, mr.TargetName)
 		if cerr != nil {
-			return errors.Wrap(cerr, "create target repo on platform")
+			// 平台建仓失败:上次尝试可能已在平台侧建成功但本地绑定未落库;
+			// 探测已存在仓并复用,避免重试永远卡在 already exists。
+			existing, perr := s.migPlatform.CheckRepo(ctx, tgtPlat, mr.TargetOwner, mr.TargetName)
+			if perr != nil {
+				return errors.Wrap(cerr, "create target repo on platform")
+			}
+			created = existing
 		}
 		local, lerr := s.CreateRepo(ctx, &model.CreateRepoRequest{
 			ProjectID: c.ProjectID, Name: mr.TargetName,
@@ -137,12 +150,14 @@ func (s *Service) prepareRepoSteps(ctx context.Context, c *model.MigrationCampai
 	if err != nil {
 		return errors.Wrap(err, "load target repo")
 	}
-	branches, err := s.migPlatform.ListBranches(ctx, tgtPlat, tgtRepo.PlatformOwner, tgtRepo.PlatformRepo)
-	if err != nil {
-		return errors.Wrap(err, "list target branches")
-	}
-	if len(branches) > 0 {
-		return fmt.Errorf("target repository %s/%s is not empty (%d branches)", tgtRepo.PlatformOwner, tgtRepo.PlatformRepo, len(branches))
+	if firstAttempt {
+		branches, err := s.migPlatform.ListBranches(ctx, tgtPlat, tgtRepo.PlatformOwner, tgtRepo.PlatformRepo)
+		if err != nil {
+			return errors.Wrap(err, "list target branches")
+		}
+		if len(branches) > 0 {
+			return fmt.Errorf("target repository %s/%s is not empty (%d branches)", tgtRepo.PlatformOwner, tgtRepo.PlatformRepo, len(branches))
+		}
 	}
 
 	// 3) 托管 Git 同步任务(幂等:按确定性 key 复用/创建)。
@@ -166,6 +181,12 @@ func (s *Service) prepareRepoSteps(ctx context.Context, c *model.MigrationCampai
 		}
 	}
 	mr.SyncTaskKey = task.Key
+	// 立即持久化:后续 rule/seed 失败重试时复用同一任务,不重复建任务。
+	if err := s.migrationRepos.UpdateFields(ctx, mr.ID, map[string]any{
+		"sync_task_key": mr.SyncTaskKey,
+	}); err != nil {
+		return err
+	}
 
 	// 4) 源仓 webhook + 触发规则(先接线再跑种子,避免种子期间漏事件)。
 	if mr.SourceWebhookID == 0 {
@@ -179,6 +200,12 @@ func (s *Service) prepareRepoSteps(ctx context.Context, c *model.MigrationCampai
 			return errors.Wrap(serr, "persist source webhook secret")
 		}
 		mr.SourceWebhookID = wh.ID
+		// 立即持久化:rule/seed 失败重试时不再建第二个 webhook(避免泄漏/签名失配)。
+		if err := s.migrationRepos.UpdateFields(ctx, mr.ID, map[string]any{
+			"source_webhook_id": mr.SourceWebhookID,
+		}); err != nil {
+			return err
+		}
 	}
 	ruleName := "migration:" + c.Key
 	rules, rerr := s.ListRules(ctx, mr.SourceRepoKey)
