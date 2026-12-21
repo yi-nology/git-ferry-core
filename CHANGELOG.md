@@ -16,6 +16,21 @@
   幂等（复用同一 SyncTask / 源仓 webhook / 规则，不产生重复）；cutover 归档
   失败 fail-closed 终止、最终门禁失败自动回滚、回滚失败标 `failed` 不静默。
 
+### Fixed
+
+- **审计哈希链尾锚**（core 深扫 P2）：保留期清理物理删链头后
+  `VerifyAuditChain` 会永久误报 prev_hash mismatch（清理删光全部行反而
+  显示完好）——新增 `audit_chain_meta` 链尾锚（migration v27，
+  `CreateChained` 同事务更新），校验改三段判定：链头被保留期裁剪降级为
+  OK+说明、剩余链仍验内部连续性、空表+锚报 broken（证据丢失可检出，
+  与 history 通道/演练链同口径）。
+- **MarkStuckFailed 终态守卫**（P3）：mirror/history 的两段式收尾 UPDATE
+  缺 status 复核——Pluck 与 UPDATE 之间正常完成的 run 会被覆盖成 failed
+  （history 变体还会打断审计链 entry_hash）；谓词补
+  `status IN (pending, running)`，与 webhook 单语句版同口径。
+- **reconcile-once 纳入优雅停机**（P3）：`TriggerReconcileOnce` 的异步
+  goroutine 落库面纳入 `wg`——此前不在停机等待面里，可在 DB 关闭后继续写。
+
 ## [v0.83.0] - 2026-12-20
 
 ### Added
