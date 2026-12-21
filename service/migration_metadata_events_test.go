@@ -765,3 +765,22 @@ func TestMigrationEvents_ScanAndScheduleAccumulateRepoErrors(t *testing.T) {
 	}
 	require.Equal(t, 1, sweepJobs)
 }
+
+func TestPrepareMigration_RetryKeepsZeroEventWatermark(t *testing.T) {
+	fx := setupMigrationParityFixture(t, []string{model.MigrationMetadataIssue}, nil)
+	ctx := context.Background()
+	// 模拟「首轮 prepare 已创建源仓 webhook 后失败」:source_webhook_id 已持久化,
+	// event_watermark 合法为 0(之前无历史事件)。重试 prepare 不得重算水位跳过
+	// 失败尝试期间新到达的事件。
+	require.NoError(t, fx.svc.migrationRepos.UpdateFields(ctx, fx.mr.ID, map[string]any{"source_webhook_id": 77}))
+	_ = createWebhookEventRow(t, fx.svc, fx.srcRepo.Key, "prep-retry-ev-1", "issue.updated",
+		gitlabIssueWebhookBody(1, "update"))
+
+	rep, err := fx.svc.PrepareMigration(ctx, fx.c.ID)
+	require.NoError(t, err)
+	require.True(t, rep.Passed, "prepare report: %+v", rep)
+	mr, err := fx.svc.migrationRepos.Get(ctx, fx.mr.ID)
+	require.NoError(t, err)
+	require.EqualValues(t, 0, mr.EventWatermark, "retry must preserve initialized zero watermark")
+	require.EqualValues(t, 77, mr.SourceWebhookID)
+}

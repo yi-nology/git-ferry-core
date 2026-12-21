@@ -59,6 +59,9 @@ func (s *Service) PrepareMigration(ctx context.Context, campaignID uint) (*migra
 	if len(repos) == 0 {
 		return nil, migrationInvalid("campaign has no repos; add one first")
 	}
+	if len(repos) > 1 && !strings.Contains(policy.CallbackURL, "{repo_key}") {
+		return nil, migrationInvalid("callback_url must contain {repo_key} placeholder for multi-repo campaigns")
+	}
 	// preflight:源仓不得同时绑定其它非终态活动(映射身份键全局唯一)。
 	for _, mr := range repos {
 		if mr == nil {
@@ -118,23 +121,22 @@ func (s *Service) prepareRepo(ctx context.Context, c *model.MigrationCampaign, p
 	return nil
 }
 
-// initializeMigrationEventWatermark 在种子开始前记录源仓 webhook 历史最大 ID
-// 作为 EventWatermark 起点:迁移前的历史事件不回放,种子/迁移期间新到达的事件
-// 由补偿扫描按水位补齐。已有非零水位(prepare 重试)保留,避免跳过失败尝试期间的事件。
-func (s *Service) initializeMigrationEventWatermark(ctx context.Context, mr *model.MigrationRepo) error {
-	if mr == nil || mr.EventWatermark != 0 || s.migrationRepos == nil ||
-		s.webhooks == nil || s.webhooks.eventRepository == nil {
-		return nil
+// maxMigrationEventID 返回源仓当前 webhook 历史事件最大 ID(无事件为 0)。
+func (s *Service) maxMigrationEventID(ctx context.Context, sourceRepoKey string) (uint, error) {
+	if s.webhooks == nil || s.webhooks.eventRepository == nil {
+		return 0, nil
 	}
-	maxID, err := s.webhooks.eventRepository.MaxEventIDByRepo(ctx, mr.SourceRepoKey)
+	maxID, err := s.webhooks.eventRepository.MaxEventIDByRepo(ctx, sourceRepoKey)
 	if err != nil {
-		return errors.Wrap(err, "max source webhook event id")
+		return 0, errors.Wrap(err, "max source webhook event id")
 	}
-	if err := s.migrationRepos.UpdateFields(ctx, mr.ID, map[string]any{"event_watermark": maxID}); err != nil {
-		return errors.Wrap(err, "persist migration event watermark")
-	}
-	mr.EventWatermark = maxID
-	return nil
+	return maxID, nil
+}
+
+// callbackURLForRepo 把活动级回调地址模板中的 {repo_key} 替换为源仓 key
+// (webhook 接收路由按 repoKey 区分仓库;单仓/无占位符 URL 原样使用)。
+func callbackURLForRepo(callbackURL, sourceRepoKey string) string {
+	return strings.ReplaceAll(strings.TrimSpace(callbackURL), "{repo_key}", sourceRepoKey)
 }
 
 func (s *Service) prepareRepoSteps(ctx context.Context, c *model.MigrationCampaign, policy model.MigrationPolicy, mr *model.MigrationRepo, srcPlat, tgtPlat *model.Platform) error {
@@ -267,7 +269,7 @@ func (s *Service) prepareRepoSteps(ctx context.Context, c *model.MigrationCampai
 			generated = true
 		}
 		wh, werr := s.migPlatform.CreateWebhook(ctx, srcPlat, srcRepo.PlatformOwner, srcRepo.PlatformRepo,
-			policy.CallbackURL, secret, prepareWebhookEvents)
+			callbackURLForRepo(policy.CallbackURL, mr.SourceRepoKey), secret, prepareWebhookEvents)
 		if werr != nil {
 			return errors.Wrap(werr, "create source webhook")
 		}
@@ -283,10 +285,25 @@ func (s *Service) prepareRepoSteps(ctx context.Context, c *model.MigrationCampai
 				return errors.Wrap(serr, "persist source webhook secret")
 			}
 		}
+		// 水位起点与 webhook_id 同一次写入持久化:已有 source_webhook_id 表示
+		// 首次接线已完成,重试 prepare 不再重算水位(包括合法的 0 水位),避免跳过
+		// 失败尝试期间到达的事件。
+		maxEventID, merr := s.maxMigrationEventID(ctx, mr.SourceRepoKey)
+		if merr != nil {
+			dctx, dcancel := s.migrationCompensationCtx(ctx)
+			derr := s.migPlatform.DeleteWebhook(dctx, srcPlat, srcRepo.PlatformOwner, srcRepo.PlatformRepo, wh.ID)
+			dcancel()
+			if derr != nil {
+				return errors.Wrap(merr, "read source webhook watermark (orphan webhook delete failed: "+derr.Error()+")")
+			}
+			return merr
+		}
 		mr.SourceWebhookID = wh.ID
+		mr.EventWatermark = maxEventID
 		// 立即持久化:rule/seed 失败重试时不再建第二个 webhook(避免泄漏/签名失配)。
 		if err := s.migrationRepos.UpdateFields(ctx, mr.ID, map[string]any{
-			"source_webhook_id": mr.SourceWebhookID,
+			"source_webhook_id": wh.ID,
+			"event_watermark":   maxEventID,
 		}); err != nil {
 			dctx, dcancel := s.migrationCompensationCtx(ctx)
 			derr := s.migPlatform.DeleteWebhook(dctx, srcPlat, srcRepo.PlatformOwner, srcRepo.PlatformRepo, wh.ID)
@@ -320,11 +337,8 @@ func (s *Service) prepareRepoSteps(ctx context.Context, c *model.MigrationCampai
 	}
 
 	// 5) Git 种子全量同步(在 phase 切换前完成;失败保持 prepare 可重试)。
-	// 种子开始前以源仓历史 webhook 事件最大 ID 初始化事件水位:迁移前历史不重放,
-	// 种子期间到达的新事件由补偿扫描按水位安全回放。
-	if err := s.initializeMigrationEventWatermark(ctx, mr); err != nil {
-		return err
-	}
+	// 事件水位已在首次创建 webhook 时与 source_webhook_id 一起原子初始化;
+	// 种子/迁移期间到达的新事件由补偿扫描按水位安全回放。
 	seedRun, err := s.startMigrationRun(ctx, c.ID, mr.ID, model.MigrationRunKindSeedGit, "prepare", "task="+taskKey)
 	if err != nil {
 		return err

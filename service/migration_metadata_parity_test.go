@@ -601,18 +601,45 @@ func TestCutoverMigration_RestoresMemberRolesBeforeWritable(t *testing.T) {
 	require.GreaterOrEqual(t, n, int64(2), "verify + cutover final gate must both publish parity_passed")
 }
 
-func TestCutoverMigration_MetadataParityFailureRollsBack(t *testing.T) {
+func TestCutoverMigration_RepairsTargetDriftBeforeFinalGate(t *testing.T) {
 	fx := prepareFullParityFixture(t)
 	ctx := context.Background()
 	rep, err := fx.svc.VerifyMigration(ctx, fx.c.ID)
 	require.NoError(t, err)
 	require.True(t, rep.Passed, "blocking: %v", rep.Blocking)
 
-	// verifying 通过后目标 issue 漂移:最终门禁必须失败并回滚。
+	// verifying 通过后目标 issue 漂移:cutover 冻结后先全量收敛(按源覆盖漂移),
+	// 最终门禁看到的是收敛后的目标状态,因此可安全完成切换。
 	m := getMappingRow(t, fx.svc, model.MigrationObjectIssue, "1")
 	ti := fx.fm.storedIssue("dst-group", "app", m.TargetNumber)
 	require.NotNil(t, ti)
 	ti.Body = "tampered before cutover"
+
+	cut, err := fx.svc.CutoverMigration(ctx, fx.c.ID)
+	require.NoError(t, err)
+	require.True(t, cut.Completed, "cutover report: %+v", cut)
+	mrs, err := fx.svc.migrationRepos.ListByCampaign(ctx, fx.c.ID)
+	require.NoError(t, err)
+	require.Len(t, mrs, 1)
+	require.Equal(t, model.MigrationPhaseCompleted, mrs[0].State)
+	require.True(t, mrs[0].TargetWritable)
+	require.NotContains(t, fx.fm.storedIssue("dst-group", "app", m.TargetNumber).Body, "tampered",
+		"final convergence must repair target drift before gate")
+}
+
+func TestCutoverMigration_ConvergenceFailureRollsBack(t *testing.T) {
+	fx := prepareFullParityFixture(t)
+	ctx := context.Background()
+	rep, err := fx.svc.VerifyMigration(ctx, fx.c.ID)
+	require.NoError(t, err)
+	require.True(t, rep.Passed, "blocking: %v", rep.Blocking)
+
+	// 目标 issue 漂移且最终收敛写入失败:必须回滚并发布 parity_failed。
+	m := getMappingRow(t, fx.svc, model.MigrationObjectIssue, "1")
+	ti := fx.fm.storedIssue("dst-group", "app", m.TargetNumber)
+	require.NotNil(t, ti)
+	ti.Body = "tampered before cutover"
+	fx.fm.setMethodError("UpdateIssue", errors.New("converge update denied"))
 
 	cut, err := fx.svc.CutoverMigration(ctx, fx.c.ID)
 	require.NoError(t, err)
@@ -699,4 +726,58 @@ func TestCutoverMigration_MemberRestoreFailureRollsBack(t *testing.T) {
 		Where("topic = ?", model.OutboxTopicMigrationParityFailed).Count(&failedCount).Error)
 	require.Equal(t, int64(1), passedCount, "rollback cutover must not publish parity_passed")
 	require.GreaterOrEqual(t, failedCount, int64(1))
+}
+
+func TestMigrationMetadataParity_ExhaustedJobFails(t *testing.T) {
+	fx := prepareFullParityFixture(t)
+	ctx := context.Background()
+
+	evID := uint(987654)
+	job := &model.MigrationEventJob{
+		CampaignID: fx.c.ID, RepoID: fx.mr.ID, EventID: &evID,
+		Kind: model.MigrationEventKindEvent, ObjectType: model.MigrationObjectIssue, SourceKey: "1",
+		Status: model.MigrationEventStatusExhausted, Attempt: model.MigrationEventMaxAttempts,
+		LastError: "permanent target rejection",
+	}
+	require.NoError(t, fx.svc.db.Create(job).Error)
+
+	rep, err := fx.svc.VerifyMigration(ctx, fx.c.ID)
+	require.NoError(t, err)
+	require.False(t, rep.Passed, "exhausted job must block parity gate")
+	require.Contains(t, strings.Join(rep.Blocking, "\n"), "exhausted_job:", "blocking=%v", rep.Blocking)
+}
+
+func TestCutoverMigration_PropagatesSourceDeletionBeforeFinalGate(t *testing.T) {
+	fx := prepareFullParityFixture(t)
+	ctx := context.Background()
+	rep, err := fx.svc.VerifyMigration(ctx, fx.c.ID)
+	require.NoError(t, err)
+	require.True(t, rep.Passed, "blocking: %v", rep.Blocking)
+
+	// verifying 通过后源 issue #1 被删除(未处理事件/回扫窗口内):cutover 冻结后
+	// 必须全量收敛 + 删除传播(关闭目标 issue),再跑最终门禁。
+	delete(fx.fm.bucket("src-group", "app").issues, "1")
+
+	cut, err := fx.svc.CutoverMigration(ctx, fx.c.ID)
+	require.NoError(t, err)
+	require.True(t, cut.Completed, "cutover report: %+v", cut)
+	m := getMappingRow(t, fx.svc, model.MigrationObjectIssue, "1")
+	ti := fx.fm.storedIssue("dst-group", "app", m.TargetNumber)
+	require.NotNil(t, ti)
+	require.Equal(t, sdkmodel.IssueStateClosed, ti.State, "source deletion must close target issue before gate")
+}
+
+func TestRollbackMigration_ResetsTargetMemberRolesToRead(t *testing.T) {
+	fx := prepareFullParityFixture(t)
+	ctx := context.Background()
+	rep, err := fx.svc.VerifyMigration(ctx, fx.c.ID)
+	require.NoError(t, err)
+	require.True(t, rep.Passed, "blocking: %v", rep.Blocking)
+
+	// 模拟部分启用/半切换后目标成员已被提升为写角色。
+	fx.fm.seedCollaborator("dst-group", "app", "alice-tgt", "write")
+	require.Equal(t, "write", fx.fm.collaborator("dst-group", "app", "alice-tgt").Permission)
+	require.NoError(t, fx.svc.RollbackMigration(ctx, fx.c.ID, "cancel window"))
+	require.Equal(t, "read", fx.fm.collaborator("dst-group", "app", "alice-tgt").Permission,
+		"manual rollback must restore target members to read-only snapshot")
 }

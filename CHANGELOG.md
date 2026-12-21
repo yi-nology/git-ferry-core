@@ -7,8 +7,10 @@
 ### Added
 
 - **仓库搬迁双写 M2 元数据双写**（设计 `git-ferry/docs/design/migration-dual-write-design.md`）：
-  - **模型与 schema v27**：新增 `migration_waivers`（唯一键 `(repo_id, category, key)`）
-    与 `migration_repos.event_watermark`；`migration_mappings` 对象类型扩至元数据对象
+  - **模型与 schema v27/v28**：新增 `migration_waivers`（唯一键 `(repo_id, category, key)`）
+    与 `migration_repos.event_watermark`；v28 将 `campaign_id` 纳入 `migration_mappings`
+    身份唯一键（五元组，重迁移/跨源实例同名仓库互不复用旧映射）并移除冗余单列索引；
+    `migration_mappings` 对象类型扩至元数据对象
     （`issue_comment` / `cr_comment` / `release` / `wiki_page` / `label` / `milestone` /
     `protected_branch` / `member`）；`ValidateMigrationMetadataTypes` 校验 11 类及依赖
     （`issue_comment`→`issue`、`cr_comment`→`pull_request`；空列表仍为纯 Git 双写）。
@@ -46,10 +48,23 @@
   - **Service 与错误分类**：新增 `ListMigrationRepos` / `GetMigrationRepo`、
     `SweepMigrationRepo`、豁免方法与 `ErrMigrationConflict` 分类；`AddMigrationRepo` /
     `PrepareMigration` 拒绝同一源仓被多个非终态活动绑定；prepare 在 Git 种子前初始化
-    `event_watermark`（历史事件不回放，种子期间事件由扫描补齐）。
+    `event_watermark`（首次创建 webhook 时与 `source_webhook_id` 原子初始化；重试保留
+    含合法 0 在内的已初始化水位，历史事件不回放，种子期间事件由扫描补齐）。
   - **依赖与测试**：依赖 `go-git-platform v1.18.0`（`IssueComment.System`；发版时升级
     `go.mod`，开发期经 `go.work` 联调）。新增 schema v27、 waiver/event-job 仓储、
     元数据指纹/Parity、种子/事件/回扫/worker/豁免/cutover 角色恢复测试。
+
+### Fixed
+
+- **最终评审修复波**：cutover 改为活动级两阶段启用（全部仓库冻结收敛并通过门禁后，
+  先统一恢复成员角色再统一持久化 `target_writable`；任一失败用脱钩 ctx 把已提升成员
+  降回 `read`、撤销可写标记后再回滚，补偿失败标 `failed` 并保持源仓冻结），人工
+  `RollbackMigration` 同样先把目标成员重置为只读；冻结后最终门禁前执行全量元数据
+  收敛与删除传播；Parity 新增 source-missing 映射目标状态检查、`exhausted` 作业门禁；
+  事件 worker 改为逐条 just-in-time 认领并加 `owner+attempt` 认领围栏，事件作业按活动
+  锁与 sweep/cutover 串行；模糊失败收养排除已被其它映射占用的目标编号；merged/closed
+  MR 的 source branch 已删除时降级 `iid_mismatch` 而不是让 prepare 永久失败；
+  `callback_url` 支持 `{repo_key}` 占位符替换，多仓活动缺占位符在 prepare 拒绝。
 
 ### Changed
 

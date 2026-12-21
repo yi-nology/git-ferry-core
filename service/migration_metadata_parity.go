@@ -83,6 +83,12 @@ func (s *Service) verifyRepoMetadata(ctx context.Context, c *model.MigrationCamp
 	pc := &metadataParityChecker{svc: s, e: e, c: c, policy: policy, mr: mr, mappings: mappings}
 
 	pc.checkMappings()
+	if err := pc.checkExhaustedJobs(ctx); err != nil {
+		return nil, err
+	}
+	if err := pc.checkSourceMissingObjects(ctx); err != nil {
+		return nil, err
+	}
 	types := policy.MetadataTypes
 	if model.HasMigrationMetadataType(types, model.MigrationMetadataLabel) {
 		if err := pc.checkLabels(ctx); err != nil {
@@ -273,6 +279,180 @@ func (pc *metadataParityChecker) checkMappings() {
 			}
 		}
 	}
+}
+
+// checkExhaustedJobs 将重试耗尽的元数据作业显式纳入 Parity 门禁
+// (设计 §8.3.5/§10.1 映射完整性:exhausted=0)。
+func (pc *metadataParityChecker) checkExhaustedJobs(ctx context.Context) error {
+	if pc.svc == nil || pc.svc.migrationJobs == nil || pc.mr == nil {
+		return nil
+	}
+	jobs, err := pc.svc.migrationJobs.ListByRepo(ctx, pc.mr.ID, 200)
+	if err != nil {
+		return errors.Wrap(err, "list migration event jobs")
+	}
+	for _, j := range jobs {
+		if j == nil || j.Status != model.MigrationEventStatusExhausted {
+			continue
+		}
+		pc.fail("mapping", "exhausted_job:"+strconv.FormatUint(uint64(j.ID), 10),
+			fmt.Sprintf("migration event job exhausted: %s", strings.TrimSpace(j.LastError)))
+	}
+	return nil
+}
+
+// checkSourceMissingObjects 校验源侧已删除对象的映射目标状态:
+// - propagate_deletes=true:issue/MR 目标必须已关闭、release 目标必须已删除,否则阻塞门禁;
+// - propagate_deletes=false:仅告警(source_missing)。
+func (pc *metadataParityChecker) checkSourceMissingObjects(ctx context.Context) error {
+	if pc.e == nil || pc.e.meta == nil || pc.mappings == nil {
+		return nil
+	}
+	types := pc.policy.MetadataTypes
+	tgtOwner, tgtRepo := pc.e.tgtOwnerRepo()
+
+	if model.HasMigrationMetadataType(types, model.MigrationMetadataIssue) {
+		if byKey := pc.mappings.byType[model.MigrationObjectIssue]; len(byKey) > 0 {
+			src, err := pc.sourceIssues(ctx)
+			if err != nil {
+				return err
+			}
+			live := map[string]bool{}
+			for _, si := range src {
+				if si != nil && !si.IsPullRequest {
+					if n := strings.TrimSpace(si.Number); n != "" {
+						live[n] = true
+					}
+				}
+			}
+			for _, key := range sortedMappingKeys(byKey) {
+				if live[key] {
+					continue
+				}
+				m := byKey[key]
+				catKey := "source_missing:" + key
+				if !pc.policy.PropagateDeletes {
+					pc.warn("issue", catKey, "source issue missing (propagate_deletes=false)")
+					continue
+				}
+				tn := strings.TrimSpace(m.TargetNumber)
+				if tn == "" {
+					pc.fail("issue", catKey, "source issue missing and mapping has no target")
+					continue
+				}
+				ti, gerr := pc.e.meta.GetIssue(ctx, pc.e.tgtPlat, tgtOwner, tgtRepo, tn)
+				if gerr != nil {
+					if isMigrationNotFound(gerr) {
+						pc.pass("issue", catKey)
+						continue
+					}
+					pc.fail("issue", catKey, fmt.Sprintf("target issue %s unavailable: %v", tn, gerr))
+					continue
+				}
+				if ti == nil || normalizeIssueState(ti.State) == normalizeIssueState(sdkmodel.IssueStateClosed) {
+					pc.pass("issue", catKey)
+				} else {
+					pc.fail("issue", catKey, "source issue missing but target issue is still open")
+				}
+			}
+		}
+	}
+
+	if model.HasMigrationMetadataType(types, model.MigrationMetadataPullRequest) {
+		if byKey := pc.mappings.byType[model.MigrationObjectPR]; len(byKey) > 0 {
+			src, err := pc.sourceCRs(ctx)
+			if err != nil {
+				return err
+			}
+			live := map[string]bool{}
+			for _, sc := range src {
+				if sc != nil {
+					if n := strings.TrimSpace(sc.Number); n != "" {
+						live[n] = true
+					}
+				}
+			}
+			for _, key := range sortedMappingKeys(byKey) {
+				if live[key] {
+					continue
+				}
+				m := byKey[key]
+				catKey := "source_missing:" + key
+				if !pc.policy.PropagateDeletes {
+					pc.warn("pull_request", catKey, "source change request missing (propagate_deletes=false)")
+					continue
+				}
+				tn := strings.TrimSpace(m.TargetNumber)
+				if tn == "" {
+					pc.fail("pull_request", catKey, "source change request missing and mapping has no target")
+					continue
+				}
+				tc, gerr := pc.e.meta.GetCR(ctx, pc.e.tgtPlat, tgtOwner, tgtRepo, tn)
+				if gerr != nil {
+					if isMigrationNotFound(gerr) {
+						pc.pass("pull_request", catKey)
+						continue
+					}
+					pc.fail("pull_request", catKey, fmt.Sprintf("target change request %s unavailable: %v", tn, gerr))
+					continue
+				}
+				if tc == nil || tc.State == sdkmodel.CRStateClosed || tc.State == sdkmodel.CRStateMerged {
+					pc.pass("pull_request", catKey)
+				} else {
+					pc.fail("pull_request", catKey, "source change request missing but target is still open")
+				}
+			}
+		}
+	}
+
+	if model.HasMigrationMetadataType(types, model.MigrationMetadataRelease) {
+		if byKey := pc.mappings.byType[model.MigrationObjectRelease]; len(byKey) > 0 {
+			srcOwner, srcRepo := pc.e.srcOwnerRepo()
+			srcList, err := pc.e.meta.ListReleases(ctx, pc.e.srcPlat, srcOwner, srcRepo)
+			if err != nil {
+				return errors.Wrap(err, "list source releases")
+			}
+			live := map[string]bool{}
+			for _, r := range srcList {
+				if r != nil {
+					if tag := strings.TrimSpace(r.TagName); tag != "" {
+						live[tag] = true
+					}
+				}
+			}
+			for _, key := range sortedMappingKeys(byKey) {
+				if live[key] {
+					continue
+				}
+				catKey := "source_missing:" + key
+				if !pc.policy.PropagateDeletes {
+					pc.warn("release", catKey, "source release missing (propagate_deletes=false)")
+					continue
+				}
+				m := byKey[key]
+				tn := strings.TrimSpace(m.TargetNumber)
+				if tn == "" {
+					pc.fail("release", catKey, "source release missing and mapping has no target")
+					continue
+				}
+				tr, gerr := pc.e.meta.GetReleaseByTag(ctx, pc.e.tgtPlat, tgtOwner, tgtRepo, tn)
+				if gerr != nil {
+					if isMigrationNotFound(gerr) {
+						pc.pass("release", catKey)
+						continue
+					}
+					pc.fail("release", catKey, fmt.Sprintf("target release %s unavailable: %v", tn, gerr))
+					continue
+				}
+				if tr == nil {
+					pc.pass("release", catKey)
+				} else {
+					pc.fail("release", catKey, "source release missing but target release still exists")
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func (pc *metadataParityChecker) checkLabels(ctx context.Context) error {
@@ -1468,7 +1648,12 @@ func (s *Service) restoreTargetMemberRoles(ctx context.Context, c *model.Migrati
 			continue
 		}
 		if aerr := e.applyCollaboratorRole(ctx, item.targetUser, item.desiredPerm); aerr != nil {
-			if compErr := restoreMembersReadOnly(ctx, e, plan); compErr != nil {
+			// 补偿必须脱钩请求 ctx:客户端断连/超时导致的失败不能让补偿 API
+			// 也跑在已取消的 ctx 上,否则成员角色停留在部分提升状态。
+			compCtx, cancel := s.migrationCompensationCtx(ctx)
+			compErr := restoreMembersReadOnly(compCtx, e, plan)
+			cancel()
+			if compErr != nil {
 				return errors.Wrapf(aerr, "restore target member roles; compensation failed: %v", compErr)
 			}
 			return aerr
@@ -1476,6 +1661,46 @@ func (s *Service) restoreTargetMemberRoles(ctx context.Context, c *model.Migrati
 		item.currentPerm = item.desiredPerm
 	}
 	return nil
+}
+
+// resetTargetMembersReadOnly 将目标侧按已收敛 member 映射登记的全部成员
+// 确定性地设回双写期只读(read)。用于 cutover 启用失败补偿与人工 rollback:
+// 即使源已恢复可写,目标也绝不停留在 write/admin 的 split-brain 状态。
+func (s *Service) resetTargetMembersReadOnly(ctx context.Context, c *model.MigrationCampaign, policy model.MigrationPolicy, mr *model.MigrationRepo) error {
+	if c == nil || mr == nil || strings.TrimSpace(mr.TargetRepoKey) == "" {
+		return nil
+	}
+	if !model.HasMigrationMetadataType(policy.MetadataTypes, model.MigrationMetadataMember) {
+		return nil
+	}
+	e, err := s.loadMetaSync(ctx, c, policy, mr)
+	if err != nil {
+		return err
+	}
+	if err := e.requireMeta(); err != nil {
+		return err
+	}
+	mappings, err := e.pairMappings(ctx)
+	if err != nil {
+		return err
+	}
+	var firstErr error
+	for i := range mappings.all {
+		m := &mappings.all[i]
+		if m.ObjectType != model.MigrationObjectMember {
+			continue
+		}
+		targetUser := strings.TrimSpace(m.TargetNumber)
+		if targetUser == "" {
+			continue
+		}
+		if rerr := e.setCollaboratorRole(ctx, targetUser, "read"); rerr != nil {
+			if firstErr == nil {
+				firstErr = errors.Wrapf(rerr, "reset target collaborator %s to read", targetUser)
+			}
+		}
+	}
+	return firstErr
 }
 
 // restoreMembersReadOnly 失败补偿:把所有计划成员确定性重置回双写期只读状态

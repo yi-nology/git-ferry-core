@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -12,7 +13,6 @@ import (
 
 	"github.com/yi-nology/git-ferry-core/migration"
 	"github.com/yi-nology/git-ferry-core/model"
-	"github.com/yi-nology/git-ferry-core/repository"
 	sdkmodel "github.com/yi-nology/go-git-platform/model"
 	sdkprov "github.com/yi-nology/go-git-platform/provider"
 )
@@ -78,15 +78,17 @@ func (fx *migrationSeedFixture) seed(t *testing.T) (*metaSync, error) {
 
 func getMappingRow(t *testing.T, svc *Service, objType, sourceNumber string) *model.MigrationMapping {
 	t.Helper()
-	m, err := svc.migrationMappings.Find(model.PlatformTypeGitLab, "src-group/app", objType, sourceNumber)
-	require.NoError(t, err)
-	return m
+	var m model.MigrationMapping
+	require.NoError(t, svc.db.Where("source_platform = ? AND source_repo = ? AND object_type = ? AND source_number = ?",
+		model.PlatformTypeGitLab, "src-group/app", objType, sourceNumber).Order("id DESC").Take(&m).Error)
+	return &m
 }
 
 func assertMappingAbsent(t *testing.T, svc *Service, objType, sourceNumber string) {
 	t.Helper()
-	_, err := svc.migrationMappings.Find(model.PlatformTypeGitLab, "src-group/app", objType, sourceNumber)
-	require.ErrorIs(t, err, repository.ErrNotFound)
+	err := svc.db.Where("source_platform = ? AND source_repo = ? AND object_type = ? AND source_number = ?",
+		model.PlatformTypeGitLab, "src-group/app", objType, sourceNumber).Take(&model.MigrationMapping{}).Error
+	require.Error(t, err)
 }
 
 func seedMappingRow(t *testing.T, svc *Service, campaignID uint, objType, sourceNumber, targetNumber, status string) {
@@ -1372,4 +1374,79 @@ func TestPrepareMigration_MemberNotFoundDegradesWithoutFailure(t *testing.T) {
 	require.Contains(t, run.Summary, "ghost")
 	require.Contains(t, run.Summary, "not found")
 	assertMappingAbsent(t, svc, model.MigrationObjectMember, "ghost")
+}
+
+func TestSeedCR_MergedMissingSourceBranchDegradesWithoutFailingPrepare(t *testing.T) {
+	fx := setupMigrationSeedFixture(t, []string{model.MigrationMetadataPullRequest}, nil)
+	fp := fx.svc.migPlatform.(*fakeMigrationPlatform)
+	fp.branchesByPath["src-group/app"] = []*sdkmodel.PlatformBranch{{Name: "main"}}
+	fx.meta.seedCR("src-group", "app", sdkmodel.ChangeRequest{
+		Number: "1", Title: "Merged feature", State: sdkmodel.CRStateMerged,
+		SourceBranch: "feat/gone", TargetBranch: "main",
+	})
+	e, err := fx.seed(t)
+	require.NoError(t, err, "missing source branch must not fail prepare permanently")
+	require.NotEmpty(t, e.degraded)
+	var m model.MigrationMapping
+	require.NoError(t, fx.svc.db.Where("object_type = ? AND source_number = ?",
+		model.MigrationObjectPR, "1").Take(&m).Error)
+	require.Equal(t, model.MigrationMappingFailed, m.Status)
+	require.Contains(t, m.LastError, "iid_mismatch")
+}
+
+func TestSeedIssueComment_AdoptionNeverReclaimsMappedTarget(t *testing.T) {
+	fx := setupMigrationSeedFixture(t, []string{model.MigrationMetadataIssue, model.MigrationMetadataIssueComment}, nil)
+	fx.meta.seedIssue("src-group", "app", sdkmodel.Issue{Number: "1", Title: "issue"})
+	fx.meta.seedIssueComment("src-group", "app", "1", sdkmodel.IssueComment{ID: 11, Body: "LGTM"})
+	fx.meta.seedIssueComment("src-group", "app", "1", sdkmodel.IssueComment{ID: 12, Body: "LGTM"})
+	_, err := fx.seed(t)
+	require.NoError(t, err)
+
+	m11 := getMappingRow(t, fx.svc, model.MigrationObjectIssueComment, "11")
+	m12 := getMappingRow(t, fx.svc, model.MigrationObjectIssueComment, "12")
+	require.NotEqual(t, m11.TargetNumber, m12.TargetNumber)
+
+	// 目标评论 12 丢失 + 映射 12 重置为 pending 空目标(模拟创建失败重试);
+	// 收养必须排除已被映射 11 占用的目标评论,为新评论 12 新建目标而不是复用到 11。
+	bucket := fx.meta.bucket("dst-group", "app")
+	tgtIssueNum := getMappingRow(t, fx.svc, model.MigrationObjectIssue, "1").TargetNumber
+	t2, _ := strconv.ParseInt(m12.TargetNumber, 10, 64)
+	delete(bucket.issueComments[tgtIssueNum], t2)
+	require.NoError(t, fx.svc.db.Model(&model.MigrationMapping{}).Where("id = ?", m12.ID).
+		Updates(map[string]any{"target_number": "", "status": model.MigrationMappingPending}).Error)
+	_, err = fx.seed(t)
+	require.NoError(t, err)
+
+	m11After := getMappingRow(t, fx.svc, model.MigrationObjectIssueComment, "11")
+	m12After := getMappingRow(t, fx.svc, model.MigrationObjectIssueComment, "12")
+	require.Equal(t, m11.TargetNumber, m11After.TargetNumber)
+	require.NotEqual(t, m11After.TargetNumber, m12After.TargetNumber, "second identical comment must not adopt first's mapped target")
+	require.Len(t, bucket.issueComments[tgtIssueNum], 2)
+}
+
+func TestCallbackURLForRepoAndMultiRepoPlaceholderRequired(t *testing.T) {
+	require.Equal(t, "https://ferry.example/api/webhook/receive/src/app",
+		callbackURLForRepo("https://ferry.example/api/webhook/receive/{repo_key}", "src/app"))
+	require.Equal(t, "https://ferry.example/hook", callbackURLForRepo("https://ferry.example/hook", "src/app"))
+
+	fx := setupMigrationSeedFixture(t, []string{model.MigrationMetadataLabel}, nil)
+	fp := fx.svc.migPlatform.(*fakeMigrationPlatform)
+	// 第二个仓库对 + 非模板 callback_url:prepare 必须拒绝。
+	srcRepo2 := &model.Repo{
+		Key: "src/app2", ProjectID: 1, Name: "app2", PlatformID: fx.srcPlat.ID,
+		Platform: model.PlatformTypeGitLab, PlatformOwner: "src-group", PlatformRepo: "app2",
+	}
+	require.NoError(t, fx.svc.db.Create(srcRepo2).Error)
+	fp.repoByPath["src-group/app"] = &sdkmodel.PlatformRepo{Owner: "src-group", Name: "app", DefaultBranch: "main"}
+	fp.repoByPath["src-group/app2"] = &sdkmodel.PlatformRepo{Owner: "src-group", Name: "app2", DefaultBranch: "main"}
+	fp.created = &sdkmodel.PlatformRepo{Owner: "dst-group", Name: "app", DefaultBranch: "main"}
+	fp.createdByPath["dst-group/app"] = fp.created
+	fp.createdByPath["dst-group/app2"] = &sdkmodel.PlatformRepo{Owner: "dst-group", Name: "app2", DefaultBranch: "main"}
+	_, err := fx.svc.AddMigrationRepo(context.Background(), fx.c.ID, &model.AddMigrationRepoRequest{
+		SourceRepoKey: srcRepo2.Key, TargetOwner: "dst-group", TargetName: "app2",
+	})
+	require.NoError(t, err)
+	_, err = fx.svc.PrepareMigration(context.Background(), fx.c.ID)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "{repo_key}")
 }

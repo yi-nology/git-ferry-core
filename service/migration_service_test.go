@@ -34,7 +34,7 @@ func TestCreateMigrationCampaignAndAddRepo(t *testing.T) {
 
 	c, err := svc.CreateMigrationCampaign(ctx, &model.CreateMigrationCampaignRequest{
 		ProjectID: 1, Name: "m1", SourcePlatformID: src.ID, TargetPlatformID: tgt.ID,
-		CallbackURL: "https://ferry.example/api/webhook/receive/src/app",
+		CallbackURL: "https://ferry.example/api/webhook/receive/{repo_key}",
 	})
 	require.NoError(t, err)
 	require.Equal(t, model.MigrationPhasePrepare, c.Phase)
@@ -279,7 +279,7 @@ func createMigrationCampaignWithRepo(t *testing.T, svc *Service, srcID, tgtID ui
 	ctx := context.Background()
 	c, err := svc.CreateMigrationCampaign(ctx, &model.CreateMigrationCampaignRequest{
 		ProjectID: 1, Name: "m1", SourcePlatformID: srcID, TargetPlatformID: tgtID,
-		CallbackURL: "https://ferry.example/api/webhook/receive/src/app",
+		CallbackURL: "https://ferry.example/api/webhook/receive/{repo_key}",
 	})
 	require.NoError(t, err)
 	_, err = svc.AddMigrationRepo(ctx, c.ID, &model.AddMigrationRepoRequest{

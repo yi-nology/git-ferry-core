@@ -68,12 +68,15 @@ func TestMigrationV25CreatesTablesAndColumns(t *testing.T) {
 		require.True(t, db.Migrator().HasTable(m), "table missing for %T", m)
 	}
 	require.True(t, db.Migrator().HasColumn(&MigrationMapping{}, "campaign_id"))
-	require.True(t, db.Migrator().HasIndex(&MigrationMapping{}, "idx_migration_mappings_campaign"))
-	require.Equal(t, 1, sqliteIndexesOnColumn(t, db, TableMigrationMappings, "campaign_id"),
-		"campaign_id must have exactly one index (fresh schema)")
-
 	// 迁移可重复执行(幂等),不因已存在表/列失败。
 	require.NoError(t, v25.Apply(db))
+	// v28 把 campaign_id 并入唯一身份索引后,旧单列索引被移除。
+	v28 := findV28Migration(t)
+	require.NoError(t, v28.Apply(db))
+	require.True(t, db.Migrator().HasIndex(&MigrationMapping{}, "uk_migration_mappings_source"))
+	require.Equal(t, 1, sqliteIndexesOnColumn(t, db, TableMigrationMappings, "campaign_id"),
+		"campaign_id must have exactly one index (fresh schema after v28)")
+	require.NoError(t, v28.Apply(db))
 	require.Equal(t, 1, sqliteIndexesOnColumn(t, db, TableMigrationMappings, "campaign_id"))
 }
 
@@ -113,8 +116,13 @@ func TestMigrationV25LegacyUpgradePreservesRows(t *testing.T) {
 
 	require.True(t, db.Migrator().HasColumn(&MigrationMapping{}, "campaign_id"))
 	require.True(t, db.Migrator().HasIndex(&MigrationMapping{}, "idx_migration_mappings_campaign"))
+	// v28:把旧四元组唯一索引替换为含 campaign_id 的五元组并移除冗余单列索引。
+	require.NoError(t, findV28Migration(t).Apply(db))
+	require.True(t, db.Migrator().HasIndex(&MigrationMapping{}, "uk_migration_mappings_source"))
 	require.Equal(t, 1, sqliteIndexesOnColumn(t, db, TableMigrationMappings, "campaign_id"),
-		"legacy upgrade must leave exactly one campaign_id index")
+		"legacy upgrade+v28 must leave exactly one campaign_id index")
+	// 重复 Apply 幂等。
+	require.NoError(t, findV28Migration(t).Apply(db))
 
 	var row MigrationMapping
 	require.NoError(t, db.Where("source_number = ?", "7").First(&row).Error)
@@ -124,6 +132,7 @@ func TestMigrationV25LegacyUpgradePreservesRows(t *testing.T) {
 	require.Equal(t, MigrationMappingMigrated, row.Status)
 	require.EqualValues(t, 0, row.CampaignID)
 
-	require.NoError(t, v25.Apply(db))
+	// v28 重复 Apply 幂等(已在上面验证);此处不再重跑 v25,避免人为重建旧单列索引。
+	require.NoError(t, findV28Migration(t).Apply(db))
 	require.Equal(t, 1, sqliteIndexesOnColumn(t, db, TableMigrationMappings, "campaign_id"))
 }

@@ -207,6 +207,7 @@ func (s *Service) CutoverMigration(ctx context.Context, campaignID uint) (*migra
 	}
 	report := &migration.CutoverReport{CampaignID: c.ID}
 	var frozen []cutoverFrozenRepo
+	var prepared []cutoverPreparedRepo
 
 	// rollback 补偿路径一律使用脱钩 ctx:客户端断连/超时不得留下已归档源仓或半途状态。
 	rollback := func(cause error) (*migration.CutoverReport, error) {
@@ -333,6 +334,19 @@ func (s *Service) CutoverMigration(ctx context.Context, campaignID uint) (*migra
 			return rollback(serr)
 		}
 
+		// 2.5) 冻结后全量元数据收敛 + 删除传播:排空在途事件/回扫窗口,
+		// 确保最终门禁看到的是冻结时刻的源快照(源侧已稳定,不会再有新写入)。
+		if len(policy.MetadataTypes) > 0 {
+			if cerr := s.convergeMigrationMetadataForCutover(ctx, c, policy, mr); cerr != nil {
+				rr.Error = "final metadata convergence: " + cerr.Error()
+				report.Repos = append(report.Repos, rr)
+				s.publishMigrationOutbox(ctx, model.OutboxTopicMigrationParityFailed, c.Key, map[string]any{
+					"repo_id": mr.ID, "source_repo_key": mr.SourceRepoKey, "error": cerr.Error(),
+				})
+				return rollback(cerr)
+			}
+		}
+
 		// 3) 最终门禁(冻结后重跑,不复用 verifying 的旧报告;含元数据 parity 与豁免)
 		parity, verr := s.verifyRepoParity(ctx, c, policy, mr)
 		if verr != nil {
@@ -357,32 +371,75 @@ func (s *Service) CutoverMigration(ctx context.Context, campaignID uint) (*migra
 			return rollback(errors.New("final parity gate failed"))
 		}
 
-		// 4) 恢复目标成员角色(双写期统一 read → 源实时权限),再启用目标。
-		// 恢复失败必须回滚(源仓解冻、目标保持只读),绝不在角色未恢复时放写。
-		if model.HasMigrationMetadataType(policy.MetadataTypes, model.MigrationMetadataMember) {
-			if rerr := s.restoreTargetMemberRoles(ctx, c, policy, mr); rerr != nil {
-				rr.Error = "restore target member roles: " + rerr.Error()
-				report.Repos = append(report.Repos, rr)
-				s.publishMigrationOutbox(ctx, model.OutboxTopicMigrationParityFailed, c.Key, map[string]any{
-					"repo_id": mr.ID, "source_repo_key": mr.SourceRepoKey, "error": rerr.Error(),
-				})
-				return rollback(errors.Wrap(rerr, "restore target member roles"))
+		// 全部仓库通过最终门禁后才进入启用阶段(避免多仓活动部分启用后
+		// 其余仓库失败导致源/目标同时可写的 split-brain)。
+		report.Repos = append(report.Repos, rr)
+		prepared = append(prepared, cutoverPreparedRepo{mr: mr, parity: parity, reportIdx: len(report.Repos) - 1})
+	}
+
+	// 4) 启用目标(活动级两阶段:先恢复所有目标成员角色,再统一持久化 target_writable)。
+	// 任一失败必须先把已提升成员确定性降回 read 并撤销 target_writable,再解冻源仓;
+	// 补偿自身失败时标 failed 且保持源仓冻结(绝不放回双写 split-brain)。
+	enableFailure := func(cause error) (*migration.CutoverReport, error) {
+		compCtx, cancel := s.migrationCompensationCtx(ctx)
+		defer cancel()
+		var compErr error
+		for i := range prepared {
+			st := &prepared[i]
+			if rerr := s.resetTargetMembersReadOnly(compCtx, c, policy, st.mr); rerr != nil && compErr == nil {
+				compErr = errors.Wrapf(rerr, "compensate target member roles for repo %d", st.mr.ID)
+			}
+			if st.mr.TargetWritable {
+				if uerr := s.migrationRepos.UpdateFields(compCtx, st.mr.ID, map[string]any{"target_writable": false}); uerr != nil {
+					if compErr == nil {
+						compErr = errors.Wrapf(uerr, "reset target_writable for repo %d", st.mr.ID)
+					}
+				} else {
+					st.mr.TargetWritable = false
+					if st.reportIdx >= 0 && st.reportIdx < len(report.Repos) {
+						report.Repos[st.reportIdx].TargetWritable = false
+					}
+				}
 			}
 		}
-		if uerr := s.migrationRepos.UpdateFields(ctx, mr.ID, map[string]any{"target_writable": true}); uerr != nil {
-			rr.Error = "persist target_writable: " + uerr.Error()
-			report.Repos = append(report.Repos, rr)
-			s.publishMigrationOutbox(ctx, model.OutboxTopicMigrationParityFailed, c.Key, map[string]any{
-				"repo_id": mr.ID, "source_repo_key": mr.SourceRepoKey, "error": uerr.Error(),
-			})
-			return rollback(errors.Wrap(uerr, "persist target_writable"))
+		if compErr != nil {
+			phaseErr := s.setCampaignPhase(compCtx, c, model.MigrationPhaseFailed)
+			s.finishMigrationRun(compCtx, run, model.MigrationRunStatusFailed, "", cause)
+			msg := "cutover enable failed (" + cause.Error() + ") and compensation failed"
+			if phaseErr != nil {
+				msg += "; mark campaign failed: " + phaseErr.Error()
+			}
+			return report, errors.Wrap(compErr, msg)
 		}
-		mr.TargetWritable = true
-		rr.TargetWritable = true
-		// 仅在成员角色恢复 + 目标可写持久化均成功后发布 parity_passed;
-		// 任一后续/前置失败只发布 parity_failed,避免 passed→failed 抖动。
-		s.publishMigrationOutbox(ctx, model.OutboxTopicMigrationParityPassed, c.Key, parity)
-		report.Repos = append(report.Repos, rr)
+		return rollback(cause)
+	}
+	if model.HasMigrationMetadataType(policy.MetadataTypes, model.MigrationMetadataMember) {
+		for i := range prepared {
+			st := &prepared[i]
+			if rerr := s.restoreTargetMemberRoles(ctx, c, policy, st.mr); rerr != nil {
+				report.Repos[st.reportIdx].Error = "restore target member roles: " + rerr.Error()
+				s.publishMigrationOutbox(ctx, model.OutboxTopicMigrationParityFailed, c.Key, map[string]any{
+					"repo_id": st.mr.ID, "source_repo_key": st.mr.SourceRepoKey, "error": rerr.Error(),
+				})
+				return enableFailure(errors.Wrap(rerr, "restore target member roles"))
+			}
+		}
+	}
+	for i := range prepared {
+		st := &prepared[i]
+		if uerr := s.migrationRepos.UpdateFields(ctx, st.mr.ID, map[string]any{"target_writable": true}); uerr != nil {
+			report.Repos[st.reportIdx].Error = "persist target_writable: " + uerr.Error()
+			s.publishMigrationOutbox(ctx, model.OutboxTopicMigrationParityFailed, c.Key, map[string]any{
+				"repo_id": st.mr.ID, "source_repo_key": st.mr.SourceRepoKey, "error": uerr.Error(),
+			})
+			return enableFailure(errors.Wrap(uerr, "persist target_writable"))
+		}
+		st.mr.TargetWritable = true
+		report.Repos[st.reportIdx].TargetWritable = true
+	}
+	// 仅在所有仓库成员角色恢复 + target_writable 持久化均成功后发布 parity_passed。
+	for i := range prepared {
+		s.publishMigrationOutbox(ctx, model.OutboxTopicMigrationParityPassed, c.Key, prepared[i].parity)
 	}
 
 	// 5) 收尾:删源仓迁移 webhook/规则、禁用托管任务、仓库对/活动 completed。
@@ -426,6 +483,32 @@ func (s *Service) CutoverMigration(ctx context.Context, campaignID uint) (*migra
 		return report, err
 	}
 	return report, nil
+}
+
+// cutoverPreparedRepo 已通过最终门禁、等待活动级统一启用的仓库对。
+type cutoverPreparedRepo struct {
+	mr        *model.MigrationRepo
+	parity    *migration.ParityReport
+	reportIdx int
+}
+
+// convergeMigrationMetadataForCutover 在源仓冻结后、最终 Parity 前，以源快照
+// 全量收敛元数据并执行删除传播(等价于一次内联 sweep，已在活动锁内)。
+func (s *Service) convergeMigrationMetadataForCutover(ctx context.Context, c *model.MigrationCampaign, policy model.MigrationPolicy, mr *model.MigrationRepo) error {
+	e, err := s.loadMetaSync(ctx, c, policy, mr)
+	if err != nil {
+		return err
+	}
+	if err := e.requireMeta(); err != nil {
+		return err
+	}
+	if err := e.seedAll(ctx); err != nil {
+		return errors.Wrap(err, "converge metadata")
+	}
+	if _, err := s.propagateMetadataDeletes(ctx, e, policy); err != nil {
+		return errors.Wrap(err, "propagate metadata deletes")
+	}
+	return nil
 }
 
 // cutoverFrozenRepo 记录本次 cutover 已冻结的源仓,供失败回滚解冻。
@@ -505,7 +588,16 @@ func (s *Service) RollbackMigration(ctx context.Context, campaignID uint, reason
 	if err != nil {
 		return failRun(errors.Wrap(err, "list campaign repos"))
 	}
+	policy, err := model.ParseMigrationPolicy(c.Policy)
+	if err != nil {
+		return failRun(errors.Wrap(err, "parse migration policy"))
+	}
 	for _, mr := range repos {
+		// 目标侧若曾因部分启用/半切换恢复过成员写角色,人工回滚必须先降回只读,
+		// 再解冻源仓;降级失败即 fail-closed(保持源仓冻结,避免双侧可写)。
+		if rerr := s.resetTargetMembersReadOnly(compCtx, c, policy, mr); rerr != nil {
+			return failPhase(errors.Wrap(rerr, "reset target member roles to read during rollback"))
+		}
 		if mr.SourceFrozenAt != nil {
 			srcRepo, rerr := s.GetRepo(compCtx, mr.SourceRepoKey)
 			if rerr != nil {

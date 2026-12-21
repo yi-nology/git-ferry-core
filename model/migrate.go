@@ -373,6 +373,28 @@ var migrations = []Migration{
 				"event_watermark": "integer NOT NULL DEFAULT 0",
 			})
 		}},
+	// v28 (2026-12-21, M2 final review): migration_mappings 身份键加入 campaign_id
+	// —— 同一源仓在旧活动终态后重新建活动迁移、或两个不同源实例存在同名
+	// owner/repo 时,映射不互相复用/覆盖;旧四元组唯一索引替换为五元组。
+	{Version: 28, Name: "scope migration_mappings identity by campaign_id",
+		Apply: func(tx *gorm.DB) error {
+			if tx.Migrator().HasIndex(&MigrationMapping{}, "uk_migration_mappings_source") {
+				if err := tx.Migrator().DropIndex(&MigrationMapping{}, "uk_migration_mappings_source"); err != nil {
+					return err
+				}
+			}
+			if err := tx.Exec("CREATE UNIQUE INDEX uk_migration_mappings_source ON " +
+				TableMigrationMappings + " (campaign_id, source_platform, source_repo, object_type, source_number)").Error; err != nil {
+				return err
+			}
+			// 新唯一索引以 campaign_id 为前导列,旧的单列索引冗余。
+			if tx.Migrator().HasIndex(&MigrationMapping{}, "idx_migration_mappings_campaign") {
+				if err := tx.Migrator().DropIndex(&MigrationMapping{}, "idx_migration_mappings_campaign"); err != nil {
+					return err
+				}
+			}
+			return nil
+		}},
 }
 
 // hotPathIndex 一条热路径复合索引定义。

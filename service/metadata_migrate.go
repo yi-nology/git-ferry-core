@@ -13,6 +13,7 @@ import (
 
 	"github.com/oekit/pkg/errors"
 	"github.com/yi-nology/git-ferry-core/model"
+	"github.com/yi-nology/git-ferry-core/repository"
 	sdkmodel "github.com/yi-nology/go-git-platform/model"
 	sdkprov "github.com/yi-nology/go-git-platform/provider"
 	sdkrt "github.com/yi-nology/go-git-platform/runtime"
@@ -163,14 +164,18 @@ func (s *Service) MigrateRepoMetadata(ctx context.Context, opts MetadataMigrateO
 	rep := &MetadataMigrateReport{DryRun: opts.DryRun, Notes: metadataFidelityNotes}
 
 	if opts.Issues {
-		if err := migrateIssues(ctx, src, tgt, sdkEnsurer{tgtProv}, s.migrationMappings,
+		var maps migrationMappingStore
+		if s.migrationMappings != nil {
+			maps = legacyMappingStore{repo: s.migrationMappings}
+		}
+		if err := migrateIssues(ctx, src, tgt, sdkEnsurer{tgtProv}, maps,
 			srcRec.Platform, srcOwner, srcRepo, tgtRec.Platform, tgtOwner, tgtRepo,
 			limit, opts, rep); err != nil {
 			return rep, err
 		}
 		// 断点续迁可见性:把该源仓库仍未闭环的 pending 映射显式带进报告。
 		if s.migrationMappings != nil {
-			unclosed, uerr := s.migrationMappings.ListUnclosed(
+			unclosed, uerr := s.migrationMappings.ListUnclosed(0,
 				srcRec.Platform, srcOwner+"/"+srcRepo, model.MigrationObjectIssue)
 			if uerr != nil {
 				rep.Errors = append(rep.Errors, fmt.Sprintf("list unclosed migration mappings: %v", uerr))
@@ -209,6 +214,42 @@ type migrationMappingStore interface {
 	CreatePending(m *model.MigrationMapping) (bool, error)
 	Save(m *model.MigrationMapping) error
 	MarkFailed(sourcePlatform, sourceRepo, objectType, sourceNumber string, cause error) error
+}
+
+// legacyMappingStore 一次性元数据迁移(P3)适配器:固定 campaign_id=0 的映射作用域,
+// 与搬迁活动(campaign_id>0)的映射身份隔离。
+type legacyMappingStore struct {
+	repo *repository.MigrationMappingRepository
+}
+
+func (l legacyMappingStore) Find(sourcePlatform, sourceRepo, objectType, sourceNumber string) (*model.MigrationMapping, error) {
+	if l.repo == nil {
+		return nil, errors.New("migration mapping repository is not configured")
+	}
+	return l.repo.Find(0, sourcePlatform, sourceRepo, objectType, sourceNumber)
+}
+
+func (l legacyMappingStore) CreatePending(m *model.MigrationMapping) (bool, error) {
+	if l.repo == nil {
+		return false, errors.New("migration mapping repository is not configured")
+	}
+	m.CampaignID = 0
+	return l.repo.CreatePending(m)
+}
+
+func (l legacyMappingStore) Save(m *model.MigrationMapping) error {
+	if l.repo == nil {
+		return errors.New("migration mapping repository is not configured")
+	}
+	m.CampaignID = 0
+	return l.repo.Save(m)
+}
+
+func (l legacyMappingStore) MarkFailed(sourcePlatform, sourceRepo, objectType, sourceNumber string, cause error) error {
+	if l.repo == nil {
+		return errors.New("migration mapping repository is not configured")
+	}
+	return l.repo.MarkFailed(0, sourcePlatform, sourceRepo, objectType, sourceNumber, cause)
 }
 
 // issueFingerprint 源 Issue 内容指纹(title/body/state/labels 的规范化摘要)。

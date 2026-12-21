@@ -10,6 +10,7 @@ import (
 	"github.com/oekit/concurrency/async"
 
 	"github.com/yi-nology/git-ferry-core/model"
+	"github.com/yi-nology/git-ferry-core/repository"
 )
 
 const (
@@ -95,20 +96,23 @@ func (s *Service) processMigrationJobsOnce(ctx context.Context) (int, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	now := time.Now()
-	jobs, err := s.migrationJobs.ClaimDue(ctx, s.instanceID, now, migrationJobLease, migrationJobBatch)
-	if err != nil {
-		return 0, errors.Wrap(err, "claim migration event jobs")
-	}
 	processed := 0
-	for i, job := range jobs {
+	// 逐条认领-处理:每条作业认领时获得完整租约,避免批量认领后排队等待
+	// （尤其排在 sweep 30m 长作业之后）导致租约过期被其它副本接管。
+	for processed < migrationJobBatch {
+		if ctx.Err() != nil {
+			break
+		}
+		jobs, err := s.migrationJobs.ClaimDue(ctx, s.instanceID, time.Now(), migrationJobLease, 1)
+		if err != nil {
+			return processed, errors.Wrap(err, "claim migration event jobs")
+		}
+		if len(jobs) == 0 {
+			break
+		}
+		job := jobs[0]
 		if job == nil {
 			continue
-		}
-		if ctx.Err() != nil {
-			// 停机/取消:尚未开始的已认领作业归还且不消耗 attempt。
-			s.releaseMigrationClaims(ctx, jobs[i:])
-			break
 		}
 		processed++
 		jobCtx, cancel := context.WithTimeout(ctx, migrationJobTimeoutFor(job.Kind))
@@ -118,27 +122,25 @@ func (s *Service) processMigrationJobsOnce(ctx context.Context) (int, error) {
 		// 状态回写必须脱离父 ctx 取消(Stop 期间也能完成 complete/release/requeue)。
 		writeCtx, writeCancel := async.DetachedWithTimeout(ctx, migrationJobWriteTimeout)
 		if ctx.Err() != nil {
-			// 停机打断当前作业:已成功则 Complete;未成功则归还认领不扣 attempt,
-			// 本轮剩余已认领作业一并归还,不再继续消耗尝试次数。
+			// 停机打断当前作业:已成功则 Complete;未成功则归还认领不扣 attempt。
 			if jerr == nil {
-				if cerr := s.migrationJobs.Complete(writeCtx, job.ID); cerr != nil {
+				if cerr := s.migrationJobs.Complete(writeCtx, job.ID, job.Owner, job.Attempt); cerr != nil {
 					logx.Error("migration metadata job complete failed", "job_id", job.ID, "error", cerr)
 				}
-			} else if rerr := s.migrationJobs.ReleaseClaim(writeCtx, job.ID); rerr != nil {
+			} else if rerr := s.migrationJobs.ReleaseClaim(writeCtx, job.ID, job.Owner, job.Attempt); rerr != nil {
 				logx.Error("migration metadata job release failed", "job_id", job.ID, "error", rerr)
 			}
 			writeCancel()
-			s.releaseMigrationClaims(ctx, jobs[i+1:])
 			break
 		}
 		if jerr != nil {
 			logx.Warn("migration metadata job failed",
 				"job_id", job.ID, "kind", job.Kind, "object_type", job.ObjectType,
 				"attempt", job.Attempt, "error", jerr)
-			if rerr := s.migrationJobs.RequeueOrExhaust(writeCtx, job.ID, jerr, time.Now()); rerr != nil {
+			if rerr := s.migrationJobs.RequeueOrExhaust(writeCtx, job.ID, job.Owner, job.Attempt, jerr, time.Now()); rerr != nil {
 				logx.Error("migration metadata job requeue failed", "job_id", job.ID, "error", rerr)
 			}
-		} else if cerr := s.migrationJobs.Complete(writeCtx, job.ID); cerr != nil {
+		} else if cerr := s.migrationJobs.Complete(writeCtx, job.ID, job.Owner, job.Attempt); cerr != nil {
 			logx.Error("migration metadata job complete failed", "job_id", job.ID, "error", cerr)
 		}
 		writeCancel()
@@ -146,25 +148,9 @@ func (s *Service) processMigrationJobsOnce(ctx context.Context) (int, error) {
 	return processed, nil
 }
 
-// releaseMigrationClaims 归还一批已认领未处理的作业(停机/取消),不消耗重试预算。
-func (s *Service) releaseMigrationClaims(ctx context.Context, jobs []*model.MigrationEventJob) {
-	if s == nil || s.migrationJobs == nil || len(jobs) == 0 {
-		return
-	}
-	writeCtx, cancel := async.DetachedWithTimeout(ctx, migrationJobWriteTimeout)
-	defer cancel()
-	for _, job := range jobs {
-		if job == nil {
-			continue
-		}
-		if err := s.migrationJobs.ReleaseClaim(writeCtx, job.ID); err != nil {
-			logx.Error("migration metadata job release failed", "job_id", job.ID, "error", err)
-		}
-	}
-}
-
 // applyMigrationEventJob 按作业类型分发:event 走权威回查收敛/删除传播,
-// sweep 走全量回扫。
+// sweep 走全量回扫。事件作业按活动加锁(与 sweep/cutover 串行),避免多副本
+// 并发对同一仓库创建重复目标对象或与最终门禁交错。
 func (s *Service) applyMigrationEventJob(ctx context.Context, job *model.MigrationEventJob) error {
 	if job == nil {
 		return nil
@@ -173,6 +159,21 @@ func (s *Service) applyMigrationEventJob(ctx context.Context, job *model.Migrati
 	case model.MigrationEventKindSweep:
 		return s.applySweepJob(ctx, job)
 	case model.MigrationEventKindEvent, "":
+		if s.migrationRepos == nil || s.migrationCampaigns == nil {
+			return s.processMigrationEventJob(ctx, job)
+		}
+		mr, err := s.migrationRepos.Get(ctx, job.RepoID)
+		if err != nil {
+			if errors.Is(err, repository.ErrNotFound) {
+				return nil
+			}
+			return errors.Wrap(err, "load migration repo for event job")
+		}
+		release, lerr := s.lockMigrationCampaign(ctx, mr.CampaignID)
+		if lerr != nil {
+			return lerr
+		}
+		defer release()
 		return s.processMigrationEventJob(ctx, job)
 	default:
 		return errors.Newf("unsupported migration event job kind %q", job.Kind)

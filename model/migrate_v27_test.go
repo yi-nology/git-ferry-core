@@ -9,6 +9,17 @@ import (
 	"gorm.io/gorm"
 )
 
+func findV28Migration(t *testing.T) *Migration {
+	t.Helper()
+	for i := range migrations {
+		if migrations[i].Version == 28 {
+			return &migrations[i]
+		}
+	}
+	t.Fatal("v28 migration must exist")
+	return nil
+}
+
 func findV27Migration(t *testing.T) *Migration {
 	t.Helper()
 	for i := range migrations {

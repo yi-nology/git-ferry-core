@@ -284,10 +284,16 @@ func (r *MigrationEventJobRepository) ClaimDue(ctx context.Context, owner string
 	return claimed, nil
 }
 
+// migrationJobClaimFence 条件更新必须匹配当前认领者与 attempt(每次 ClaimDue
+// attempt+1):租约过期被其它 worker 接管后,旧 worker 的 Complete/Requeue/Release
+// 因 fence 不匹配成为 no-op,不能覆盖新认领者状态。
+const migrationJobClaimFence = "id = ? AND status = ? AND owner = ? AND attempt = ?"
+
 // Complete 完成作业:置 succeeded,清 lease_until 与 last_error。
-func (r *MigrationEventJobRepository) Complete(ctx context.Context, jobID uint) error {
+// fence 不匹配(认领已被接管)时 no-op。
+func (r *MigrationEventJobRepository) Complete(ctx context.Context, jobID uint, owner string, attempt int) error {
 	return r.db.WithContext(contextx.OrBackground(ctx)).Model(&model.MigrationEventJob{}).
-		Where("id = ?", jobID).
+		Where(migrationJobClaimFence, jobID, model.MigrationEventStatusRunning, owner, attempt).
 		Updates(map[string]any{
 			"status":      model.MigrationEventStatusSucceeded,
 			"lease_until": nil,
@@ -297,9 +303,10 @@ func (r *MigrationEventJobRepository) Complete(ctx context.Context, jobID uint) 
 
 // ReleaseClaim 归还已认领但未处理完的作业(进程停机/取消):回到 pending、
 // 清 owner/lease/next_attempt_at,并回退本次 claim 的 attempt(不消耗重试预算)。
-func (r *MigrationEventJobRepository) ReleaseClaim(ctx context.Context, jobID uint) error {
+// fence 不匹配时 no-op。
+func (r *MigrationEventJobRepository) ReleaseClaim(ctx context.Context, jobID uint, owner string, attempt int) error {
 	return r.db.WithContext(contextx.OrBackground(ctx)).Model(&model.MigrationEventJob{}).
-		Where("id = ? AND status = ?", jobID, model.MigrationEventStatusRunning).
+		Where(migrationJobClaimFence, jobID, model.MigrationEventStatusRunning, owner, attempt).
 		Updates(map[string]any{
 			"status":          model.MigrationEventStatusPending,
 			"owner":           "",
@@ -311,19 +318,16 @@ func (r *MigrationEventJobRepository) ReleaseClaim(ctx context.Context, jobID ui
 
 // RequeueOrExhaust 失败后重排:attempt >= MaxAttempts 进入 exhausted 终态;
 // 否则回到 pending,next_attempt_at = now + 30s*2^(attempt-1)(封顶 10m),
-// 记录 last_error 并清空 owner/lease_until。
-func (r *MigrationEventJobRepository) RequeueOrExhaust(ctx context.Context, jobID uint, cause error, now time.Time) error {
+// 记录 last_error 并清空 owner/lease_until。fence 不匹配时 no-op。
+func (r *MigrationEventJobRepository) RequeueOrExhaust(ctx context.Context, jobID uint, owner string, attempt int, cause error, now time.Time) error {
 	db := r.db.WithContext(contextx.OrBackground(ctx))
-	var job model.MigrationEventJob
-	if err := db.Select("id", "attempt").First(&job, jobID).Error; err != nil {
-		return err
-	}
 	msg := ""
 	if cause != nil {
 		msg = cause.Error()
 	}
-	if job.Attempt >= model.MigrationEventMaxAttempts {
-		return db.Model(&model.MigrationEventJob{}).Where("id = ?", jobID).
+	if attempt >= model.MigrationEventMaxAttempts {
+		return db.Model(&model.MigrationEventJob{}).
+			Where(migrationJobClaimFence, jobID, model.MigrationEventStatusRunning, owner, attempt).
 			Updates(map[string]any{
 				"status":      model.MigrationEventStatusExhausted,
 				"last_error":  msg,
@@ -331,10 +335,11 @@ func (r *MigrationEventJobRepository) RequeueOrExhaust(ctx context.Context, jobI
 				"lease_until": nil,
 			}).Error
 	}
-	return db.Model(&model.MigrationEventJob{}).Where("id = ?", jobID).
+	return db.Model(&model.MigrationEventJob{}).
+		Where(migrationJobClaimFence, jobID, model.MigrationEventStatusRunning, owner, attempt).
 		Updates(map[string]any{
 			"status":          model.MigrationEventStatusPending,
-			"next_attempt_at": now.Add(migrationEventRetryBackoff(job.Attempt)),
+			"next_attempt_at": now.Add(migrationEventRetryBackoff(attempt)),
 			"last_error":      msg,
 			"owner":           "",
 			"lease_until":     nil,

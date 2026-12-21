@@ -38,8 +38,9 @@ const (
 // 内容/状态互相覆盖;标题可被修改、目标侧可能手工建过同标题 Issue,
 // 也无法据此断点续迁。
 //
-// 身份键 = (source_platform, source_repo, object_type, source_number),
-// 唯一索引保证同一源对象只有一条映射;目标侧编号回填后即可:
+// 身份键 = (campaign_id, source_platform, source_repo, object_type, source_number),
+// 唯一索引保证同一活动内同一源对象只有一条映射(不同活动/目标仓可重新迁移,
+// 不复用/覆盖旧活动映射);目标侧编号回填后即可:
 //   - 重复执行按映射增量收敛(不再猜标题);
 //   - 中断后断点续迁(pending 映射显式列出,绝不静默再建一份);
 //   - 后续增量迁移可按 source_updated_at / 指纹定位。
@@ -47,13 +48,14 @@ const (
 // 标题只是展示字段,绝不参与身份判定。
 type MigrationMapping struct {
 	ID uint `json:"id" gorm:"primaryKey"`
-	// CampaignID 所属搬迁活动(M2 回扫/门禁按活动取映射;旧一次性迁移行为 0)。
-	CampaignID uint `json:"campaignId" gorm:"not null;default:0"`
-	// 源对象身份(唯一键四元组)。
-	SourcePlatform string `json:"sourcePlatform" gorm:"size:32;not null;uniqueIndex:uk_migration_mappings_source,priority:1"`
-	SourceRepo     string `json:"sourceRepo" gorm:"size:255;not null;uniqueIndex:uk_migration_mappings_source,priority:2"`
-	ObjectType     string `json:"objectType" gorm:"size:32;not null;uniqueIndex:uk_migration_mappings_source,priority:3"`
-	SourceNumber   string `json:"sourceNumber" gorm:"size:255;not null;uniqueIndex:uk_migration_mappings_source,priority:4"`
+	// CampaignID 所属搬迁活动(M2 回扫/门禁按活动取映射;旧一次性迁移行为 0),
+	// 同时是映射身份键的一部分(v28: 重迁移与跨源实例隔离)。
+	CampaignID uint `json:"campaignId" gorm:"not null;default:0;uniqueIndex:uk_migration_mappings_source,priority:1"`
+	// 源对象身份(活动内唯一键五元组)。
+	SourcePlatform string `json:"sourcePlatform" gorm:"size:32;not null;uniqueIndex:uk_migration_mappings_source,priority:2"`
+	SourceRepo     string `json:"sourceRepo" gorm:"size:255;not null;uniqueIndex:uk_migration_mappings_source,priority:3"`
+	ObjectType     string `json:"objectType" gorm:"size:32;not null;uniqueIndex:uk_migration_mappings_source,priority:4"`
+	SourceNumber   string `json:"sourceNumber" gorm:"size:255;not null;uniqueIndex:uk_migration_mappings_source,priority:5"`
 	// 目标对象坐标(创建成功后回填)。
 	TargetPlatform string `json:"targetPlatform" gorm:"size:32"`
 	TargetRepo     string `json:"targetRepo" gorm:"size:255"`

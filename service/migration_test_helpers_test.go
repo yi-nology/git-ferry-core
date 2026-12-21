@@ -21,6 +21,7 @@ type fakeMigrationPlatform struct {
 	createdByPath    map[string]*sdkmodel.PlatformRepo
 	webhookID        int64
 	webhooks         []string
+	webhookURLs      []string
 	webhookSecrets   []string
 	deletedWebhooks  []int64
 	archived         []string
@@ -69,8 +70,9 @@ func (f *fakeMigrationPlatform) ListBranches(_ context.Context, _ *model.Platfor
 	return f.branchesByPath[owner+"/"+repo], nil
 }
 
-func (f *fakeMigrationPlatform) CreateWebhook(_ context.Context, _ *model.Platform, _, _, _, secret string, _ []string) (*sdkmodel.PlatformWebhook, error) {
+func (f *fakeMigrationPlatform) CreateWebhook(_ context.Context, _ *model.Platform, _, _, callbackURL, secret string, _ []string) (*sdkmodel.PlatformWebhook, error) {
 	f.webhooks = append(f.webhooks, "created")
+	f.webhookURLs = append(f.webhookURLs, callbackURL)
 	f.webhookSecrets = append(f.webhookSecrets, secret)
 	return &sdkmodel.PlatformWebhook{ID: f.webhookID}, nil
 }

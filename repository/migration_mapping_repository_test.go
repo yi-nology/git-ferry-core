@@ -46,7 +46,7 @@ func TestMigrationMapping_IdentityIsSourceNumberNotTitle(t *testing.T) {
 	assert.False(t, created, "同一源编号重复占位必须被唯一键挡住")
 
 	// 回填目标编号与状态。
-	m, err := d.Find("github", "acme/src", model.MigrationObjectIssue, "1")
+	m, err := d.Find(0, "github", "acme/src", model.MigrationObjectIssue, "1")
 	require.NoError(t, err)
 	require.NotNil(t, m)
 	m.TargetPlatform = "gitlab"
@@ -55,38 +55,50 @@ func TestMigrationMapping_IdentityIsSourceNumberNotTitle(t *testing.T) {
 	m.Status = model.MigrationMappingMigrated
 	require.NoError(t, d.Save(m))
 
-	got, err := d.Find("github", "acme/src", model.MigrationObjectIssue, "1")
+	got, err := d.Find(0, "github", "acme/src", model.MigrationObjectIssue, "1")
 	require.NoError(t, err)
 	require.NotNil(t, got)
 	assert.Equal(t, "42", got.TargetNumber)
 	assert.Equal(t, model.MigrationMappingMigrated, got.Status)
 
 	// #2 仍是 pending 且无目标编号 ⇒ 未闭环可被报告。
-	unclosed, err := d.ListUnclosed("github", "acme/src", model.MigrationObjectIssue)
+	unclosed, err := d.ListUnclosed(0, "github", "acme/src", model.MigrationObjectIssue)
 	require.NoError(t, err)
 	require.Len(t, unclosed, 1)
 	assert.Equal(t, "2", unclosed[0].SourceNumber)
 }
 
-// TestMigrationMapping_CampaignIDPersists 活动归属必须随映射落库(M2 回扫按活动取映射)。
-func TestMigrationMapping_CampaignIDPersists(t *testing.T) {
+// TestMigrationMapping_CampaignIDScopesIdentity 活动归属是映射身份键的一部分:
+// 同一源对象可在不同活动下各有一条映射(重迁移/跨源实例互不复用/覆盖)。
+func TestMigrationMapping_CampaignIDScopesIdentity(t *testing.T) {
 	d := setupMigrationMappingDB(t)
-	// 先以 CampaignID=0 占位落库,再在 Save 时改为 9——确保断言的是 Save 的
-	// upsert 写入 campaign_id,而不是 CreatePending 已经写入的值。
-	m := &model.MigrationMapping{
-		SourcePlatform: "gitlab", SourceRepo: "src/app",
-		ObjectType: model.MigrationObjectIssue, SourceNumber: "1", Status: model.MigrationMappingPending,
+	mk := func(campaignID uint) *model.MigrationMapping {
+		return &model.MigrationMapping{
+			CampaignID: campaignID, SourcePlatform: "gitlab", SourceRepo: "src/app",
+			ObjectType: model.MigrationObjectIssue, SourceNumber: "1", Status: model.MigrationMappingPending,
+		}
 	}
-	_, err := d.CreatePending(m)
+	created, err := d.CreatePending(mk(0))
 	require.NoError(t, err)
-	m.CampaignID = 9
-	m.TargetNumber = "1"
-	m.Status = model.MigrationMappingMigrated
-	require.NoError(t, d.Save(m))
+	require.True(t, created)
+	created, err = d.CreatePending(mk(9))
+	require.NoError(t, err)
+	require.True(t, created, "同一源对象在不同活动下应各自建映射")
 
-	got, err := d.Find("gitlab", "src/app", model.MigrationObjectIssue, "1")
+	m9, err := d.Find(9, "gitlab", "src/app", model.MigrationObjectIssue, "1")
+	require.NoError(t, err)
+	m9.TargetNumber = "1"
+	m9.Status = model.MigrationMappingMigrated
+	require.NoError(t, d.Save(m9))
+	got, err := d.Find(9, "gitlab", "src/app", model.MigrationObjectIssue, "1")
 	require.NoError(t, err)
 	require.EqualValues(t, 9, got.CampaignID)
+	require.Equal(t, "1", got.TargetNumber)
+	// 活动 0 的旧映射不被覆盖。
+	got0, err := d.Find(0, "gitlab", "src/app", model.MigrationObjectIssue, "1")
+	require.NoError(t, err)
+	require.Equal(t, "", got0.TargetNumber)
+	require.Equal(t, model.MigrationMappingPending, got0.Status)
 
 	rows, err := d.ListByCampaign(context.Background(), 9)
 	require.NoError(t, err)

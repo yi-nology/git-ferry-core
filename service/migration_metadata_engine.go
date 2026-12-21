@@ -139,7 +139,7 @@ func (e *metaSync) findMapping(ctx context.Context, objectType, key string) (*mo
 	if e.svc == nil || e.svc.migrationMappings == nil {
 		return nil, errors.New("migration mapping repository is not configured")
 	}
-	m, err := e.svc.migrationMappings.Find(e.srcPlatformType(), e.srcRepoKey(), objectType, key)
+	m, err := e.svc.migrationMappings.Find(e.campaignID(), e.srcPlatformType(), e.srcRepoKey(), objectType, key)
 	if err != nil {
 		if errors.Is(err, repository.ErrNotFound) {
 			return nil, nil
@@ -147,6 +147,34 @@ func (e *metaSync) findMapping(ctx context.Context, objectType, key string) (*mo
 		return nil, err
 	}
 	return m, nil
+}
+
+// claimedTargetSet 返回同活动同目标仓/对象类型下已被其它映射占用的目标编号集合。
+// 模糊失败收养必须先排除这些目标,避免把两个源对象(例如同正文的两条评论)
+// 合并到同一个已映射目标对象而静默丢失一个源对象。
+func (e *metaSync) claimedTargetSet(ctx context.Context, objectType string, excludeID uint) (map[string]bool, error) {
+	set := map[string]bool{}
+	if e.svc == nil || e.svc.migrationMappings == nil {
+		return set, nil
+	}
+	rows, err := e.svc.migrationMappings.ListByCampaign(ctx, e.campaignID())
+	if err != nil {
+		return nil, errors.Wrap(err, "list migration mappings")
+	}
+	tgtRepo := e.tgtRepoKey()
+	for i := range rows {
+		row := &rows[i]
+		if row.ObjectType != objectType || row.ID == excludeID {
+			continue
+		}
+		if row.TargetRepo != "" && row.TargetRepo != tgtRepo {
+			continue
+		}
+		if n := strings.TrimSpace(row.TargetNumber); n != "" {
+			set[n] = true
+		}
+	}
+	return set, nil
 }
 
 // beginMapping 登记 pending 映射;已存在则返回现有映射(旧 failed 重置为 pending 可重试)。
@@ -256,7 +284,7 @@ func (e *metaSync) markMappingFailed(ctx context.Context, m *model.MigrationMapp
 	} else {
 		m.LastError = ""
 	}
-	merr := e.svc.migrationMappings.MarkFailed(e.srcPlatformType(), e.srcRepoKey(), m.ObjectType, m.SourceNumber, cause)
+	merr := e.svc.migrationMappings.MarkFailed(e.campaignID(), e.srcPlatformType(), e.srcRepoKey(), m.ObjectType, m.SourceNumber, cause)
 	if merr != nil || m.TargetNumber != "" {
 		// MarkFailed 只写 status/last_error;已回填目标编号(采纳/创建后收敛失败)或
 		// MarkFailed 自身失败时走整行 upsert 兜底,确保 target_number 不丢,重试不重复创建。
@@ -854,7 +882,11 @@ func (e *metaSync) ensureIssue(ctx context.Context, src *sdkmodel.Issue) (string
 		return "", err
 	}
 	if adoptable && m.TargetNumber == "" {
-		tgt, ferr := e.findTargetIssueCandidate(ctx, desired)
+		claimed, cerr := e.claimedTargetSet(ctx, model.MigrationObjectIssue, m.ID)
+		if cerr != nil {
+			return "", cerr
+		}
+		tgt, ferr := e.findTargetIssueCandidate(ctx, desired, claimed)
 		if ferr != nil {
 			return "", ferr
 		}
@@ -919,7 +951,7 @@ func (e *metaSync) ensureIssue(ctx context.Context, src *sdkmodel.Issue) (string
 	return created.Number, nil
 }
 
-func (e *metaSync) findTargetIssueCandidate(ctx context.Context, desired *sdkmodel.Issue) (*sdkmodel.Issue, error) {
+func (e *metaSync) findTargetIssueCandidate(ctx context.Context, desired *sdkmodel.Issue, claimed map[string]bool) (*sdkmodel.Issue, error) {
 	owner, repo := e.tgtOwnerRepo()
 	list, err := e.meta.ListIssues(ctx, e.tgtPlat, owner, repo)
 	if err != nil {
@@ -929,6 +961,9 @@ func (e *metaSync) findTargetIssueCandidate(ctx context.Context, desired *sdkmod
 	count := 0
 	for _, is := range list {
 		if is == nil || is.IsPullRequest {
+			continue
+		}
+		if claimed[strings.TrimSpace(is.Number)] {
 			continue
 		}
 		if is.Title == desired.Title && is.Body == desired.Body {
@@ -1079,7 +1114,18 @@ func (e *metaSync) ensureIssueComment(ctx context.Context, targetIssueNumber str
 		if lerr != nil {
 			return errors.Wrap(lerr, "list target issue comments")
 		}
-		if match := findTargetCommentCandidate(comments, c); match != nil && match.ID != 0 {
+		claimed, cerr := e.claimedTargetSet(ctx, model.MigrationObjectIssueComment, m.ID)
+		if cerr != nil {
+			return cerr
+		}
+		candidates := make([]*sdkmodel.IssueComment, 0, len(comments))
+		for _, tc := range comments {
+			if tc == nil || tc.ID == 0 || claimed[strconv.FormatInt(tc.ID, 10)] {
+				continue
+			}
+			candidates = append(candidates, tc)
+		}
+		if match := findTargetCommentCandidate(candidates, c); match != nil && match.ID != 0 {
 			m.TargetNumber = strconv.FormatInt(match.ID, 10)
 			m.SourceUpdatedAt = c.UpdatedAt
 			return e.saveConverged(ctx, m, migration.IssueCommentFingerprint(c))
@@ -1395,8 +1441,22 @@ func (e *metaSync) ensureCR(ctx context.Context, src *sdkmodel.ChangeRequest) (s
 	if err != nil {
 		return "", err
 	}
+	// 合并/关闭的 MR 可能已删除 source branch(GitLab CreateMergeRequest 需要该分支存在)。
+	// 不为此类 MR 让整个 prepare 永久失败:记录 iid_mismatch 降级并留下 failed 映射,
+	// prepare 可继续进入 dual_write,由 Parity 的 mapping/iid 门禁显式阻塞 cutover。
+	if missing, berr := e.crSourceBranchMissing(ctx, src); berr != nil {
+		return "", berr
+	} else if missing {
+		e.noteDegraded("change request !%s iid_mismatch: source branch %s is missing", key, src.SourceBranch)
+		e.markMappingFailed(ctx, m, errors.Newf("iid_mismatch: source branch %s missing", src.SourceBranch))
+		return "", nil
+	}
 	if adoptable && m.TargetNumber == "" {
-		tgt, ferr := e.findTargetCRCandidate(ctx, src)
+		claimed, cerr := e.claimedTargetSet(ctx, model.MigrationObjectPR, m.ID)
+		if cerr != nil {
+			return "", cerr
+		}
+		tgt, ferr := e.findTargetCRCandidate(ctx, src, claimed)
 		if ferr != nil {
 			return "", ferr
 		}
@@ -1468,8 +1528,38 @@ func (e *metaSync) ensureCR(ctx context.Context, src *sdkmodel.ChangeRequest) (s
 	return created.Number, nil
 }
 
-// findTargetCRCandidate 在目标 CR 中查找收养候选:源/目标分支与标题同时唯一匹配。
-func (e *metaSync) findTargetCRCandidate(ctx context.Context, src *sdkmodel.ChangeRequest) (*sdkmodel.ChangeRequest, error) {
+// crSourceBranchMissing 判断已合并/关闭的源 MR 的 source branch 是否已不存在
+// (源仓为空/无分支信息时保守返回 false,避免把无法判定误判为缺失)。
+func (e *metaSync) crSourceBranchMissing(ctx context.Context, src *sdkmodel.ChangeRequest) (bool, error) {
+	if e.svc == nil || e.svc.migPlatform == nil || e.srcPlat == nil || src == nil {
+		return false, nil
+	}
+	if src.State != sdkmodel.CRStateMerged && src.State != sdkmodel.CRStateClosed {
+		return false, nil
+	}
+	branch := strings.TrimSpace(src.SourceBranch)
+	if branch == "" {
+		return false, nil
+	}
+	owner, repo := e.srcOwnerRepo()
+	branches, err := e.svc.migPlatform.ListBranches(ctx, e.srcPlat, owner, repo)
+	if err != nil {
+		return false, errors.Wrap(err, "list source branches for CR")
+	}
+	if len(branches) == 0 {
+		return false, nil
+	}
+	for _, b := range branches {
+		if b != nil && strings.TrimSpace(b.Name) == branch {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// findTargetCRCandidate 在目标 CR 中查找收养候选:源/目标分支与标题同时唯一匹配,
+// 且目标编号未被其它映射占用。
+func (e *metaSync) findTargetCRCandidate(ctx context.Context, src *sdkmodel.ChangeRequest, claimed map[string]bool) (*sdkmodel.ChangeRequest, error) {
 	owner, repo := e.tgtOwnerRepo()
 	list, err := e.meta.ListCRs(ctx, e.tgtPlat, owner, repo)
 	if err != nil {
@@ -1479,6 +1569,9 @@ func (e *metaSync) findTargetCRCandidate(ctx context.Context, src *sdkmodel.Chan
 	count := 0
 	for _, cr := range list {
 		if cr == nil || strings.TrimSpace(cr.Number) == "" {
+			continue
+		}
+		if claimed[strings.TrimSpace(cr.Number)] {
 			continue
 		}
 		if cr.SourceBranch == src.SourceBranch && cr.TargetBranch == src.TargetBranch && cr.Title == src.Title {
@@ -2125,7 +2218,7 @@ func (e *metaSync) dropSkippedMemberMapping(ctx context.Context, srcUser string)
 	if existing == nil || (existing.Status != model.MigrationMappingPending && existing.Status != model.MigrationMappingFailed) {
 		return nil
 	}
-	if derr := e.svc.migrationMappings.DeleteBySource(e.srcPlatformType(), e.srcRepoKey(), model.MigrationObjectMember, srcUser); derr != nil {
+	if derr := e.svc.migrationMappings.DeleteBySource(e.campaignID(), e.srcPlatformType(), e.srcRepoKey(), model.MigrationObjectMember, srcUser); derr != nil {
 		return errors.Wrapf(derr, "drop skipped member mapping %s", srcUser)
 	}
 	return nil
