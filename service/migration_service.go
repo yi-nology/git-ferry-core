@@ -150,6 +150,9 @@ func (s *Service) CreateMigrationCampaign(ctx context.Context, req *model.Create
 	if normalizeMigrationInstanceURL(src.InstanceURL) == normalizeMigrationInstanceURL(tgt.InstanceURL) {
 		return nil, migrationInvalid("source and target are the same GitLab instance; same-instance transfer is out of M1 scope")
 	}
+	if err := model.ValidateMigrationMetadataTypes(req.MetadataTypes); err != nil {
+		return nil, migrationInvalid("%s", err.Error())
+	}
 	policy := model.DefaultMigrationPolicy()
 	policy.MetadataTypes = append([]string(nil), req.MetadataTypes...)
 	policy.CallbackURL = req.CallbackURL

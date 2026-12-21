@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -37,8 +38,8 @@ func (s *Service) PrepareMigration(ctx context.Context, campaignID uint) (*migra
 	if err != nil {
 		return nil, err
 	}
-	if len(policy.MetadataTypes) != 0 {
-		return nil, ErrMigrationMetadataUnsupported
+	if err := model.ValidateMigrationMetadataTypes(policy.MetadataTypes); err != nil {
+		return nil, migrationInvalid("%s", err.Error())
 	}
 	if strings.TrimSpace(policy.CallbackURL) == "" {
 		return nil, migrationInvalid("policy.callback_url is required for source webhook")
@@ -190,7 +191,9 @@ func (s *Service) prepareRepoSteps(ctx context.Context, c *model.MigrationCampai
 	}
 
 	// 3) 托管 Git 同步任务(幂等:按确定性 key 复用/创建)。
+	// wiki_page 元数据通过托管任务的 SyncWiki 开关承载(不调用平台 Wiki API)。
 	taskKey := fmt.Sprintf("mig-%d-%d", c.ID, mr.ID)
+	syncWiki := model.HasMigrationMetadataType(policy.MetadataTypes, model.MigrationMetadataWikiPage)
 	task, err := s.GetTask(ctx, taskKey)
 	if err != nil {
 		if !errors.Is(err, ErrTaskNotFound) {
@@ -203,10 +206,20 @@ func (s *Service) prepareRepoSteps(ctx context.Context, c *model.MigrationCampai
 			TargetRepoKey: tgtRepo.Key, TargetBranch: "*",
 			SyncMode: "all", Cron: "*/10 * * * *",
 			GitTags: true, GitForce: true, Submodules: true, GitPushPrune: true,
-			ForcePushPolicy: policy.ForcePushPolicy,
+			SyncWiki: syncWiki, ForcePushPolicy: policy.ForcePushPolicy,
 		})
 		if err != nil {
 			return errors.Wrap(err, "create migration sync task")
+		}
+	} else if syncWiki && !task.SyncWiki {
+		updated, uerr := s.UpdateTask(ctx, &model.UpdateTaskRequest{Key: taskKey, SyncWiki: ptrx.Of(true)})
+		if uerr != nil {
+			return errors.Wrap(uerr, "enable wiki sync on migration sync task")
+		}
+		if updated != nil {
+			task = updated
+		} else {
+			task.SyncWiki = true
 		}
 	}
 	mr.SyncTaskKey = task.Key
@@ -298,6 +311,29 @@ func (s *Service) prepareRepoSteps(ctx context.Context, c *model.MigrationCampai
 		if uerr := s.migPlatform.UpdateDefaultBranch(ctx, tgtPlat, tgtRepo.PlatformOwner, tgtRepo.PlatformRepo, srcBranch); uerr != nil {
 			return errors.Wrap(uerr, "align target default branch")
 		}
+	}
+
+	// 5.6) 元数据种子:仅当策略请求元数据类型时执行;失败保持 prepare 可重试
+	// (种子幂等,重试不重复创建目标对象)。
+	if len(policy.MetadataTypes) > 0 {
+		metaRun, rerr := s.startMigrationRun(ctx, c.ID, mr.ID, model.MigrationRunKindSeedMeta, "prepare", "")
+		if rerr != nil {
+			return rerr
+		}
+		e, serr := s.runSeedRepoMetadata(ctx, c, policy, mr, srcPlat, tgtPlat, srcRepo, tgtRepo)
+		if serr != nil {
+			s.finishMigrationRun(ctx, metaRun, model.MigrationRunStatusFailed, "", serr)
+			return errors.Wrap(serr, "seed metadata")
+		}
+		summary := "seeded"
+		if e != nil && len(e.degraded) > 0 {
+			if raw, jerr := json.Marshal(e.degraded); jerr == nil {
+				summary = string(raw)
+			} else {
+				summary = strings.Join(e.degraded, "; ")
+			}
+		}
+		s.finishMigrationRun(ctx, metaRun, model.MigrationRunStatusSuccess, summary, nil)
 	}
 
 	// 6) 持久化仓库对状态并进入 dual_write。

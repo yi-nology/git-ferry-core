@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"sort"
 	"strconv"
@@ -1244,48 +1246,836 @@ func metaIIDLess(a, b string) bool {
 	return a < b
 }
 
-func (e *metaSync) seedIssuesAndComments(ctx context.Context, includeComments bool) error {
+// seedWorkItem 交错种子时的单个工作项(issue 或 change request)。
+type seedWorkItem struct {
+	number string
+	issue  *sdkmodel.Issue
+	cr     *sdkmodel.ChangeRequest
+}
+
+// seedIssuesAndCRs 按源编号(IID)升序交错创建/收敛 issue 与 change request,
+// 尽量保持目标侧编号顺序;仅请求单一类型时只排对应列表。
+func (e *metaSync) seedIssuesAndCRs(ctx context.Context, needIssues, needPRs, needIssueComments, needCRComments bool) error {
+	if err := e.requireMeta(); err != nil {
+		return err
+	}
+	if !needIssues && !needPRs {
+		return nil
+	}
+	owner, repo := e.srcOwnerRepo()
+	items := make([]seedWorkItem, 0)
+	if needIssues {
+		issues, err := e.meta.ListIssues(ctx, e.srcPlat, owner, repo)
+		if err != nil {
+			return errors.Wrap(err, "list source issues")
+		}
+		for _, is := range issues {
+			if is == nil || is.IsPullRequest || strings.TrimSpace(is.Number) == "" {
+				continue
+			}
+			items = append(items, seedWorkItem{number: is.Number, issue: is})
+		}
+	}
+	if needPRs {
+		crs, err := e.meta.ListCRs(ctx, e.srcPlat, owner, repo)
+		if err != nil {
+			return errors.Wrap(err, "list source change requests")
+		}
+		for _, cr := range crs {
+			if cr == nil || strings.TrimSpace(cr.Number) == "" {
+				continue
+			}
+			items = append(items, seedWorkItem{number: cr.Number, cr: cr})
+		}
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		a, b := items[i], items[j]
+		if a.number != b.number {
+			if metaIIDLess(a.number, b.number) {
+				return true
+			}
+			if metaIIDLess(b.number, a.number) {
+				return false
+			}
+		}
+		if (a.issue != nil) != (b.issue != nil) {
+			return a.issue != nil
+		}
+		return false
+	})
+	for _, it := range items {
+		if it.issue != nil {
+			targetNumber, err := e.ensureIssue(ctx, it.issue)
+			if err != nil {
+				return err
+			}
+			if !needIssueComments {
+				continue
+			}
+			if err := e.seedIssueCommentsFor(ctx, it.issue.Number, targetNumber); err != nil {
+				return err
+			}
+			continue
+		}
+		targetNumber, err := e.ensureCR(ctx, it.cr)
+		if err != nil {
+			return err
+		}
+		if !needCRComments {
+			continue
+		}
+		if err := e.seedCRComments(ctx, it.cr.Number, targetNumber); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *metaSync) seedIssueCommentsFor(ctx context.Context, srcIssueNumber, targetIssueNumber string) error {
+	owner, repo := e.srcOwnerRepo()
+	comments, err := e.meta.ListIssueComments(ctx, e.srcPlat, owner, repo, srcIssueNumber)
+	if err != nil {
+		return errors.Wrapf(err, "list source comments for issue #%s", srcIssueNumber)
+	}
+	sorted := make([]*sdkmodel.IssueComment, 0, len(comments))
+	for _, c := range comments {
+		if c != nil && !c.System {
+			sorted = append(sorted, c)
+		}
+	}
+	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].ID < sorted[j].ID })
+	for _, c := range sorted {
+		if err := e.ensureIssueComment(ctx, targetIssueNumber, c); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// --- Change request ensure ---
+
+func (e *metaSync) ensureCR(ctx context.Context, src *sdkmodel.ChangeRequest) (string, error) {
+	if err := e.requireMeta(); err != nil {
+		return "", err
+	}
+	if src == nil {
+		return "", errors.New("source change request is nil")
+	}
+	key := strings.TrimSpace(src.Number)
+	if key == "" {
+		return "", errors.New("source change request number is empty")
+	}
+	if src.Draft {
+		e.noteDegraded("change request !%s is draft; mirrored as non-draft", key)
+	}
+	if err := e.ensureIssueLabels(ctx, src.Labels); err != nil {
+		return "", err
+	}
+	existing, err := e.findMapping(ctx, model.MigrationObjectPR, key)
+	if err != nil {
+		return "", err
+	}
+	if existing != nil && existing.TargetNumber != "" {
+		targetNumber, cerr := e.convergeCR(ctx, existing, src)
+		if cerr != nil {
+			e.markMappingFailed(ctx, existing, cerr)
+			return "", cerr
+		}
+		existing.SourceUpdatedAt = src.UpdatedAt
+		if serr := e.saveConverged(ctx, existing, migration.CRFingerprint(src)); serr != nil {
+			return "", serr
+		}
+		return targetNumber, nil
+	}
+	m, err := e.beginMapping(ctx, model.MigrationObjectPR, key)
+	if err != nil {
+		return "", err
+	}
+	if m.TargetNumber != "" {
+		targetNumber, cerr := e.convergeCR(ctx, m, src)
+		if cerr != nil {
+			e.markMappingFailed(ctx, m, cerr)
+			return "", cerr
+		}
+		m.SourceUpdatedAt = src.UpdatedAt
+		if serr := e.saveConverged(ctx, m, migration.CRFingerprint(src)); serr != nil {
+			return "", serr
+		}
+		return targetNumber, nil
+	}
+	owner, repo := e.tgtOwnerRepo()
+	labels := append([]string(nil), src.Labels...)
+	// 不向目标传 Draft=true:部分平台创建面无草稿参数(SDK ErrDraftNotSupported),
+	// 源草稿状态已记录为 degraded 警告,目标按普通 MR 创建。
+	created, cerr := e.meta.CreateCR(ctx, e.tgtPlat, owner, repo, sdkprov.CreateCROptions{
+		Owner: owner, Repo: repo,
+		Title: src.Title, Description: src.Description,
+		SourceBranch: src.SourceBranch, TargetBranch: src.TargetBranch,
+		Labels: labels, Draft: false,
+	})
+	if cerr != nil {
+		e.markMappingFailed(ctx, m, cerr)
+		return "", errors.Wrapf(cerr, "create change request !%s", key)
+	}
+	if created == nil || strings.TrimSpace(created.Number) == "" {
+		err := errors.Newf("created change request !%s has no target number", key)
+		e.markMappingFailed(ctx, m, err)
+		return "", err
+	}
+	m.TargetNumber = created.Number
+	m.SourceUpdatedAt = src.UpdatedAt
+	fp := migration.CRFingerprint(src)
+	// 先落目标编号与收敛指纹:后续状态收敛失败重跑走收敛分支,不重复创建。
+	if serr := e.saveConverged(ctx, m, fp); serr != nil {
+		return "", serr
+	}
+	if serr := e.convergeCRState(ctx, created.Number, created, migration.NormalizeCRStateForTarget(src.State)); serr != nil {
+		e.markMappingFailed(ctx, m, serr)
+		return "", serr
+	}
+	if serr := e.ensureMergedMirrorNote(ctx, created.Number, src); serr != nil {
+		e.markMappingFailed(ctx, m, serr)
+		return "", serr
+	}
+	return created.Number, nil
+}
+
+func (e *metaSync) convergeCR(ctx context.Context, m *model.MigrationMapping, src *sdkmodel.ChangeRequest) (string, error) {
+	targetNumber := m.TargetNumber
+	owner, repo := e.tgtOwnerRepo()
+	cur, err := e.meta.GetCR(ctx, e.tgtPlat, owner, repo, targetNumber)
+	if err != nil {
+		return targetNumber, errors.Wrapf(err, "get target change request %s", targetNumber)
+	}
+	if err := e.convergeCRState(ctx, targetNumber, cur, migration.NormalizeCRStateForTarget(src.State)); err != nil {
+		return targetNumber, err
+	}
+	opts := sdkprov.UpdateCROptions{}
+	changed := false
+	if src.Title != cur.Title {
+		opts.Title = src.Title
+		changed = true
+	}
+	if src.Description != cur.Description {
+		d := src.Description
+		opts.DescriptionPatch = &d
+		changed = true
+	}
+	if changed {
+		if _, uerr := e.meta.UpdateCR(ctx, e.tgtPlat, owner, repo, targetNumber, opts); uerr != nil {
+			return targetNumber, errors.Wrapf(uerr, "update target change request %s", targetNumber)
+		}
+	}
+	if !sameStringSet(src.Labels, cur.Labels) {
+		labels := append([]string(nil), src.Labels...)
+		if lerr := e.meta.UpdateCRLabels(ctx, e.tgtPlat, owner, repo, targetNumber, labels); lerr != nil {
+			return targetNumber, errors.Wrapf(lerr, "update target change request %s labels", targetNumber)
+		}
+	}
+	if serr := e.ensureMergedMirrorNote(ctx, targetNumber, src); serr != nil {
+		return targetNumber, serr
+	}
+	return targetNumber, nil
+}
+
+func (e *metaSync) convergeCRState(ctx context.Context, targetNumber string, cur *sdkmodel.ChangeRequest, want sdkmodel.CRState) error {
+	want = migration.NormalizeCRStateForTarget(want)
+	if want == "" {
+		want = sdkmodel.CRStateOpened
+	}
+	curState := sdkmodel.CRStateOpened
+	if cur != nil {
+		curState = migration.NormalizeCRStateForTarget(cur.State)
+		if curState == "" {
+			curState = sdkmodel.CRStateOpened
+		}
+	}
+	if curState == want {
+		if cur != nil {
+			cur.State = want
+		}
+		return nil
+	}
+	owner, repo := e.tgtOwnerRepo()
+	var (
+		updated *sdkmodel.ChangeRequest
+		err     error
+	)
+	if want == sdkmodel.CRStateClosed {
+		updated, err = e.meta.CloseCR(ctx, e.tgtPlat, owner, repo, targetNumber)
+		if err != nil {
+			return errors.Wrapf(err, "close target change request %s", targetNumber)
+		}
+	} else {
+		updated, err = e.meta.ReopenCR(ctx, e.tgtPlat, owner, repo, targetNumber)
+		if err != nil {
+			return errors.Wrapf(err, "reopen target change request %s", targetNumber)
+		}
+	}
+	if cur != nil {
+		if updated != nil && updated.State != "" {
+			cur.State = updated.State
+		} else {
+			cur.State = want
+		}
+	}
+	return nil
+}
+
+// ensureMergedMirrorNote 为源已合并 MR 在目标 MR 上补一条合并说明(幂等:
+// 目标已有同正文备注时跳过,绝不重复追加)。
+func (e *metaSync) ensureMergedMirrorNote(ctx context.Context, targetNumber string, src *sdkmodel.ChangeRequest) error {
+	if src == nil || src.State != sdkmodel.CRStateMerged {
+		return nil
+	}
+	srcNumber := strings.TrimSpace(src.Number)
+	body := fmt.Sprintf("Mirrored from source merged MR !%s", srcNumber)
+	if sha := strings.TrimSpace(src.HeadSHA); sha != "" {
+		body = fmt.Sprintf("Mirrored from source merged MR !%s (%s)", srcNumber, sha)
+	}
+	owner, repo := e.tgtOwnerRepo()
+	notes, err := e.meta.ListCRNotes(ctx, e.tgtPlat, owner, repo, targetNumber)
+	if err != nil {
+		return errors.Wrap(err, "list target change request notes")
+	}
+	for _, n := range notes {
+		if n != nil && !n.System && n.Body == body {
+			return nil
+		}
+	}
+	if _, cerr := e.meta.CreateCRNote(ctx, e.tgtPlat, owner, repo, targetNumber, body); cerr != nil {
+		return errors.Wrapf(cerr, "create merged mirror note on change request !%s", srcNumber)
+	}
+	return nil
+}
+
+// --- Change request notes ensure ---
+
+func (e *metaSync) seedCRComments(ctx context.Context, srcCRNumber, targetCRNumber string) error {
+	owner, repo := e.srcOwnerRepo()
+	notes, err := e.meta.ListCRNotes(ctx, e.srcPlat, owner, repo, srcCRNumber)
+	if err != nil {
+		return errors.Wrapf(err, "list source notes for change request !%s", srcCRNumber)
+	}
+	sorted := make([]*sdkmodel.IssueComment, 0, len(notes))
+	for _, n := range notes {
+		if n != nil && !n.System {
+			sorted = append(sorted, n)
+		}
+	}
+	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].ID < sorted[j].ID })
+	for _, n := range sorted {
+		if err := e.ensureCRComment(ctx, targetCRNumber, n); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *metaSync) ensureCRComment(ctx context.Context, targetCRNumber string, c *sdkmodel.IssueComment) error {
+	if err := e.requireMeta(); err != nil {
+		return err
+	}
+	if c == nil || c.System {
+		return nil
+	}
+	if c.ID == 0 {
+		return errors.New("source change request note id is empty")
+	}
+	key := strconv.FormatInt(c.ID, 10)
+	existing, err := e.findMapping(ctx, model.MigrationObjectCRComment, key)
+	if err != nil {
+		return err
+	}
+	if existing != nil && existing.TargetNumber != "" {
+		handled, cerr := e.convergeCRComment(ctx, existing, targetCRNumber, c)
+		if cerr != nil {
+			e.markMappingFailed(ctx, existing, cerr)
+			return cerr
+		}
+		if handled {
+			return nil
+		}
+	}
+	m, err := e.beginMapping(ctx, model.MigrationObjectCRComment, key)
+	if err != nil {
+		return err
+	}
+	m.TargetNumber = ""
+	owner, repo := e.tgtOwnerRepo()
+	noteID, cerr := e.meta.CreateCRNote(ctx, e.tgtPlat, owner, repo, targetCRNumber, c.Body)
+	if cerr != nil {
+		e.markMappingFailed(ctx, m, cerr)
+		return errors.Wrapf(cerr, "create change request note %s", key)
+	}
+	noteID = strings.TrimSpace(noteID)
+	if noteID == "" {
+		err := errors.Newf("created change request note %s has no target id", key)
+		e.markMappingFailed(ctx, m, err)
+		return err
+	}
+	m.TargetNumber = noteID
+	m.SourceUpdatedAt = c.UpdatedAt
+	return e.saveConverged(ctx, m, migration.CRCommentFingerprint(c))
+}
+
+// convergeCRComment 收敛已映射的 CR 备注;返回 handled=false 表示目标备注不存在(调用方重建)。
+func (e *metaSync) convergeCRComment(ctx context.Context, m *model.MigrationMapping, targetCRNumber string, c *sdkmodel.IssueComment) (bool, error) {
+	owner, repo := e.tgtOwnerRepo()
+	notes, err := e.meta.ListCRNotes(ctx, e.tgtPlat, owner, repo, targetCRNumber)
+	if err != nil {
+		return true, errors.Wrap(err, "list target change request notes")
+	}
+	var target *sdkmodel.IssueComment
+	for _, n := range notes {
+		if n != nil && strconv.FormatInt(n.ID, 10) == m.TargetNumber {
+			target = n
+			break
+		}
+	}
+	if target == nil {
+		return false, nil
+	}
+	if target.Body != c.Body {
+		if _, uerr := e.meta.UpdateCRNote(ctx, e.tgtPlat, owner, repo, targetCRNumber, m.TargetNumber, c.Body); uerr != nil {
+			return true, errors.Wrapf(uerr, "update change request note %s", m.TargetNumber)
+		}
+	}
+	m.SourceUpdatedAt = c.UpdatedAt
+	if serr := e.saveConverged(ctx, m, migration.CRCommentFingerprint(c)); serr != nil {
+		return true, serr
+	}
+	return true, nil
+}
+
+// --- Release ensure ---
+
+func (e *metaSync) seedReleases(ctx context.Context) error {
 	if err := e.requireMeta(); err != nil {
 		return err
 	}
 	owner, repo := e.srcOwnerRepo()
-	issues, err := e.meta.ListIssues(ctx, e.srcPlat, owner, repo)
+	list, err := e.meta.ListReleases(ctx, e.srcPlat, owner, repo)
 	if err != nil {
-		return errors.Wrap(err, "list source issues")
+		return errors.Wrap(err, "list source releases")
 	}
-	filtered := make([]*sdkmodel.Issue, 0, len(issues))
-	for _, is := range issues {
-		if is == nil || is.IsPullRequest || strings.TrimSpace(is.Number) == "" {
+	filtered := make([]*sdkmodel.ReleaseInfo, 0, len(list))
+	for _, r := range list {
+		if r == nil || strings.TrimSpace(r.TagName) == "" {
 			continue
 		}
-		filtered = append(filtered, is)
+		filtered = append(filtered, r)
 	}
-	sort.SliceStable(filtered, func(i, j int) bool {
-		return metaIIDLess(filtered[i].Number, filtered[j].Number)
-	})
-	for _, is := range filtered {
-		targetNumber, err := e.ensureIssue(ctx, is)
-		if err != nil {
+	sort.SliceStable(filtered, func(i, j int) bool { return filtered[i].TagName < filtered[j].TagName })
+	for _, src := range filtered {
+		if err := e.ensureRelease(ctx, src); err != nil {
 			return err
 		}
-		if !includeComments {
+	}
+	return nil
+}
+
+func (e *metaSync) ensureRelease(ctx context.Context, src *sdkmodel.ReleaseInfo) error {
+	if err := e.requireMeta(); err != nil {
+		return err
+	}
+	if src == nil {
+		return nil
+	}
+	key := strings.TrimSpace(src.TagName)
+	if key == "" {
+		return nil
+	}
+	if len(src.Assets) > 0 {
+		e.noteDegraded("release assets not replicated: %s (%d assets)", key, len(src.Assets))
+	}
+	m, err := e.beginMapping(ctx, model.MigrationObjectRelease, key)
+	if err != nil {
+		return err
+	}
+	owner, repo := e.tgtOwnerRepo()
+	cur, gerr := e.meta.GetReleaseByTag(ctx, e.tgtPlat, owner, repo, key)
+	if gerr != nil && !errors.Is(gerr, sdkprov.ErrNotFound) {
+		e.markMappingFailed(ctx, m, gerr)
+		return errors.Wrapf(gerr, "get target release %s", key)
+	}
+	if gerr == nil && cur != nil {
+		opts := sdkprov.UpdateReleaseOptions{}
+		changed := false
+		if cur.Title != src.Title {
+			t := src.Title
+			opts.Name = &t
+			changed = true
+		}
+		if cur.Body != src.Body {
+			b := src.Body
+			opts.Body = &b
+			changed = true
+		}
+		if cur.Draft != src.Draft {
+			d := src.Draft
+			opts.Draft = &d
+			changed = true
+		}
+		if cur.Prerelease != src.Prerelease {
+			p := src.Prerelease
+			opts.Prerelease = &p
+			changed = true
+		}
+		if changed {
+			if _, uerr := e.meta.UpdateRelease(ctx, e.tgtPlat, owner, repo, key, opts); uerr != nil {
+				e.markMappingFailed(ctx, m, uerr)
+				return errors.Wrapf(uerr, "update release %s", key)
+			}
+		}
+		m.TargetNumber = key
+		return e.saveConverged(ctx, m, migration.ReleaseFingerprint(src))
+	}
+	created, cerr := e.meta.CreateRelease(ctx, e.tgtPlat, owner, repo, sdkprov.CreateReleaseOptions{
+		TagName: key, Title: src.Title, Body: src.Body, Draft: src.Draft, Prerelease: src.Prerelease,
+	})
+	if cerr != nil {
+		e.markMappingFailed(ctx, m, cerr)
+		return errors.Wrapf(cerr, "create release %s", key)
+	}
+	targetTag := key
+	if created != nil && strings.TrimSpace(created.TagName) != "" {
+		targetTag = created.TagName
+	}
+	m.TargetNumber = targetTag
+	return e.saveConverged(ctx, m, migration.ReleaseFingerprint(src))
+}
+
+// --- Repository settings ensure ---
+
+func (e *metaSync) seedSettings(ctx context.Context) error {
+	if err := e.requireMeta(); err != nil {
+		return err
+	}
+	srcOwner, srcRepo := e.srcOwnerRepo()
+	tgtOwner, tgtRepo := e.tgtOwnerRepo()
+	src, err := e.meta.GetRepo(ctx, e.srcPlat, srcOwner, srcRepo)
+	if err != nil {
+		return errors.Wrap(err, "get source repo settings")
+	}
+	tgt, err := e.meta.GetRepo(ctx, e.tgtPlat, tgtOwner, tgtRepo)
+	if err != nil {
+		return errors.Wrap(err, "get target repo settings")
+	}
+	if src == nil || tgt == nil {
+		return errors.New("repository settings unavailable for comparison")
+	}
+	opts := sdkprov.UpdateRepoOptions{}
+	changed := false
+	if src.Description != tgt.Description {
+		if src.Description == "" {
+			e.noteDegraded("target repository description cannot be cleared")
+		} else {
+			opts.Description = src.Description
+			changed = true
+		}
+	}
+	if src.DefaultBranch != "" && src.DefaultBranch != tgt.DefaultBranch {
+		opts.DefaultBranch = src.DefaultBranch
+		changed = true
+	}
+	if src.Private != tgt.Private {
+		p := src.Private
+		opts.Private = &p
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	if _, uerr := e.meta.UpdateRepo(ctx, e.tgtPlat, tgtOwner, tgtRepo, opts); uerr != nil {
+		return errors.Wrap(uerr, "update target repo settings")
+	}
+	return nil
+}
+
+// --- Branch protections ensure ---
+
+func branchProtectionKey(bp *sdkmodel.BranchProtection) string {
+	if bp == nil {
+		return ""
+	}
+	if bp.RuleName != "" {
+		return bp.RuleName
+	}
+	return bp.BranchName
+}
+
+func cloneBoolPtr(v *bool) *bool {
+	if v == nil {
+		return nil
+	}
+	b := *v
+	return &b
+}
+
+func boolPtrEqual(a, b *bool) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+func copyStrings(in []string) []string {
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
+}
+
+func branchProtectionCreateOptions(src *sdkmodel.BranchProtection) sdkprov.CreateBranchProtectionOptions {
+	return sdkprov.CreateBranchProtectionOptions{
+		BranchName:               src.BranchName,
+		RuleName:                 src.RuleName,
+		RequiredApprovingReviews: src.RequiredApprovingReviews,
+		RequiredStatusChecks:     src.RequiredStatusChecks,
+		AllowForcePushes:         src.AllowForcePushes,
+		AllowDeletions:           src.AllowDeletions,
+		Contexts:                 copyStrings(src.Contexts),
+		RequireCodeOwnerReviews:  cloneBoolPtr(src.RequireCodeOwnerReviews),
+		EnforceAdmins:            cloneBoolPtr(src.EnforceAdmins),
+		EnablePush:               src.EnablePush,
+		EnablePushWhitelist:      src.EnablePushWhitelist,
+		PushWhitelistUsernames:   copyStrings(src.PushWhitelistUsernames),
+		PushWhitelistTeams:       copyStrings(src.PushWhitelistTeams),
+		PushWhitelistDeployKeys:  src.PushWhitelistDeployKeys,
+		RequireSignedCommits:     src.RequireSignedCommits,
+		ProtectedFilePatterns:    src.ProtectedFilePatterns,
+	}
+}
+
+// branchProtectionUpdateOptions 按字段差异构造指针更新选项;返回 changed=false
+// 表示指纹差异不在目标可表达字段内(仅记 degraded,不发空更新)。
+func (e *metaSync) branchProtectionUpdateOptions(src, cur *sdkmodel.BranchProtection, key string) (sdkprov.UpdateBranchProtectionOptions, bool) {
+	opts := sdkprov.UpdateBranchProtectionOptions{}
+	changed := false
+	if src.RequiredApprovingReviews != cur.RequiredApprovingReviews {
+		v := src.RequiredApprovingReviews
+		opts.RequiredApprovingReviews = &v
+		changed = true
+	}
+	if src.RequiredStatusChecks != cur.RequiredStatusChecks {
+		v := src.RequiredStatusChecks
+		opts.RequiredStatusChecks = &v
+		changed = true
+	}
+	if src.AllowForcePushes != cur.AllowForcePushes {
+		v := src.AllowForcePushes
+		opts.AllowForcePushes = &v
+		changed = true
+	}
+	if src.AllowDeletions != cur.AllowDeletions {
+		v := src.AllowDeletions
+		opts.AllowDeletions = &v
+		changed = true
+	}
+	if !sameStringSet(src.Contexts, cur.Contexts) {
+		list := copyStrings(src.Contexts)
+		opts.Contexts = &list
+		changed = true
+	}
+	if !boolPtrEqual(src.RequireCodeOwnerReviews, cur.RequireCodeOwnerReviews) {
+		if src.RequireCodeOwnerReviews == nil {
+			e.noteDegraded("branch protection %s require_code_owner_reviews cannot be cleared on target", key)
+		} else {
+			opts.RequireCodeOwnerReviews = cloneBoolPtr(src.RequireCodeOwnerReviews)
+			changed = true
+		}
+	}
+	if !boolPtrEqual(src.EnforceAdmins, cur.EnforceAdmins) {
+		if src.EnforceAdmins == nil {
+			e.noteDegraded("branch protection %s enforce_admins cannot be cleared on target", key)
+		} else {
+			opts.EnforceAdmins = cloneBoolPtr(src.EnforceAdmins)
+			changed = true
+		}
+	}
+	if src.EnablePush != cur.EnablePush {
+		v := src.EnablePush
+		opts.EnablePush = &v
+		changed = true
+	}
+	if src.EnablePushWhitelist != cur.EnablePushWhitelist {
+		v := src.EnablePushWhitelist
+		opts.EnablePushWhitelist = &v
+		changed = true
+	}
+	if !sameStringSet(src.PushWhitelistUsernames, cur.PushWhitelistUsernames) {
+		opts.PushWhitelistUsernames = copyStrings(src.PushWhitelistUsernames)
+		changed = true
+	}
+	if !sameStringSet(src.PushWhitelistTeams, cur.PushWhitelistTeams) {
+		opts.PushWhitelistTeams = copyStrings(src.PushWhitelistTeams)
+		changed = true
+	}
+	if src.PushWhitelistDeployKeys != cur.PushWhitelistDeployKeys {
+		v := src.PushWhitelistDeployKeys
+		opts.PushWhitelistDeployKeys = &v
+		changed = true
+	}
+	if src.RequireSignedCommits != cur.RequireSignedCommits {
+		v := src.RequireSignedCommits
+		opts.RequireSignedCommits = &v
+		changed = true
+	}
+	if src.ProtectedFilePatterns != cur.ProtectedFilePatterns {
+		v := src.ProtectedFilePatterns
+		opts.ProtectedFilePatterns = &v
+		changed = true
+	}
+	return opts, changed
+}
+
+func (e *metaSync) seedProtectedBranches(ctx context.Context) error {
+	if err := e.requireMeta(); err != nil {
+		return err
+	}
+	srcOwner, srcRepo := e.srcOwnerRepo()
+	tgtOwner, tgtRepo := e.tgtOwnerRepo()
+	srcList, err := e.meta.ListBranchProtections(ctx, e.srcPlat, srcOwner, srcRepo)
+	if err != nil {
+		return errors.Wrap(err, "list source branch protections")
+	}
+	tgtList, err := e.meta.ListBranchProtections(ctx, e.tgtPlat, tgtOwner, tgtRepo)
+	if err != nil {
+		return errors.Wrap(err, "list target branch protections")
+	}
+	tgtByKey := make(map[string]*sdkmodel.BranchProtection, len(tgtList))
+	for _, bp := range tgtList {
+		if key := branchProtectionKey(bp); key != "" {
+			tgtByKey[key] = bp
+		}
+	}
+	filtered := make([]*sdkmodel.BranchProtection, 0, len(srcList))
+	for _, bp := range srcList {
+		if branchProtectionKey(bp) != "" {
+			filtered = append(filtered, bp)
+		}
+	}
+	sort.SliceStable(filtered, func(i, j int) bool {
+		return branchProtectionKey(filtered[i]) < branchProtectionKey(filtered[j])
+	})
+	for _, src := range filtered {
+		key := branchProtectionKey(src)
+		m, merr := e.beginMapping(ctx, model.MigrationObjectProtectedBranch, key)
+		if merr != nil {
+			return merr
+		}
+		srcFP := migration.BranchProtectionFingerprint(src)
+		if cur, ok := tgtByKey[key]; ok && cur != nil {
+			if srcFP != migration.BranchProtectionFingerprint(cur) {
+				opts, changed := e.branchProtectionUpdateOptions(src, cur, key)
+				if changed {
+					updated, uerr := e.meta.UpdateBranchProtection(ctx, e.tgtPlat, tgtOwner, tgtRepo, key, opts)
+					if uerr != nil {
+						e.markMappingFailed(ctx, m, uerr)
+						return errors.Wrapf(uerr, "update branch protection %s", key)
+					}
+					if updated != nil {
+						tgtByKey[key] = updated
+					}
+				}
+			}
+			m.TargetNumber = key
+			if serr := e.saveConverged(ctx, m, srcFP); serr != nil {
+				return serr
+			}
 			continue
 		}
-		comments, lerr := e.meta.ListIssueComments(ctx, e.srcPlat, owner, repo, is.Number)
-		if lerr != nil {
-			return errors.Wrapf(lerr, "list source comments for issue #%s", is.Number)
+		created, cerr := e.meta.CreateBranchProtection(ctx, e.tgtPlat, tgtOwner, tgtRepo, branchProtectionCreateOptions(src))
+		if cerr != nil {
+			e.markMappingFailed(ctx, m, cerr)
+			return errors.Wrapf(cerr, "create branch protection %s", key)
 		}
-		sorted := make([]*sdkmodel.IssueComment, 0, len(comments))
-		for _, c := range comments {
-			if c != nil && !c.System {
-				sorted = append(sorted, c)
-			}
+		if created != nil {
+			tgtByKey[key] = created
 		}
-		sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].ID < sorted[j].ID })
-		for _, c := range sorted {
-			if err := e.ensureIssueComment(ctx, targetNumber, c); err != nil {
-				return err
+		m.TargetNumber = key
+		if serr := e.saveConverged(ctx, m, srcFP); serr != nil {
+			return serr
+		}
+	}
+	return nil
+}
+
+// --- Collaborators ensure ---
+
+func memberMappingFingerprint(targetUser string) string {
+	sum := sha256.Sum256([]byte("member:" + targetUser + ":read"))
+	return hex.EncodeToString(sum[:])
+}
+
+func (e *metaSync) seedMembers(ctx context.Context) error {
+	if err := e.requireMeta(); err != nil {
+		return err
+	}
+	srcOwner, srcRepo := e.srcOwnerRepo()
+	tgtOwner, tgtRepo := e.tgtOwnerRepo()
+	srcList, err := e.meta.ListCollaborators(ctx, e.srcPlat, srcOwner, srcRepo)
+	if err != nil {
+		return errors.Wrap(err, "list source collaborators")
+	}
+	tgtList, err := e.meta.ListCollaborators(ctx, e.tgtPlat, tgtOwner, tgtRepo)
+	if err != nil {
+		return errors.Wrap(err, "list target collaborators")
+	}
+	tgtByLower := make(map[string]*sdkmodel.Collaborator, len(tgtList))
+	for _, c := range tgtList {
+		if c != nil && strings.TrimSpace(c.Username) != "" {
+			tgtByLower[strings.ToLower(strings.TrimSpace(c.Username))] = c
+		}
+	}
+	sorted := make([]*sdkmodel.Collaborator, 0, len(srcList))
+	for _, c := range srcList {
+		if c != nil {
+			sorted = append(sorted, c)
+		}
+	}
+	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Username < sorted[j].Username })
+	for _, src := range sorted {
+		srcUser := strings.TrimSpace(src.Username)
+		if srcUser == "" {
+			e.noteDegraded("member with empty username skipped")
+			continue
+		}
+		targetUser := srcUser
+		if mapped, ok := e.members[srcUser]; ok {
+			targetUser = strings.TrimSpace(mapped)
+		}
+		if targetUser == "" {
+			e.noteDegraded("member %q unmapped, skipped", srcUser)
+			continue
+		}
+		m, merr := e.beginMapping(ctx, model.MigrationObjectMember, srcUser)
+		if merr != nil {
+			return merr
+		}
+		cur := tgtByLower[strings.ToLower(targetUser)]
+		if cur != nil && migration.NormalizeMemberPermission(cur.Permission) == "read" {
+			m.TargetNumber = targetUser
+			if serr := e.saveConverged(ctx, m, memberMappingFingerprint(targetUser)); serr != nil {
+				return serr
 			}
+			continue
+		}
+		if cur != nil {
+			if rerr := e.meta.RemoveCollaborator(ctx, e.tgtPlat, tgtOwner, tgtRepo, cur.Username); rerr != nil {
+				e.markMappingFailed(ctx, m, rerr)
+				return errors.Wrapf(rerr, "remove target collaborator %s", cur.Username)
+			}
+			delete(tgtByLower, strings.ToLower(cur.Username))
+		}
+		if aerr := e.meta.AddCollaborator(ctx, e.tgtPlat, tgtOwner, tgtRepo, targetUser, sdkprov.AddCollaboratorOptions{Permission: "read"}); aerr != nil {
+			e.markMappingFailed(ctx, m, aerr)
+			return errors.Wrapf(aerr, "add target collaborator %s", targetUser)
+		}
+		tgtByLower[strings.ToLower(targetUser)] = &sdkmodel.Collaborator{Username: targetUser, Permission: "read"}
+		m.TargetNumber = targetUser
+		if serr := e.saveConverged(ctx, m, memberMappingFingerprint(targetUser)); serr != nil {
+			return serr
 		}
 	}
 	return nil

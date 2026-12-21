@@ -412,6 +412,32 @@ func (f *fakeMigrationMetadata) collaborator(owner, repo, username string) *sdkm
 	return f.bucket(owner, repo).collaborators[username]
 }
 
+func (f *fakeMigrationMetadata) storedCR(owner, repo, number string) *sdkmodel.ChangeRequest {
+	return f.bucket(owner, repo).crs[number]
+}
+
+func (f *fakeMigrationMetadata) crNotes(owner, repo, crNumber string) []*sdkmodel.IssueComment {
+	nm := f.bucket(owner, repo).crNotes[crNumber]
+	out := make([]*sdkmodel.IssueComment, 0, len(nm))
+	for _, c := range nm {
+		out = append(out, fakeCloneIssueComment(c))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+func (f *fakeMigrationMetadata) storedRelease(owner, repo, tag string) *sdkmodel.ReleaseInfo {
+	return f.bucket(owner, repo).releases[tag]
+}
+
+func (f *fakeMigrationMetadata) storedProtection(owner, repo, key string) *sdkmodel.BranchProtection {
+	return f.bucket(owner, repo).protections[key]
+}
+
+func (f *fakeMigrationMetadata) storedRepo(owner, repo string) *sdkmodel.PlatformRepo {
+	return f.bucket(owner, repo).repo
+}
+
 // ---- migrationMetadata implementation ----
 
 func (f *fakeMigrationMetadata) ListLabels(_ context.Context, _ *model.Platform, owner, repo string) ([]*sdkmodel.Label, error) {

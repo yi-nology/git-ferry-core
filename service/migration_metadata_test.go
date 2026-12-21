@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -553,4 +554,594 @@ func TestSeedRepoMetadata_ErrorPropagationAndRetry(t *testing.T) {
 		require.Empty(t, e.degraded)
 		require.Equal(t, []string{"bob"}, fm.storedIssue("dst-group", "app", "1").Assignees)
 	})
+}
+
+func TestSeedRepoMetadata_ChangeRequestsStatesDraftAndMapping(t *testing.T) {
+	fx := setupMigrationSeedFixture(t, []string{model.MigrationMetadataPullRequest}, nil)
+	fm := fx.meta
+	t1 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	fm.seedCR("src-group", "app", sdkmodel.ChangeRequest{
+		Number: "1", Title: "Open MR", Description: "open body", State: sdkmodel.CRStateOpened,
+		SourceBranch: "feat/open", TargetBranch: "main", UpdatedAt: t1,
+	})
+	fm.seedCR("src-group", "app", sdkmodel.ChangeRequest{
+		Number: "2", Title: "Closed MR", Description: "closed body", State: sdkmodel.CRStateClosed,
+		SourceBranch: "feat/closed", TargetBranch: "main",
+	})
+	fm.seedCR("src-group", "app", sdkmodel.ChangeRequest{
+		Number: "3", Title: "Merged MR", Description: "merged body", State: sdkmodel.CRStateMerged,
+		SourceBranch: "feat/merged", TargetBranch: "main", HeadSHA: "abc123",
+	})
+	fm.seedCR("src-group", "app", sdkmodel.ChangeRequest{
+		Number: "4", Title: "Draft MR", Description: "draft body", State: sdkmodel.CRStateOpened,
+		SourceBranch: "feat/draft", TargetBranch: "main", Draft: true,
+	})
+
+	e, err := fx.seed(t)
+	require.NoError(t, err)
+	degraded := strings.Join(e.degraded, "\n")
+	require.Contains(t, degraded, "draft")
+	require.Contains(t, degraded, "!4")
+
+	require.Equal(t, sdkmodel.CRStateOpened, fm.storedCR("dst-group", "app", "1").State)
+	require.Equal(t, sdkmodel.CRStateClosed, fm.storedCR("dst-group", "app", "2").State)
+	require.Equal(t, sdkmodel.CRStateClosed, fm.storedCR("dst-group", "app", "3").State)
+	require.Equal(t, sdkmodel.CRStateOpened, fm.storedCR("dst-group", "app", "4").State)
+
+	for _, num := range []string{"1", "2", "3", "4"} {
+		m := getMappingRow(t, fx.svc, model.MigrationObjectPR, num)
+		require.Equal(t, model.MigrationMappingConverged, m.Status)
+		require.Equal(t, num, m.TargetNumber)
+		require.Equal(t, migration.CRFingerprint(fm.storedCR("src-group", "app", num)), m.ContentFingerprint)
+	}
+	require.Equal(t, t1, getMappingRow(t, fx.svc, model.MigrationObjectPR, "1").SourceUpdatedAt)
+
+	notes := fm.crNotes("dst-group", "app", "3")
+	require.Len(t, notes, 1)
+	require.Equal(t, "Mirrored from source merged MR !3 (abc123)", notes[0].Body)
+	require.Equal(t, 1, fm.writeCount("CreateCRNote"))
+	require.Equal(t, 2, fm.writeCount("CloseCR"), "closed and merged MRs close once each")
+
+	// 重跑:幂等零写入(合并说明不重复追加、状态不再关闭)。
+	fm.resetCounts()
+	_, err = fx.seed(t)
+	require.NoError(t, err)
+	require.Equal(t, 0, fm.totalWrites(), "re-running CR seed must be idempotent")
+	require.Len(t, fm.crNotes("dst-group", "app", "3"), 1)
+}
+
+func TestSeedRepoMetadata_ChangeRequestConvergenceAndNotes(t *testing.T) {
+	fx := setupMigrationSeedFixture(t, []string{
+		model.MigrationMetadataPullRequest, model.MigrationMetadataCRComment,
+	}, nil)
+	fm := fx.meta
+	t1 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	fm.seedLabel("src-group", "app", sdkmodel.Label{Name: "bug", Color: "ff0000"})
+	fm.seedLabel("src-group", "app", sdkmodel.Label{Name: "enhancement", Color: "00ff00"})
+	fm.seedLabel("dst-group", "app", sdkmodel.Label{Name: "bug", Color: "ff0000"})
+	fm.seedLabel("dst-group", "app", sdkmodel.Label{Name: "enhancement", Color: "00ff00"})
+	fm.seedCR("src-group", "app", sdkmodel.ChangeRequest{
+		Number: "1", Title: "Old title", Description: "old desc", State: sdkmodel.CRStateOpened,
+		SourceBranch: "feat/x", TargetBranch: "main", Labels: []string{"bug"}, UpdatedAt: t1,
+	})
+	fm.seedCRNote("src-group", "app", "1", sdkmodel.IssueComment{ID: 101, Body: "note one", UpdatedAt: t1})
+	fm.seedCRNote("src-group", "app", "1", sdkmodel.IssueComment{ID: 102, Body: "system note", System: true})
+	fm.seedCRNote("src-group", "app", "1", sdkmodel.IssueComment{ID: 103, Body: "note two", UpdatedAt: t1})
+
+	_, err := fx.seed(t)
+	require.NoError(t, err)
+	mCR := getMappingRow(t, fx.svc, model.MigrationObjectPR, "1")
+	require.Equal(t, model.MigrationMappingConverged, mCR.Status)
+	targetCRNum := mCR.TargetNumber
+	require.NotEmpty(t, targetCRNum)
+	require.Equal(t, "Old title", fm.storedCR("dst-group", "app", targetCRNum).Title)
+	require.Equal(t, []string{"bug"}, fm.storedCR("dst-group", "app", targetCRNum).Labels)
+	require.Len(t, fm.crNotes("dst-group", "app", targetCRNum), 2)
+	require.Equal(t, 2, fm.writeCount("CreateCRNote"))
+
+	m101 := getMappingRow(t, fx.svc, model.MigrationObjectCRComment, "101")
+	require.Equal(t, model.MigrationMappingConverged, m101.Status)
+	require.Equal(t, "1", m101.TargetNumber)
+	require.Equal(t, migration.CRCommentFingerprint(&sdkmodel.IssueComment{Body: "note one"}), m101.ContentFingerprint)
+	m103 := getMappingRow(t, fx.svc, model.MigrationObjectCRComment, "103")
+	require.Equal(t, model.MigrationMappingConverged, m103.Status)
+	require.Equal(t, "2", m103.TargetNumber)
+	assertMappingAbsent(t, fx.svc, model.MigrationObjectCRComment, "102")
+
+	// 源变更:标题/描述/标签/状态关闭,备注 101 改正文、103 不变。
+	srcCR := fm.storedCR("src-group", "app", "1")
+	srcCR.Title = "New title"
+	srcCR.Description = "new desc"
+	srcCR.Labels = []string{"bug", "enhancement"}
+	srcCR.State = sdkmodel.CRStateClosed
+	fm.bucket("src-group", "app").crNotes["1"]["101"].Body = "note one updated"
+	fm.resetCounts()
+
+	_, err = fx.seed(t)
+	require.NoError(t, err)
+	require.Equal(t, 0, fm.writeCount("CreateCR"))
+	require.Equal(t, 1, fm.writeCount("UpdateCR"))
+	require.Equal(t, 1, fm.writeCount("UpdateCRLabels"))
+	require.Equal(t, 1, fm.writeCount("CloseCR"))
+	require.Equal(t, 1, fm.writeCount("UpdateCRNote"))
+	require.Equal(t, 0, fm.writeCount("CreateCRNote"))
+	require.Equal(t, 0, fm.writeCount("CreateLabel"))
+	curCR := fm.storedCR("dst-group", "app", targetCRNum)
+	require.Equal(t, "New title", curCR.Title)
+	require.Equal(t, "new desc", curCR.Description)
+	require.ElementsMatch(t, []string{"bug", "enhancement"}, curCR.Labels)
+	require.Equal(t, sdkmodel.CRStateClosed, curCR.State)
+	notes := fm.crNotes("dst-group", "app", targetCRNum)
+	require.Equal(t, "note one updated", notes[0].Body)
+	require.Equal(t, "note two", notes[1].Body)
+	require.Equal(t, migration.CRCommentFingerprint(&sdkmodel.IssueComment{Body: "note one updated"}),
+		getMappingRow(t, fx.svc, model.MigrationObjectCRComment, "101").ContentFingerprint)
+
+	// 源重新打开 → ReopenCR 一次。
+	srcCR.State = sdkmodel.CRStateOpened
+	fm.resetCounts()
+	_, err = fx.seed(t)
+	require.NoError(t, err)
+	require.Equal(t, 1, fm.writeCount("ReopenCR"))
+	require.Equal(t, 0, fm.writeCount("CloseCR"))
+	require.Equal(t, sdkmodel.CRStateOpened, fm.storedCR("dst-group", "app", targetCRNum).State)
+
+	// 稳态重跑无写入。
+	fm.resetCounts()
+	_, err = fx.seed(t)
+	require.NoError(t, err)
+	require.Equal(t, 0, fm.totalWrites())
+}
+
+func TestSeedRepoMetadata_InterleavesIssuesAndChangeRequestsByIID(t *testing.T) {
+	fx := setupMigrationSeedFixture(t, []string{
+		model.MigrationMetadataIssue, model.MigrationMetadataPullRequest,
+	}, nil)
+	fm := fx.meta
+	fm.seedIssue("src-group", "app", sdkmodel.Issue{Number: "1", Title: "Issue 1"})
+	fm.seedIssue("src-group", "app", sdkmodel.Issue{Number: "3", Title: "Issue 3"})
+	fm.seedIssue("src-group", "app", sdkmodel.Issue{Number: "10", Title: "GitHub PR", IsPullRequest: true})
+	fm.seedCR("src-group", "app", sdkmodel.ChangeRequest{
+		Number: "2", Title: "MR 2", SourceBranch: "feat/2", TargetBranch: "main",
+	})
+
+	_, err := fx.seed(t)
+	require.NoError(t, err)
+
+	var order []string
+	for _, call := range fm.callLog {
+		if call == "CreateIssue" || call == "CreateCR" {
+			order = append(order, call)
+		}
+	}
+	require.Equal(t, []string{"CreateIssue", "CreateCR", "CreateIssue"}, order,
+		"issues and change requests must interleave by numeric IID ascending")
+	require.Equal(t, 2, fm.issueCount("dst-group", "app"))
+	require.Len(t, fm.bucket("dst-group", "app").crs, 1)
+	require.Equal(t, model.MigrationMappingConverged, getMappingRow(t, fx.svc, model.MigrationObjectIssue, "1").Status)
+	require.Equal(t, model.MigrationMappingConverged, getMappingRow(t, fx.svc, model.MigrationObjectPR, "2").Status)
+	require.Equal(t, model.MigrationMappingConverged, getMappingRow(t, fx.svc, model.MigrationObjectIssue, "3").Status)
+	assertMappingAbsent(t, fx.svc, model.MigrationObjectIssue, "10")
+}
+
+func TestSeedRepoMetadata_ReleasesCreateUpdateAndAssetsWarning(t *testing.T) {
+	fx := setupMigrationSeedFixture(t, []string{model.MigrationMetadataRelease}, nil)
+	fm := fx.meta
+	fm.seedRelease("src-group", "app", sdkmodel.ReleaseInfo{
+		TagName: "v1.0.0", Title: "First", Body: "notes",
+		Assets: []*sdkmodel.ReleaseAsset{{ID: 1, Name: "bin.tar.gz"}},
+	})
+	fm.seedRelease("src-group", "app", sdkmodel.ReleaseInfo{
+		TagName: "v2.0.0", Title: "New title", Body: "new body", Draft: true, Prerelease: true,
+	})
+	fm.seedRelease("dst-group", "app", sdkmodel.ReleaseInfo{
+		TagName: "v2.0.0", Title: "Old title", Body: "old body",
+	})
+
+	e, err := fx.seed(t)
+	require.NoError(t, err)
+	degraded := strings.Join(e.degraded, "\n")
+	require.Contains(t, degraded, "release assets not replicated")
+	require.Contains(t, degraded, "v1.0.0")
+
+	created := fm.storedRelease("dst-group", "app", "v1.0.0")
+	require.NotNil(t, created)
+	require.Equal(t, "First", created.Title)
+	require.Equal(t, "notes", created.Body)
+	require.False(t, created.Draft)
+	require.False(t, created.Prerelease)
+	updated := fm.storedRelease("dst-group", "app", "v2.0.0")
+	require.NotNil(t, updated)
+	require.Equal(t, "New title", updated.Title)
+	require.Equal(t, "new body", updated.Body)
+	require.True(t, updated.Draft)
+	require.True(t, updated.Prerelease)
+	require.Equal(t, 1, fm.writeCount("CreateRelease"))
+	require.Equal(t, 1, fm.writeCount("UpdateRelease"))
+
+	for _, tag := range []string{"v1.0.0", "v2.0.0"} {
+		m := getMappingRow(t, fx.svc, model.MigrationObjectRelease, tag)
+		require.Equal(t, model.MigrationMappingConverged, m.Status)
+		require.Equal(t, tag, m.TargetNumber)
+		require.Equal(t, migration.ReleaseFingerprint(fm.storedRelease("src-group", "app", tag)), m.ContentFingerprint)
+	}
+
+	fm.resetCounts()
+	_, err = fx.seed(t)
+	require.NoError(t, err)
+	require.Equal(t, 0, fm.totalWrites(), "re-running release seed must be idempotent")
+}
+
+func TestSeedRepoMetadata_SettingsDifferencesApplied(t *testing.T) {
+	fx := setupMigrationSeedFixture(t, []string{model.MigrationMetadataSetting}, nil)
+	fm := fx.meta
+	fm.seedRepository("src-group", "app", sdkmodel.PlatformRepo{
+		FullName: "src-group/app", Description: "new desc", DefaultBranch: "main", Private: true,
+	})
+	fm.seedRepository("dst-group", "app", sdkmodel.PlatformRepo{
+		FullName: "dst-group/app", Description: "old desc", DefaultBranch: "master", Private: false,
+	})
+
+	_, err := fx.seed(t)
+	require.NoError(t, err)
+	require.Equal(t, 1, fm.writeCount("UpdateRepo"))
+	tgt := fm.storedRepo("dst-group", "app")
+	require.NotNil(t, tgt)
+	require.Equal(t, "new desc", tgt.Description)
+	require.Equal(t, "main", tgt.DefaultBranch)
+	require.True(t, tgt.Private)
+
+	rows, err := fx.svc.migrationMappings.ListByCampaign(context.Background(), fx.c.ID)
+	require.NoError(t, err)
+	require.Empty(t, rows, "settings convergence must not create mapping rows")
+
+	fm.resetCounts()
+	_, err = fx.seed(t)
+	require.NoError(t, err)
+	require.Equal(t, 0, fm.totalWrites(), "identical settings must not trigger UpdateRepo")
+}
+
+func TestSeedRepoMetadata_ProtectedBranchesCreateUpdate(t *testing.T) {
+	fx := setupMigrationSeedFixture(t, []string{model.MigrationMetadataProtectedBranch}, nil)
+	fm := fx.meta
+	fm.seedProtection("src-group", "app", sdkmodel.BranchProtection{
+		BranchName: "main", RequiredApprovingReviews: 2, RequiredStatusChecks: true,
+		AllowDeletions: true, EnablePushWhitelist: true,
+		PushWhitelistUsernames: []string{"alice"}, PushWhitelistTeams: []string{"core"},
+		PushWhitelistDeployKeys: true, RequireSignedCommits: true, ProtectedFilePatterns: "*.lock",
+	})
+	fm.seedProtection("src-group", "app", sdkmodel.BranchProtection{
+		RuleName: "release/*", RequiredApprovingReviews: 1, AllowDeletions: true,
+	})
+
+	_, err := fx.seed(t)
+	require.NoError(t, err)
+	require.Equal(t, 2, fm.writeCount("CreateBranchProtection"))
+	mainBP := fm.storedProtection("dst-group", "app", "main")
+	require.NotNil(t, mainBP)
+	require.Equal(t, 2, mainBP.RequiredApprovingReviews)
+	require.True(t, mainBP.RequiredStatusChecks)
+	require.True(t, mainBP.AllowDeletions)
+	require.True(t, mainBP.EnablePushWhitelist)
+	require.Equal(t, []string{"alice"}, mainBP.PushWhitelistUsernames)
+	require.Equal(t, []string{"core"}, mainBP.PushWhitelistTeams)
+	require.True(t, mainBP.PushWhitelistDeployKeys)
+	require.True(t, mainBP.RequireSignedCommits)
+	require.Equal(t, "*.lock", mainBP.ProtectedFilePatterns)
+	wildBP := fm.storedProtection("dst-group", "app", "release/*")
+	require.NotNil(t, wildBP)
+	require.Equal(t, 1, wildBP.RequiredApprovingReviews)
+	require.True(t, wildBP.AllowDeletions)
+
+	for _, key := range []string{"main", "release/*"} {
+		m := getMappingRow(t, fx.svc, model.MigrationObjectProtectedBranch, key)
+		require.Equal(t, model.MigrationMappingConverged, m.Status)
+		require.Equal(t, key, m.TargetNumber)
+		require.Equal(t, migration.BranchProtectionFingerprint(fm.storedProtection("src-group", "app", key)), m.ContentFingerprint)
+	}
+
+	// 修改源 main 规则:审批数、删除权限、推送白名单。
+	srcMain := fm.storedProtection("src-group", "app", "main")
+	srcMain.RequiredApprovingReviews = 3
+	srcMain.AllowDeletions = false
+	srcMain.PushWhitelistUsernames = []string{"alice", "bob"}
+	fm.resetCounts()
+	_, err = fx.seed(t)
+	require.NoError(t, err)
+	require.Equal(t, 1, fm.writeCount("UpdateBranchProtection"))
+	updated := fm.storedProtection("dst-group", "app", "main")
+	require.Equal(t, 3, updated.RequiredApprovingReviews)
+	require.False(t, updated.AllowDeletions)
+	require.ElementsMatch(t, []string{"alice", "bob"}, updated.PushWhitelistUsernames)
+	require.Equal(t, migration.BranchProtectionFingerprint(srcMain),
+		getMappingRow(t, fx.svc, model.MigrationObjectProtectedBranch, "main").ContentFingerprint)
+
+	fm.resetCounts()
+	_, err = fx.seed(t)
+	require.NoError(t, err)
+	require.Equal(t, 0, fm.totalWrites(), "steady-state protections must not update")
+}
+
+func TestSeedRepoMetadata_MembersReadOnlyMappingAndSkip(t *testing.T) {
+	fx := setupMigrationSeedFixture(t, []string{model.MigrationMetadataMember}, map[string]string{
+		"alice": "alice_tgt",
+		"dave":  "",
+	})
+	fm := fx.meta
+	fm.seedCollaborator("src-group", "app", "alice", "developer")
+	fm.seedCollaborator("src-group", "app", "bob", "read")
+	fm.seedCollaborator("src-group", "app", "carol", "write")
+	fm.seedCollaborator("src-group", "app", "dave", "read")
+	fm.seedCollaborator("dst-group", "app", "bob", "reporter")
+	fm.seedCollaborator("dst-group", "app", "carol", "write")
+	fm.seedCollaborator("dst-group", "app", "bot", "admin")
+
+	e, err := fx.seed(t)
+	require.NoError(t, err)
+	degraded := strings.Join(e.degraded, "\n")
+	require.Contains(t, degraded, "dave")
+	require.Contains(t, degraded, "unmapped")
+
+	require.NotNil(t, fm.collaborator("dst-group", "app", "alice_tgt"))
+	require.Equal(t, "read", fm.collaborator("dst-group", "app", "alice_tgt").Permission)
+	require.Nil(t, fm.collaborator("dst-group", "app", "alice"))
+	require.Equal(t, "read", fm.collaborator("dst-group", "app", "carol").Permission)
+	require.Equal(t, "reporter", fm.collaborator("dst-group", "app", "bob").Permission, "already-read member must be untouched")
+	require.Equal(t, "admin", fm.collaborator("dst-group", "app", "bot").Permission, "target-only member must be untouched")
+	require.Nil(t, fm.collaborator("dst-group", "app", "dave"))
+	require.Equal(t, 2, fm.writeCount("AddCollaborator"))
+	require.Equal(t, 1, fm.writeCount("RemoveCollaborator"))
+
+	mAlice := getMappingRow(t, fx.svc, model.MigrationObjectMember, "alice")
+	require.Equal(t, model.MigrationMappingConverged, mAlice.Status)
+	require.Equal(t, "alice_tgt", mAlice.TargetNumber)
+	require.Equal(t, memberMappingFingerprint("alice_tgt"), mAlice.ContentFingerprint)
+	require.Len(t, mAlice.ContentFingerprint, 64)
+	require.Equal(t, "bob", getMappingRow(t, fx.svc, model.MigrationObjectMember, "bob").TargetNumber)
+	require.Equal(t, "carol", getMappingRow(t, fx.svc, model.MigrationObjectMember, "carol").TargetNumber)
+	assertMappingAbsent(t, fx.svc, model.MigrationObjectMember, "dave")
+
+	fm.resetCounts()
+	_, err = fx.seed(t)
+	require.NoError(t, err)
+	require.Equal(t, 0, fm.totalWrites(), "steady-state members must not write")
+}
+
+func prepareMetadataTestCampaign(t *testing.T, svc *Service, srcPlatID, tgtPlatID uint, metadataTypes []string) *model.MigrationCampaign {
+	t.Helper()
+	ctx := context.Background()
+	c, err := svc.CreateMigrationCampaign(ctx, &model.CreateMigrationCampaignRequest{
+		ProjectID: 1, Name: "m2", SourcePlatformID: srcPlatID, TargetPlatformID: tgtPlatID,
+		MetadataTypes: metadataTypes, CallbackURL: "https://ferry.example/hook",
+	})
+	require.NoError(t, err)
+	_, err = svc.AddMigrationRepo(ctx, c.ID, &model.AddMigrationRepoRequest{
+		SourceRepoKey: "src/app", TargetOwner: "dst-group", TargetName: "app",
+	})
+	require.NoError(t, err)
+	return c
+}
+
+func TestPrepareMigration_SeedsMetadataAndRecordsSeedMetaRun(t *testing.T) {
+	svc, fp, _ := newMigrationTestService(t)
+	ctx := context.Background()
+	src, tgt, _ := seedMigrationPlatforms(t, svc)
+	fp.repoByPath["src-group/app"] = &sdkmodel.PlatformRepo{
+		Owner: "src-group", Name: "app", CloneURL: "https://old.gitlab.example/src-group/app.git", DefaultBranch: "main",
+	}
+	fp.created = &sdkmodel.PlatformRepo{
+		Owner: "dst-group", Name: "app", CloneURL: "https://new.gitlab.example/dst-group/app.git", DefaultBranch: "main",
+	}
+	fp.branchesByPath["dst-group/app"] = nil
+	c := prepareMetadataTestCampaign(t, svc, src.ID, tgt.ID, []string{
+		model.MigrationMetadataLabel, model.MigrationMetadataMilestone,
+		model.MigrationMetadataIssue, model.MigrationMetadataIssueComment,
+	})
+
+	fm := svc.migMeta.(*fakeMigrationMetadata)
+	t1 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	fm.seedLabel("src-group", "app", sdkmodel.Label{Name: "bug", Color: "ff0000"})
+	fm.seedMilestone("src-group", "app", sdkmodel.Milestone{Number: "10", Title: "v1.0", State: sdkmodel.MilestoneStateOpen})
+	fm.seedIssue("src-group", "app", sdkmodel.Issue{
+		Number: "1", Title: "Issue one", Body: "body", State: sdkmodel.IssueStateOpen,
+		Labels: []string{"bug"}, Milestone: &sdkmodel.MilestoneRef{Number: "10", Title: "v1.0"}, UpdatedAt: t1,
+	})
+	fm.seedIssueComment("src-group", "app", "1", sdkmodel.IssueComment{ID: 101, Body: "hello"})
+
+	rep, err := svc.PrepareMigration(ctx, c.ID)
+	require.NoError(t, err)
+	require.True(t, rep.Passed, "report: %+v", rep)
+
+	got, err := svc.GetMigrationCampaign(ctx, c.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.MigrationPhaseDualWrite, got.Phase)
+	mrs, err := svc.migrationRepos.ListByCampaign(ctx, c.ID)
+	require.NoError(t, err)
+	require.Len(t, mrs, 1)
+	mr := mrs[0]
+	require.Equal(t, model.MigrationPhaseDualWrite, mr.State)
+
+	// 目标对象齐备。
+	require.Equal(t, 1, fm.labelCount("dst-group", "app"))
+	require.NotNil(t, fm.storedLabel("dst-group", "app", "bug"))
+	require.Equal(t, 1, fm.milestoneCount("dst-group", "app"))
+	require.Equal(t, 1, fm.issueCount("dst-group", "app"))
+	mIssue := getMappingRow(t, svc, model.MigrationObjectIssue, "1")
+	tgtIssue := fm.storedIssue("dst-group", "app", mIssue.TargetNumber)
+	require.NotNil(t, tgtIssue)
+	require.Equal(t, "Issue one", tgtIssue.Title)
+	require.Equal(t, []string{"bug"}, tgtIssue.Labels)
+	require.NotNil(t, tgtIssue.Milestone)
+	comments := fm.issueComments("dst-group", "app", mIssue.TargetNumber)
+	require.Len(t, comments, 1)
+	require.Equal(t, "hello", comments[0].Body)
+	for _, obj := range []struct{ typ, key string }{
+		{model.MigrationObjectLabel, "bug"},
+		{model.MigrationObjectMilestone, "v1.0"},
+		{model.MigrationObjectIssue, "1"},
+		{model.MigrationObjectIssueComment, "101"},
+	} {
+		m := getMappingRow(t, svc, obj.typ, obj.key)
+		require.Equal(t, model.MigrationMappingConverged, m.Status, "mapping %s/%s", obj.typ, obj.key)
+	}
+
+	run := latestMigrationRunByKind(t, svc, c.ID, model.MigrationRunKindSeedMeta)
+	require.NotNil(t, run, "seed_meta run must be recorded")
+	require.Equal(t, model.MigrationRunStatusSuccess, run.Status)
+	require.Equal(t, mr.ID, run.RepoID)
+	require.Equal(t, "seeded", run.Summary)
+}
+
+func TestPrepareMigration_MetadataSeedFailureIsRetryable(t *testing.T) {
+	svc, fp, _ := newMigrationTestService(t)
+	ctx := context.Background()
+	src, tgt, _ := seedMigrationPlatforms(t, svc)
+	fp.repoByPath["src-group/app"] = &sdkmodel.PlatformRepo{
+		Owner: "src-group", Name: "app", CloneURL: "https://old.gitlab.example/src-group/app.git", DefaultBranch: "main",
+	}
+	fp.created = &sdkmodel.PlatformRepo{
+		Owner: "dst-group", Name: "app", CloneURL: "https://new.gitlab.example/dst-group/app.git", DefaultBranch: "main",
+	}
+	fp.branchesByPath["dst-group/app"] = nil
+	c := prepareMetadataTestCampaign(t, svc, src.ID, tgt.ID, []string{model.MigrationMetadataIssue})
+
+	fm := svc.migMeta.(*fakeMigrationMetadata)
+	fm.seedIssue("src-group", "app", sdkmodel.Issue{Number: "1", Title: "Issue one", Body: "body"})
+	fm.setMethodError("CreateIssue", errors.New("boom issue seed"))
+
+	rep, err := svc.PrepareMigration(ctx, c.ID)
+	require.NoError(t, err)
+	require.False(t, rep.Passed)
+	require.Contains(t, rep.Repos[0].Error, "seed metadata")
+	require.Contains(t, rep.Repos[0].Error, "boom issue seed")
+
+	got, err := svc.GetMigrationCampaign(ctx, c.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.MigrationPhasePrepare, got.Phase)
+	mrs, err := svc.migrationRepos.ListByCampaign(ctx, c.ID)
+	require.NoError(t, err)
+	require.Len(t, mrs, 1)
+	mr := mrs[0]
+	require.Equal(t, model.MigrationPhaseFailed, mr.State)
+	failedRun := latestMigrationRunByKind(t, svc, c.ID, model.MigrationRunKindSeedMeta)
+	require.NotNil(t, failedRun)
+	require.Equal(t, model.MigrationRunStatusFailed, failedRun.Status)
+	require.Contains(t, failedRun.Error, "boom issue seed")
+
+	// 清除平台错误后重试:prepare 可重试,元数据种子幂等不重复创建。
+	fm.clearMethodError("CreateIssue")
+	rep2, err := svc.PrepareMigration(ctx, c.ID)
+	require.NoError(t, err)
+	require.True(t, rep2.Passed, "report: %+v", rep2)
+	require.Equal(t, 1, fm.issueCount("dst-group", "app"))
+	require.Equal(t, 1, fm.writeCount("CreateIssue"))
+	finalMR, err := svc.migrationRepos.Get(ctx, mr.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.MigrationPhaseDualWrite, finalMR.State)
+	okRun := latestMigrationRunByKind(t, svc, c.ID, model.MigrationRunKindSeedMeta)
+	require.NotNil(t, okRun)
+	require.Equal(t, model.MigrationRunStatusSuccess, okRun.Status)
+}
+
+func TestPrepareMigration_WikiPageEnablesTaskSyncWiki(t *testing.T) {
+	t.Run("creates task with sync_wiki", func(t *testing.T) {
+		svc, fp, _ := newMigrationTestService(t)
+		ctx := context.Background()
+		src, tgt, _ := seedMigrationPlatforms(t, svc)
+		fp.repoByPath["src-group/app"] = &sdkmodel.PlatformRepo{
+			Owner: "src-group", Name: "app", CloneURL: "https://old.gitlab.example/src-group/app.git", DefaultBranch: "main",
+		}
+		fp.created = &sdkmodel.PlatformRepo{
+			Owner: "dst-group", Name: "app", CloneURL: "https://new.gitlab.example/dst-group/app.git", DefaultBranch: "main",
+		}
+		fp.branchesByPath["dst-group/app"] = nil
+		c := prepareMetadataTestCampaign(t, svc, src.ID, tgt.ID, []string{model.MigrationMetadataWikiPage})
+		fm := svc.migMeta.(*fakeMigrationMetadata)
+
+		rep, err := svc.PrepareMigration(ctx, c.ID)
+		require.NoError(t, err)
+		require.True(t, rep.Passed, "report: %+v", rep)
+
+		mrs, err := svc.migrationRepos.ListByCampaign(ctx, c.ID)
+		require.NoError(t, err)
+		require.Len(t, mrs, 1)
+		task, err := svc.GetTask(ctx, mrs[0].SyncTaskKey)
+		require.NoError(t, err)
+		require.True(t, task.SyncWiki, "wiki_page metadata must enable SyncWiki on hosted task")
+		require.Empty(t, fm.callLog, "wiki_page must not call platform metadata APIs")
+		run := latestMigrationRunByKind(t, svc, c.ID, model.MigrationRunKindSeedMeta)
+		require.NotNil(t, run)
+		require.Equal(t, model.MigrationRunStatusSuccess, run.Status)
+	})
+
+	t.Run("updates existing task sync_wiki", func(t *testing.T) {
+		svc, fp, _ := newMigrationTestService(t)
+		ctx := context.Background()
+		src, tgt, _ := seedMigrationPlatforms(t, svc)
+		fp.repoByPath["src-group/app"] = &sdkmodel.PlatformRepo{
+			Owner: "src-group", Name: "app", CloneURL: "https://old.gitlab.example/src-group/app.git", DefaultBranch: "main",
+		}
+		fp.created = &sdkmodel.PlatformRepo{
+			Owner: "dst-group", Name: "app", CloneURL: "https://new.gitlab.example/dst-group/app.git", DefaultBranch: "main",
+		}
+		fp.branchesByPath["dst-group/app"] = nil
+		c := prepareMetadataTestCampaign(t, svc, src.ID, tgt.ID, []string{model.MigrationMetadataWikiPage})
+		mrs, err := svc.migrationRepos.ListByCampaign(ctx, c.ID)
+		require.NoError(t, err)
+		require.Len(t, mrs, 1)
+		existingKey := fmt.Sprintf("mig-%d-%d", c.ID, mrs[0].ID)
+		_, err = svc.CreateTask(ctx, &model.CreateTaskRequest{
+			ProjectID: c.ProjectID, Key: existingKey, Name: "preexisting",
+			SourceRepoKey: "src/app", SourceBranch: "*",
+			TargetRepoKey: "dst/app", TargetBranch: "*",
+			SyncMode: "all", Cron: "*/10 * * * *", ForcePushPolicy: "allow",
+		})
+		require.NoError(t, err)
+
+		rep, err := svc.PrepareMigration(ctx, c.ID)
+		require.NoError(t, err)
+		require.True(t, rep.Passed, "report: %+v", rep)
+
+		_, total, err := svc.ListTasks(ctx, "", 0, 10)
+		require.NoError(t, err)
+		require.Equal(t, int64(1), total, "existing task must be reused, not duplicated")
+		task, err := svc.GetTask(ctx, existingKey)
+		require.NoError(t, err)
+		require.True(t, task.SyncWiki, "existing task must be updated to SyncWiki=true")
+		mrs2, err := svc.migrationRepos.ListByCampaign(ctx, c.ID)
+		require.NoError(t, err)
+		require.Len(t, mrs2, 1)
+		require.Equal(t, existingKey, mrs2[0].SyncTaskKey)
+	})
+}
+
+func TestPrepareMigration_MetadataSeedDegradedSummary(t *testing.T) {
+	svc, fp, _ := newMigrationTestService(t)
+	ctx := context.Background()
+	src, tgt, _ := seedMigrationPlatforms(t, svc)
+	fp.repoByPath["src-group/app"] = &sdkmodel.PlatformRepo{
+		Owner: "src-group", Name: "app", CloneURL: "https://old.gitlab.example/src-group/app.git", DefaultBranch: "main",
+	}
+	fp.created = &sdkmodel.PlatformRepo{
+		Owner: "dst-group", Name: "app", CloneURL: "https://new.gitlab.example/dst-group/app.git", DefaultBranch: "main",
+	}
+	fp.branchesByPath["dst-group/app"] = nil
+	c := prepareMetadataTestCampaign(t, svc, src.ID, tgt.ID, []string{model.MigrationMetadataPullRequest})
+	fm := svc.migMeta.(*fakeMigrationMetadata)
+	fm.seedCR("src-group", "app", sdkmodel.ChangeRequest{
+		Number: "1", Title: "Draft MR", State: sdkmodel.CRStateOpened, Draft: true,
+		SourceBranch: "feat/draft", TargetBranch: "main",
+	})
+
+	rep, err := svc.PrepareMigration(ctx, c.ID)
+	require.NoError(t, err)
+	require.True(t, rep.Passed, "report: %+v", rep)
+	require.Len(t, fm.bucket("dst-group", "app").crs, 1)
+	run := latestMigrationRunByKind(t, svc, c.ID, model.MigrationRunKindSeedMeta)
+	require.NotNil(t, run)
+	require.Equal(t, model.MigrationRunStatusSuccess, run.Status)
+	require.Contains(t, run.Summary, "draft")
+	require.Contains(t, run.Summary, "!1")
 }

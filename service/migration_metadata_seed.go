@@ -30,8 +30,12 @@ func (s *Service) runSeedRepoMetadata(ctx context.Context, c *model.MigrationCam
 	return e, nil
 }
 
-// seedAll 按策略类型执行种子;issue/pull_request 需要引用 label/milestone,
-// 因此即使未显式请求 label/milestone 类型也会先确保其存在。
+// seedAll 按策略类型执行种子,顺序固定:
+// labels → milestones → issues+change requests(交错,含各自评论/备注) →
+// releases → settings → protected branches → members。
+// issue/pull_request 需要引用 label/milestone,因此即使未显式请求
+// label/milestone 类型也会先确保其存在。wiki_page 不通过 API 种子
+// (由 prepare 的托管 SyncTask.SyncWiki 开关承载)。
 func (e *metaSync) seedAll(ctx context.Context) error {
 	if err := e.requireMeta(); err != nil {
 		return err
@@ -41,7 +45,12 @@ func (e *metaSync) seedAll(ctx context.Context) error {
 	needPRs := model.HasMigrationMetadataType(types, model.MigrationMetadataPullRequest)
 	needLabels := model.HasMigrationMetadataType(types, model.MigrationMetadataLabel) || needIssues || needPRs
 	needMilestones := model.HasMigrationMetadataType(types, model.MigrationMetadataMilestone) || needIssues || needPRs
-	needComments := model.HasMigrationMetadataType(types, model.MigrationMetadataIssueComment)
+	needIssueComments := model.HasMigrationMetadataType(types, model.MigrationMetadataIssueComment)
+	needCRComments := model.HasMigrationMetadataType(types, model.MigrationMetadataCRComment)
+	needReleases := model.HasMigrationMetadataType(types, model.MigrationMetadataRelease)
+	needSettings := model.HasMigrationMetadataType(types, model.MigrationMetadataSetting)
+	needProtections := model.HasMigrationMetadataType(types, model.MigrationMetadataProtectedBranch)
+	needMembers := model.HasMigrationMetadataType(types, model.MigrationMetadataMember)
 
 	if needLabels {
 		if err := e.seedLabels(ctx); err != nil {
@@ -53,9 +62,29 @@ func (e *metaSync) seedAll(ctx context.Context) error {
 			return errors.Wrap(err, "seed milestones")
 		}
 	}
-	if needIssues {
-		if err := e.seedIssuesAndComments(ctx, needComments); err != nil {
-			return errors.Wrap(err, "seed issues")
+	if needIssues || needPRs {
+		if err := e.seedIssuesAndCRs(ctx, needIssues, needPRs, needIssueComments, needCRComments); err != nil {
+			return errors.Wrap(err, "seed issues and change requests")
+		}
+	}
+	if needReleases {
+		if err := e.seedReleases(ctx); err != nil {
+			return errors.Wrap(err, "seed releases")
+		}
+	}
+	if needSettings {
+		if err := e.seedSettings(ctx); err != nil {
+			return errors.Wrap(err, "seed settings")
+		}
+	}
+	if needProtections {
+		if err := e.seedProtectedBranches(ctx); err != nil {
+			return errors.Wrap(err, "seed protected branches")
+		}
+	}
+	if needMembers {
+		if err := e.seedMembers(ctx); err != nil {
+			return errors.Wrap(err, "seed members")
 		}
 	}
 	return nil

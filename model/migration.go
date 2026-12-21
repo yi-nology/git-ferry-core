@@ -26,6 +26,7 @@ const MigrationRepoStatePending = "pending"
 const (
 	MigrationRunKindPreflight = "preflight"
 	MigrationRunKindSeedGit   = "seed_git"
+	MigrationRunKindSeedMeta  = "seed_meta"
 	MigrationRunKindVerify    = "verify"
 	MigrationRunKindCutover   = "cutover"
 	MigrationRunKindRollback  = "rollback"

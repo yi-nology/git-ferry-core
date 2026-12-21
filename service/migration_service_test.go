@@ -358,21 +358,51 @@ func TestPrepareMigration_SeedsGitAndWiresWebhook(t *testing.T) {
 	require.Nil(t, rep2)
 }
 
-func TestPrepareMigration_RejectsMetadataTypesInM1(t *testing.T) {
+func TestCreateMigrationCampaign_RejectsInvalidMetadataTypes(t *testing.T) {
+	svc, _, _ := newMigrationTestService(t)
+	ctx := context.Background()
+	src, tgt, _ := seedMigrationPlatforms(t, svc)
+
+	cases := [][]string{
+		{"bogus"},
+		{model.MigrationMetadataIssueComment},
+		{model.MigrationMetadataCRComment},
+	}
+	for _, types := range cases {
+		_, err := svc.CreateMigrationCampaign(ctx, &model.CreateMigrationCampaignRequest{
+			ProjectID: 1, Name: "bad-meta", SourcePlatformID: src.ID, TargetPlatformID: tgt.ID,
+			MetadataTypes: types, CallbackURL: "https://ferry.example/hook",
+		})
+		require.Error(t, err, "metadata types %v must be rejected", types)
+		require.ErrorIs(t, err, ErrMigrationInvalid)
+		require.Equal(t, ErrorClassValidation, Classify(err))
+	}
+}
+
+func TestPrepareMigration_RejectsInvalidMetadataTypes(t *testing.T) {
 	svc, fp, _ := newMigrationTestService(t)
 	ctx := context.Background()
 	src, tgt, _ := seedMigrationPlatforms(t, svc)
 	fp.repoByPath["src-group/app"] = &sdkmodel.PlatformRepo{Owner: "src-group", Name: "app", DefaultBranch: "main"}
-	c, err := svc.CreateMigrationCampaign(ctx, &model.CreateMigrationCampaignRequest{
-		ProjectID: 1, Name: "m1", SourcePlatformID: src.ID, TargetPlatformID: tgt.ID,
-		MetadataTypes: []string{"issue"}, CallbackURL: "https://ferry.example/hook",
-	})
+	c := createMigrationCampaignWithRepo(t, svc, src.ID, tgt.ID)
+
+	// 模拟活动策略被写成非法元数据类型(旧数据/手工改库):Prepare 必须按参数校验错误拒绝。
+	policy, err := model.ParseMigrationPolicy(c.Policy)
 	require.NoError(t, err)
-	_, err = svc.AddMigrationRepo(ctx, c.ID, &model.AddMigrationRepoRequest{SourceRepoKey: "src/app", TargetOwner: "dst-group", TargetName: "app"})
+	policy.MetadataTypes = []string{"bogus"}
+	raw, err := policy.Marshal()
 	require.NoError(t, err)
+	require.NoError(t, svc.migrationCampaigns.UpdateFields(ctx, c.ID, map[string]any{"policy": raw}))
 
 	_, err = svc.PrepareMigration(ctx, c.ID)
-	require.ErrorIs(t, err, ErrMigrationMetadataUnsupported)
+	require.Error(t, err)
+	require.ErrorIs(t, err, ErrMigrationInvalid)
+	require.Equal(t, ErrorClassValidation, Classify(err))
+	require.Contains(t, err.Error(), "bogus")
+	require.Empty(t, fp.webhooks, "invalid metadata types must fail before wiring")
+	got, err := svc.GetMigrationCampaign(ctx, c.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.MigrationPhasePrepare, got.Phase)
 }
 
 func TestPrepareMigration_RejectsNonEmptyTarget(t *testing.T) {
