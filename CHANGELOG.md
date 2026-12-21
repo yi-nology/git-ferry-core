@@ -2,6 +2,58 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [v0.85.0] - 2026-12-21
+
+### Added
+
+- **仓库搬迁双写 M2 元数据双写**（设计 `git-ferry/docs/design/migration-dual-write-design.md`）：
+  - **模型与 schema v27**：新增 `migration_waivers`（唯一键 `(repo_id, category, key)`）
+    与 `migration_repos.event_watermark`；`migration_mappings` 对象类型扩至元数据对象
+    （`issue_comment` / `cr_comment` / `release` / `wiki_page` / `label` / `milestone` /
+    `protected_branch` / `member`）；`ValidateMigrationMetadataTypes` 校验 11 类及依赖
+    （`issue_comment`→`issue`、`cr_comment`→`pull_request`；空列表仍为纯 Git 双写）。
+  - **元数据种子/收敛引擎**：按依赖顺序种子 label / milestone / issue+评论 / MR+评论 /
+    release / settings / protected_branch / member（issue 与 MR 按源 IID 交错）；
+    `pending → converged` 映射断点续跑与目标对象收养；merged MR 映射为 closed 并补
+    幂等镜像说明；draft MR 降级为非草稿、系统备注跳过、release assets 不复制、
+    description 无法清空等降级说明入 run 摘要/报告；`wiki_page` 经托管任务
+    `SyncTask.SyncWiki` 承载；成员按 `member_map`/同名兜底在双写期设 `read`，目标
+    查无用户降级跳过且不留失败映射。
+  - **持久事件流水线**：webhook 接收 hook 入队 `migration_event_jobs`（`(repo_id,
+    event_id)` 唯一）+ 按 `event_watermark` 的补偿扫描器；worker CAS 认领/租约/退避
+    重试/耗尽（`exhausted`，单作业事件 2m、回扫 30m 超时与租约；停机归还认领且不扣
+    尝试次数）；`WithMigrationWorkerEnabled` 生命周期选项（默认随 `NewService` 启动，
+    随 `bgCtx`/`wg` 停机回收）。
+  - **周期回扫与删除传播**：`SweepMigrationRepo` / `scheduleDueMigrationSweeps`
+    （活动锁串行、跳过已有活跃回扫）；修复目标侧人工漂移、推进 `metadata_watermark`；
+    源删除按 `propagate_deletes` 关闭目标 issue/MR、删除评论/备注/release，其余对象
+    （label/milestone/protected_branch/member）仅告警；sweep 摘要区分 drift `warnings`
+    与 `degraded`（degraded 不触发 drift outbox）。
+  - **元数据 Parity 与豁免**：逐类型内容/指纹/映射对齐检查与 issue/MR IID 对齐
+    （`iid` 不可豁免）；`unsupported` 警告（`system_notes`、`draft/*`、
+    `release_assets/*`、`wiki/refs`）；`Add/List/DeleteMigrationWaiver` 将可豁免类
+    `fail` 转 `warn`（`mapping/iid/refs` 禁止豁免），verify 与 cutover 最终门禁共用
+    同一校验入口。
+  - **cutover 元数据闭环**：冻结后重跑完整 Parity（含豁免）作为最终门禁；启用目标前按
+    已收敛 `member` 映射恢复源当前角色（两阶段计划、失败确定性补偿回 `read`、映射
+    成员缺失时 fail-closed 回滚）；仅在角色恢复与 `target_writable` 持久化均成功后
+    发布 `migration.parity_passed`，失败路径发布 `migration.parity_failed`。
+  - **Outbox**：新增 `migration.parity_passed` / `migration.parity_failed` /
+    `migration.drift` 主题并持久化 `outbox_events`（`TaskKey="migration:<campaign_key>"`、
+    `RunID=0`）。边界：core 分发器尚无迁移主题分支、壳层通知未接线，当前仅落库。
+  - **Service 与错误分类**：新增 `ListMigrationRepos` / `GetMigrationRepo`、
+    `SweepMigrationRepo`、豁免方法与 `ErrMigrationConflict` 分类；`AddMigrationRepo` /
+    `PrepareMigration` 拒绝同一源仓被多个非终态活动绑定；prepare 在 Git 种子前初始化
+    `event_watermark`（历史事件不回放，种子期间事件由扫描补齐）。
+  - **依赖与测试**：依赖 `go-git-platform v1.18.0`（`IssueComment.System`；发版时升级
+    `go.mod`，开发期经 `go.work` 联调）。新增 schema v27、 waiver/event-job 仓储、
+    元数据指纹/Parity、种子/事件/回扫/worker/豁免/cutover 角色恢复测试。
+
+### Changed
+
+- **移除 M1 `metadata_types` 拒绝闸门**：非空列表经 `ValidateMigrationMetadataTypes`
+  校验后启用 M2 元数据双写；非法类型或缺依赖仍按校验错误（400）拒绝。
+
 ## [v0.84.0] - 2026-12-21
 
 ### Added
