@@ -20,7 +20,7 @@ require (
 	github.com/redis/go-redis/v9 v9.24.1
 	github.com/sergi/go-diff v1.4.5
 	github.com/stretchr/testify v1.12.1
-	github.com/yi-nology/go-git-platform v1.18.0
+	github.com/yi-nology/go-git-platform v1.18.1
 	golang.org/x/crypto v0.62.0
 	golang.org/x/mod v0.44.0
 	golang.org/x/tools v0.54.0
@@ -52,7 +52,7 @@ require (
 	github.com/go-logr/stdr v1.2.2 // indirect
 	github.com/go-openapi/core/json v0.0.5 // indirect
 	github.com/go-openapi/errors v0.22.9 // indirect
-	github.com/go-openapi/go-yaml v0.0.7 // indirect
+	github.com/go-openapi/go-yaml v0.0.8 // indirect
 	github.com/go-openapi/jsonpointer v1.0.4 // indirect
 	github.com/go-openapi/strfmt v0.28.1 // indirect
 	github.com/go-openapi/swag v0.31.0 // indirect
@@ -68,7 +68,7 @@ require (
 	github.com/go-openapi/swag/typeutils v0.31.0 // indirect
 	github.com/go-openapi/swag/yamlutils v0.31.0 // indirect
 	github.com/go-sql-driver/mysql v1.11.0 // indirect
-	github.com/go-viper/mapstructure/v2 v2.5.0 // indirect
+	github.com/go-viper/mapstructure/v2 v2.6.0 // indirect
 	github.com/golang/groupcache v0.0.0-20241129210726-2c02b8208cf8 // indirect
 	github.com/google/go-github/v93 v93.0.0 // indirect
 	github.com/google/go-querystring v1.2.0 // indirect
@@ -97,7 +97,7 @@ require (
 	github.com/skeema/knownhosts v1.3.3 // indirect
 	github.com/xanzy/ssh-agent v0.3.3 // indirect
 	github.com/yi-nology/go-gitcode v0.18.0 // indirect
-	github.com/yi-nology/go-gongfeng v0.7.2 // indirect
+	github.com/yi-nology/go-gongfeng v0.7.3 // indirect
 	github.com/yuin/gopher-lua v1.1.2 // indirect
 	gitlab.com/gitlab-org/api/client-go/v3 v3.70.0 // indirect
 	go.opentelemetry.io/auto/sdk v1.2.2 // indirect

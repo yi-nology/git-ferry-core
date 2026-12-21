@@ -2,6 +2,20 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [v0.85.1] - 2026-12-21
+
+### Fixed
+
+- **修复 v0.85.0 CI lint 失败**：迁移元数据 parity 去掉多余的 `fmt.Sprintf("body mismatch")`（S1039）；
+  `fakeMigrationMetadata` 删除未使用的 `callCount` / `releaseCount` 测试 helper（unused）。
+
+### Changed
+
+- **三方依赖全量升级到最新兼容版**：`github.com/yi-nology/go-git-platform`
+  v1.18.0 → v1.18.1、`github.com/yi-nology/go-gongfeng` v0.7.2 → v0.7.3、
+  `github.com/go-openapi/go-yaml` v0.0.7 → v0.0.8、`github.com/go-viper/mapstructure/v2`
+  v2.5.0 → v2.6.0；`GOWORK=off go test ./...` / `go vet ./...` 全绿。
+
 ## [v0.85.0] - 2026-12-21
 
 ### Added
