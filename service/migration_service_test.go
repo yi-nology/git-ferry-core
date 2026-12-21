@@ -384,6 +384,22 @@ func TestPrepareMigration_RejectsNonEmptyTarget(t *testing.T) {
 	require.Contains(t, rep.Repos[0].Error, "not empty")
 	got, _ := svc.GetMigrationCampaign(ctx, c.ID)
 	require.Equal(t, model.MigrationPhasePrepare, got.Phase)
+
+	// 重试仍须被空仓闸门拒绝:target_repo_key 已持久化不得绕过校验,
+	// 且失败路径不得创建任务/webhook/规则。
+	rep2, err := svc.PrepareMigration(ctx, c.ID)
+	require.NoError(t, err)
+	require.False(t, rep2.Passed)
+	require.Contains(t, rep2.Repos[0].Error, "not empty")
+	_, total, err := svc.ListTasks(ctx, "", 0, 10)
+	require.NoError(t, err)
+	require.Zero(t, total, "rejected prepare must not create sync task")
+	require.Empty(t, fp.webhooks, "rejected prepare must not create source webhook")
+	rules, err := svc.ListRules(ctx, "src/app")
+	require.NoError(t, err)
+	require.Empty(t, rules, "rejected prepare must not create webhook rule")
+	got, _ = svc.GetMigrationCampaign(ctx, c.ID)
+	require.Equal(t, model.MigrationPhasePrepare, got.Phase)
 }
 
 // errMigrationGitSyncer 给 fakeMigrationGitSyncer 注入可切换的种子执行错误。

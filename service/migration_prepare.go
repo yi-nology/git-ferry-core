@@ -100,9 +100,13 @@ func (s *Service) prepareRepo(ctx context.Context, c *model.MigrationCampaign, p
 }
 
 func (s *Service) prepareRepoSteps(ctx context.Context, c *model.MigrationCampaign, policy model.MigrationPolicy, mr *model.MigrationRepo, srcPlat, tgtPlat *model.Platform) error {
-	// firstAttempt 标记目标仓尚未由本搬迁绑定:仅首次尝试校验目标仓为空;
-	// 重试时目标可能已被部分种子写入,跳过空仓闸门由全量种子同步收敛。
-	firstAttempt := mr.TargetRepoKey == ""
+	// targetBound 标记目标仓是否已由本搬迁绑定(未绑定则创建平台仓 + 本地 Repo 记录)。
+	targetBound := mr.TargetRepoKey != ""
+	// skipEmptyTargetGate 仅在已创建同步任务时跳过空仓闸门:sync_task_key 只在
+	// 首次空仓闸门通过后、种子执行前持久化,因此被非空闸门拒绝的重试(仍为空)
+	// 必须再次校验,不能仅凭已持久化的 target_repo_key 绕过;而部分种子失败后
+	// 的重试(SyncTaskKey 非空)跳过校验由全量种子同步收敛。
+	skipEmptyTargetGate := mr.SyncTaskKey != ""
 
 	// 1) 源仓预检:存在、未归档、属于源平台。
 	srcRepo, err := s.GetRepo(ctx, mr.SourceRepoKey)
@@ -120,8 +124,8 @@ func (s *Service) prepareRepoSteps(ctx context.Context, c *model.MigrationCampai
 		return errors.New("source repo is archived")
 	}
 
-	// 2) 目标仓:已绑定则复用(重试跳过空仓校验);未绑定则创建平台仓 + 本地 Repo 记录。
-	if firstAttempt {
+	// 2) 目标仓:已绑定则复用;未绑定则创建平台仓 + 本地 Repo 记录。
+	if !targetBound {
 		created, cerr := s.migPlatform.CreateRepo(ctx, tgtPlat, mr.TargetOwner, mr.TargetName)
 		if cerr != nil {
 			// 平台建仓失败:上次尝试可能已在平台侧建成功但本地绑定未落库;
@@ -132,12 +136,19 @@ func (s *Service) prepareRepoSteps(ctx context.Context, c *model.MigrationCampai
 			}
 			created = existing
 		}
-		local, lerr := s.CreateRepo(ctx, &model.CreateRepoRequest{
-			ProjectID: c.ProjectID, Name: mr.TargetName,
-			RemoteURL: created.CloneURL, PlatformID: tgtPlat.ID,
-		})
-		if lerr != nil {
-			return errors.Wrap(lerr, "create target repo record")
+		var local *model.Repo
+		if existing, ferr := s.repos.repoRepository.FindByCloneURL(created.CloneURL); ferr == nil && existing != nil {
+			// 本地 Repo 记录已存在(上次仅绑定落库失败):复用,避免重复建记录。
+			local = existing
+		} else {
+			var lerr error
+			local, lerr = s.CreateRepo(ctx, &model.CreateRepoRequest{
+				ProjectID: c.ProjectID, Name: mr.TargetName,
+				RemoteURL: created.CloneURL, PlatformID: tgtPlat.ID,
+			})
+			if lerr != nil {
+				return errors.Wrap(lerr, "create target repo record")
+			}
 		}
 		mr.TargetRepoKey = local.Key
 		if err := s.migrationRepos.UpdateFields(ctx, mr.ID, map[string]any{
@@ -150,7 +161,7 @@ func (s *Service) prepareRepoSteps(ctx context.Context, c *model.MigrationCampai
 	if err != nil {
 		return errors.Wrap(err, "load target repo")
 	}
-	if firstAttempt {
+	if !skipEmptyTargetGate {
 		branches, err := s.migPlatform.ListBranches(ctx, tgtPlat, tgtRepo.PlatformOwner, tgtRepo.PlatformRepo)
 		if err != nil {
 			return errors.Wrap(err, "list target branches")
