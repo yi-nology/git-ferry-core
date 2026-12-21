@@ -3,7 +3,9 @@ package service
 import (
 	"context"
 	"testing"
+	"time"
 
+	"github.com/oekit/pkg/errors"
 	"github.com/stretchr/testify/require"
 
 	"github.com/yi-nology/git-ferry-core/model"
@@ -72,4 +74,199 @@ func TestCreateMigrationCampaign_RejectsNonGitLab(t *testing.T) {
 	})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "GitLab -> GitLab")
+}
+
+func TestCreateMigrationCampaign_RejectsSameGitLabInstance(t *testing.T) {
+	svc, _, _ := newMigrationTestService(t)
+	ctx := context.Background()
+	p1 := &model.Platform{Key: "gl-1", Name: "gl-1", Type: model.PlatformTypeGitLab,
+		InstanceURL: "gitlab.example", APIURL: "https://gitlab.example/api/v4"}
+	p2 := &model.Platform{Key: "gl-2", Name: "gl-2", Type: model.PlatformTypeGitLab,
+		InstanceURL: "gitlab.example", APIURL: "https://gitlab.example/api/v4"}
+	require.NoError(t, svc.db.Create(p1).Error)
+	require.NoError(t, svc.db.Create(p2).Error)
+	require.NotEqual(t, p1.ID, p2.ID)
+
+	_, err := svc.CreateMigrationCampaign(ctx, &model.CreateMigrationCampaignRequest{
+		Name: "same-instance", SourcePlatformID: p1.ID, TargetPlatformID: p2.ID,
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "same GitLab instance")
+}
+
+func TestCreateMigrationCampaign_RejectsUnsupportedSeedStrategy(t *testing.T) {
+	svc, _, _ := newMigrationTestService(t)
+	ctx := context.Background()
+	src, tgt, _ := seedMigrationPlatforms(t, svc)
+
+	_, err := svc.CreateMigrationCampaign(ctx, &model.CreateMigrationCampaignRequest{
+		Name: "bad-seed", SourcePlatformID: src.ID, TargetPlatformID: tgt.ID,
+		SeedStrategy: "gitlab_native_import",
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "seed_strategy")
+	require.Contains(t, err.Error(), "gitlab_native_import")
+}
+
+func TestAddMigrationRepo_RejectsNonPreparePhase(t *testing.T) {
+	svc, _, _ := newMigrationTestService(t)
+	ctx := context.Background()
+	src, tgt, repo := seedMigrationPlatforms(t, svc)
+	c, err := svc.CreateMigrationCampaign(ctx, &model.CreateMigrationCampaignRequest{
+		ProjectID: 1, Name: "m1", SourcePlatformID: src.ID, TargetPlatformID: tgt.ID,
+	})
+	require.NoError(t, err)
+	require.NoError(t, svc.setCampaignPhase(ctx, c, model.MigrationPhaseDualWrite))
+
+	_, err = svc.AddMigrationRepo(ctx, c.ID, &model.AddMigrationRepoRequest{
+		SourceRepoKey: repo.Key, TargetOwner: "dst-group", TargetName: "app",
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "phase=prepare")
+}
+
+func TestAddMigrationRepo_RejectsRepoFromOtherPlatform(t *testing.T) {
+	svc, _, _ := newMigrationTestService(t)
+	ctx := context.Background()
+	src, tgt, _ := seedMigrationPlatforms(t, svc)
+	other := &model.Platform{Key: "other-gl", Name: "other", Type: model.PlatformTypeGitLab,
+		InstanceURL: "other.gitlab.example", APIURL: "https://other.gitlab.example/api/v4"}
+	require.NoError(t, svc.db.Create(other).Error)
+	foreign := &model.Repo{Key: "other/thing", ProjectID: 1, Name: "thing", PlatformID: other.ID,
+		Platform: model.PlatformTypeGitLab, PlatformOwner: "other", PlatformRepo: "thing"}
+	require.NoError(t, svc.db.Create(foreign).Error)
+
+	c, err := svc.CreateMigrationCampaign(ctx, &model.CreateMigrationCampaignRequest{
+		ProjectID: 1, Name: "m1", SourcePlatformID: src.ID, TargetPlatformID: tgt.ID,
+	})
+	require.NoError(t, err)
+
+	_, err = svc.AddMigrationRepo(ctx, c.ID, &model.AddMigrationRepoRequest{
+		SourceRepoKey: foreign.Key, TargetOwner: "dst-group", TargetName: "thing",
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "campaign source platform")
+}
+
+func TestSetCampaignPhase(t *testing.T) {
+	svc, _, _ := newMigrationTestService(t)
+	ctx := context.Background()
+	src, tgt, _ := seedMigrationPlatforms(t, svc)
+	c, err := svc.CreateMigrationCampaign(ctx, &model.CreateMigrationCampaignRequest{
+		ProjectID: 1, Name: "m1", SourcePlatformID: src.ID, TargetPlatformID: tgt.ID,
+	})
+	require.NoError(t, err)
+	require.Nil(t, c.StartedAt)
+
+	// 非法转换:prepare -> verifying 被拒绝,内存/DB 状态不变。
+	require.Error(t, svc.setCampaignPhase(ctx, c, model.MigrationPhaseVerifying))
+	require.Equal(t, model.MigrationPhasePrepare, c.Phase)
+	reloaded, err := svc.GetMigrationCampaign(ctx, c.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.MigrationPhasePrepare, reloaded.Phase)
+
+	// 合法转换:prepare -> dual_write 设置 StartedAt 并落库。
+	require.NoError(t, svc.setCampaignPhase(ctx, c, model.MigrationPhaseDualWrite))
+	require.Equal(t, model.MigrationPhaseDualWrite, c.Phase)
+	require.NotNil(t, c.StartedAt)
+	started := *c.StartedAt
+	reloaded, err = svc.GetMigrationCampaign(ctx, c.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.MigrationPhaseDualWrite, reloaded.Phase)
+	require.NotNil(t, reloaded.StartedAt)
+
+	// 同态幂等:不报错、不覆盖 StartedAt。
+	require.NoError(t, svc.setCampaignPhase(ctx, c, model.MigrationPhaseDualWrite))
+	require.Equal(t, started, *c.StartedAt)
+
+	// 合法链路到 completed:设置 CompletedAt。
+	require.NoError(t, svc.setCampaignPhase(ctx, c, model.MigrationPhaseVerifying))
+	require.NoError(t, svc.setCampaignPhase(ctx, c, model.MigrationPhaseCutover))
+	require.NoError(t, svc.setCampaignPhase(ctx, c, model.MigrationPhaseCompleted))
+	require.Equal(t, model.MigrationPhaseCompleted, c.Phase)
+	require.NotNil(t, c.CompletedAt)
+	reloaded, err = svc.GetMigrationCampaign(ctx, c.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.MigrationPhaseCompleted, reloaded.Phase)
+	require.NotNil(t, reloaded.CompletedAt)
+}
+
+func TestMigrationRunStartAndFinish(t *testing.T) {
+	svc, _, _ := newMigrationTestService(t)
+	ctx := context.Background()
+
+	run, err := svc.startMigrationRun(ctx, 7, 3, model.MigrationRunKindSeedGit, "manual", "seeding")
+	require.NoError(t, err)
+	require.NotZero(t, run.ID)
+	require.Equal(t, model.MigrationRunStatusRunning, run.Status)
+	require.NotNil(t, run.StartedAt)
+
+	svc.finishMigrationRun(ctx, run, model.MigrationRunStatusSuccess, "done", nil)
+	require.Equal(t, model.MigrationRunStatusSuccess, run.Status)
+	require.Equal(t, "done", run.Summary)
+	require.NotNil(t, run.FinishedAt)
+	require.Empty(t, run.Error)
+	require.GreaterOrEqual(t, run.DurationMs, int64(0))
+
+	failed, err := svc.startMigrationRun(ctx, 7, 3, model.MigrationRunKindVerify, "manual", "verify")
+	require.NoError(t, err)
+	require.Equal(t, model.MigrationRunStatusRunning, failed.Status)
+	require.NotNil(t, failed.StartedAt)
+	svc.finishMigrationRun(ctx, failed, model.MigrationRunStatusFailed, "", errors.New("boom"))
+	require.Equal(t, model.MigrationRunStatusFailed, failed.Status)
+	require.Equal(t, "verify", failed.Summary)
+	require.Equal(t, "boom", failed.Error)
+	require.NotNil(t, failed.FinishedAt)
+	require.GreaterOrEqual(t, failed.DurationMs, int64(0))
+
+	runs, total, err := svc.ListMigrationRuns(ctx, 7, 3, 0, 10)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), total)
+	require.Len(t, runs, 2)
+	require.Equal(t, model.MigrationRunStatusFailed, runs[0].Status)
+	require.Equal(t, "boom", runs[0].Error)
+	require.Equal(t, model.MigrationRunStatusSuccess, runs[1].Status)
+}
+
+func TestWaitTaskRunSuccess_TerminalFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status string
+	}{
+		{name: "partial", status: model.StatusPartial},
+		{name: "unknown", status: model.StatusUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, _, _ := newMigrationTestService(t)
+			taskKey := "mig-task-" + tc.name
+			require.NoError(t, svc.db.Create(&model.SyncRun{
+				TaskKey: taskKey, TriggerSource: "manual", Status: tc.status,
+				ErrorMessage: "push result undetermined",
+			}).Error)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			start := time.Now()
+			err := svc.waitTaskRunSuccess(ctx, taskKey, time.Now().Add(-time.Minute))
+			require.Error(t, err)
+			require.NotErrorIs(t, err, context.DeadlineExceeded)
+			require.Contains(t, err.Error(), tc.status)
+			require.Contains(t, err.Error(), "push result undetermined")
+			require.Less(t, time.Since(start), time.Second)
+		})
+	}
+}
+
+func TestWaitTaskRunSuccess_Success(t *testing.T) {
+	svc, _, _ := newMigrationTestService(t)
+	taskKey := "mig-task-ok"
+	require.NoError(t, svc.db.Create(&model.SyncRun{
+		TaskKey: taskKey, TriggerSource: "manual", Status: model.StatusSuccess,
+	}).Error)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	require.NoError(t, svc.waitTaskRunSuccess(ctx, taskKey, time.Now().Add(-time.Minute)))
+	require.Less(t, time.Since(start), time.Second)
 }

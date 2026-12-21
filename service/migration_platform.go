@@ -185,8 +185,8 @@ func (s *Service) waitTaskRunSuccess(ctx context.Context, taskKey string, since 
 			switch r.Status {
 			case model.StatusSuccess:
 				return nil
-			case model.StatusFailed:
-				return errors.Newf("migration sync task %s failed: %s", taskKey, r.ErrorMessage)
+			case model.StatusFailed, model.StatusPartial, model.StatusUnknown:
+				return errors.Newf("migration sync task %s ended with status %s (terminal failure): %s", taskKey, r.Status, r.ErrorMessage)
 			}
 		}
 		select {
