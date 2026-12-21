@@ -11,8 +11,10 @@ import (
 	"github.com/oekit/logx"
 
 	"github.com/oekit/concurrency/async"
+	"github.com/oekit/concurrency/syncx"
 	"github.com/oekit/core/lifecycle"
 	oekiterrors "github.com/oekit/pkg/errors"
+	"github.com/oekit/redisx"
 	"github.com/yi-nology/git-ferry-core/executor"
 	"github.com/yi-nology/git-ferry-core/lock"
 	"github.com/yi-nology/git-ferry-core/model"
@@ -72,6 +74,12 @@ type Service struct {
 	migPlatform migrationPlatform
 	migGit      migrationGitSyncer
 	migOps      migrationOps
+	// migrationLocks 进程内搬迁活动锁:Prepare/Verify/Cutover/Rollback 按 campaign 串行。
+	migrationLocks     *syncx.KeyedGate
+	migrationLocksOnce sync.Once
+	// migrationLocker 配 redis 时提供跨实例互斥;migrationLockClient 由 Stop 统一关闭。
+	migrationLocker     remoteLocker
+	migrationLockClient *redisx.Client
 	// reconciles 对账结果存储(reconcile_results,见 reconcile.go);
 	// 仅 reconcile_interval_hours>0 时启用。
 	reconciles *repository.ReconcileRepository
@@ -292,6 +300,14 @@ func NewService(cfg *Config, opts ...Option) (*Service, error) {
 	svc.migPlatform = &sdkMigrationPlatform{svc: svc}
 	svc.migGit = &defaultMigrationGitSyncer{svc: svc}
 	svc.migOps = &sdkMigrationOps{svc: svc}
+	if cfg.Redis.Addr != "" {
+		client, lerr := lock.NewRedisClient(cfg.Redis.Addr, cfg.Redis.Password, cfg.Redis.DB)
+		if lerr != nil {
+			return nil, oekiterrors.Wrap(lerr, "init migration redis lock client failed")
+		}
+		svc.migrationLockClient = client
+		svc.migrationLocker = lock.NewChannelLocker(client.Client())
+	}
 
 	// 触发窗与 guard 同源:配 redis 时共享同一客户端(SET NX EX 跨副本),
 	// 否则进程内。redis 已由 guard ping 过,这里不会再失败。
@@ -365,6 +381,12 @@ func NewService(cfg *Config, opts ...Option) (*Service, error) {
 	if historySvc.lockClient != nil {
 		lc := historySvc.lockClient
 		svc.shutdown.Add("history-redis-lock", func(ctx context.Context) error {
+			return lc.Close(ctx)
+		}, 5*time.Second)
+	}
+	if svc.migrationLockClient != nil {
+		lc := svc.migrationLockClient
+		svc.shutdown.Add("migration-redis-lock", func(ctx context.Context) error {
 			return lc.Close(ctx)
 		}, 5*time.Second)
 	}

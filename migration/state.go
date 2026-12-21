@@ -12,8 +12,8 @@ var allowedTransitions = map[string][]string{
 		model.MigrationPhaseVerifying, // 归档冻结前失败/中止:源仓未被改动,回到 verifying 可重试
 		model.MigrationPhaseFailed, model.MigrationPhaseRolledBack,
 	},
-	model.MigrationPhaseFailed:     {model.MigrationPhaseRolledBack},
-	model.MigrationPhaseRolledBack: {model.MigrationPhasePrepare},
+	model.MigrationPhaseFailed: {model.MigrationPhaseRolledBack},
+	// rolled_back 为终态(设计 §6.6):不得回到 prepare。
 }
 
 // CanTransition 判断阶段转换是否合法;同态转换不合法(由调用方判等跳过)。

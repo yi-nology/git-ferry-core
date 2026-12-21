@@ -57,6 +57,9 @@ var (
 	// 具体文案由 migrationValidationError.Error() 给出。
 	ErrMigrationInvalid = errors.New("migration request invalid")
 
+	// ErrMigrationConflict 搬迁活动并发修改/阶段 CAS 冲突（壳层据此回 409）。
+	ErrMigrationConflict = errors.New("migration campaign conflict")
+
 	// ErrBackupDisabled 冷备未启用(没配 sync.backup_dir)。
 	// 导出以便壳层把它映射成"可读提示"而不是笼统的 500。
 	ErrBackupDisabled = errors.New("backup dir not configured (sync.backup_dir)")
@@ -109,7 +112,8 @@ func Classify(err error) ErrorClass {
 		errors.Is(err, ErrTemplateNotFound),
 		errors.Is(err, ErrMigrationNotFound):
 		return ErrorClassNotFound
-	case errors.Is(err, ErrTaskRunning), errors.Is(err, ErrTooManyConcurrent):
+	case errors.Is(err, ErrTaskRunning), errors.Is(err, ErrTooManyConcurrent),
+		errors.Is(err, ErrMigrationConflict):
 		return ErrorClassConflict
 	case errors.Is(err, ErrTaskDisabled):
 		return ErrorClassValidation

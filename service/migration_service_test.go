@@ -250,7 +250,7 @@ func TestWaitTaskRunSuccess_TerminalFailures(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			start := time.Now()
-			err := svc.waitTaskRunSuccess(ctx, taskKey, time.Now().Add(-time.Minute))
+			err := svc.waitTaskRunSuccess(ctx, taskKey, 0)
 			require.Error(t, err)
 			require.NotErrorIs(t, err, context.DeadlineExceeded)
 			require.Contains(t, err.Error(), tc.status)
@@ -270,7 +270,7 @@ func TestWaitTaskRunSuccess_Success(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	start := time.Now()
-	require.NoError(t, svc.waitTaskRunSuccess(ctx, taskKey, time.Now().Add(-time.Minute)))
+	require.NoError(t, svc.waitTaskRunSuccess(ctx, taskKey, 0))
 	require.Less(t, time.Since(start), time.Second)
 }
 
@@ -322,6 +322,7 @@ func TestPrepareMigration_SeedsGitAndWiresWebhook(t *testing.T) {
 
 	task, err := svc.GetTask(ctx, mr.SyncTaskKey)
 	require.NoError(t, err)
+	require.LessOrEqual(t, len(task.Name), 100, "task name must fit varchar(100)")
 	require.Equal(t, "*", task.SourceBranch)
 	require.Equal(t, "all", task.SyncMode)
 	require.True(t, task.GitTags)
@@ -343,10 +344,13 @@ func TestPrepareMigration_SeedsGitAndWiresWebhook(t *testing.T) {
 	require.Equal(t, tgt.ID, tgtRepo.PlatformID)
 	require.Equal(t, "dst-group", tgtRepo.PlatformOwner)
 
-	// 源仓 webhook 密钥已持久化(供入站验签)。
+	// 源仓 webhook 密钥已持久化(供入站验签),且与新建 webhook 使用同一密钥。
 	srcRepo, err := svc.GetRepo(ctx, "src/app")
 	require.NoError(t, err)
 	require.NotEmpty(t, srcRepo.WebhookSecret)
+	require.Equal(t, []string{srcRepo.WebhookSecret}, fp.webhookSecrets)
+	// 目标仓默认分支已对齐为源仓默认分支。
+	require.Equal(t, "main", fp.defaultBranches["dst-group/app"])
 
 	// prepare 可重入(已完成仓库对直接跳过,不再重复建任务/规则)
 	rep2, err := svc.PrepareMigration(ctx, c.ID)
@@ -557,6 +561,9 @@ func TestVerifyAndCutoverMigration_Success(t *testing.T) {
 	require.Equal(t, []int64{77}, fp.deletedWebhooks)
 	require.Len(t, fg.ran, 2, "seed + final sync")
 	require.Len(t, fg.disabled, 1)
+	rules, err := svc.ListRules(ctx, "src/app")
+	require.NoError(t, err)
+	require.Empty(t, rules, "migration webhook rule must be deleted on cutover cleanup")
 
 	got, _ = svc.GetMigrationCampaign(ctx, c.ID)
 	require.Equal(t, model.MigrationPhaseCompleted, got.Phase)
@@ -764,6 +771,10 @@ func TestRollbackMigration_FromVerifying(t *testing.T) {
 	require.NoError(t, svc.RollbackMigration(ctx, c.ID, "operator abort"))
 	require.Equal(t, []string{"src-group/app"}, fp.unarchived)
 	require.Equal(t, []string{mrs[0].SyncTaskKey}, fg.disabled)
+	require.Equal(t, []int64{77}, fp.deletedWebhooks, "rollback must delete migration webhook")
+	rules, err := svc.ListRules(ctx, "src/app")
+	require.NoError(t, err)
+	require.Empty(t, rules, "rollback must delete migration webhook rule")
 
 	got, err := svc.GetMigrationCampaign(ctx, c.ID)
 	require.NoError(t, err)

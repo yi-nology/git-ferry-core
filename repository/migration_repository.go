@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 
+	"github.com/oekit/pkg/contextx"
 	"github.com/yi-nology/git-ferry-core/model"
 	"gorm.io/gorm"
 )
@@ -30,6 +31,23 @@ func (r *MigrationCampaignRepository) Update(ctx context.Context, c *model.Migra
 func (r *MigrationCampaignRepository) UpdateFields(ctx context.Context, id uint, fields map[string]any) error {
 	_, err := r.updateFields(ctx, id, fields)
 	return err
+}
+
+// UpdatePhaseCAS 条件更新阶段:只有当前阶段仍为 from 时才写入 to(可附额外字段)。
+// 返回 (true,nil) 表示命中 1 行;阶段已被并发修改返回 (false,nil) 由调用方报冲突。
+func (r *MigrationCampaignRepository) UpdatePhaseCAS(ctx context.Context, id uint, from, to string, fields map[string]any) (bool, error) {
+	updates := make(map[string]any, len(fields)+1)
+	for k, v := range fields {
+		updates[k] = v
+	}
+	updates["phase"] = to
+	res := r.db.WithContext(contextx.OrBackground(ctx)).Model(&model.MigrationCampaign{}).
+		Where("id = ? AND phase = ?", id, from).
+		Updates(updates)
+	if res.Error != nil {
+		return false, res.Error
+	}
+	return res.RowsAffected == 1, nil
 }
 func (r *MigrationCampaignRepository) List(ctx context.Context, projectID uint, offset, limit int) ([]*model.MigrationCampaign, int64, error) {
 	page := DefaultPagination(offset, limit)

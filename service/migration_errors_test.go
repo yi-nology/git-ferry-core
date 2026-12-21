@@ -15,6 +15,7 @@ func TestClassifyMigrationErrors(t *testing.T) {
 		{"migration not found", ErrMigrationNotFound, ErrorClassNotFound},
 		{"migration metadata unsupported", ErrMigrationMetadataUnsupported, ErrorClassValidation},
 		{"migration invalid", migrationInvalid("bad %d", 1), ErrorClassValidation},
+		{"migration conflict", ErrMigrationConflict, ErrorClassConflict},
 		{"wrapped migration invalid", errors.Wrap(migrationInvalid("wrapped"), "ctx"), ErrorClassValidation},
 		{"plain", errors.New("plain"), ErrorClassInternal},
 	}

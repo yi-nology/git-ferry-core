@@ -170,6 +170,13 @@ func (d *RepoRepository) FindByCloneURL(cloneURL string) (*model.Repo, error) {
 	return d.getByCondition(context.Background(), "clone_url = ?", cloneURL)
 }
 
+// FindByCloneURLInScope 按 clone URL + 项目 + 平台精确查仓库。
+// 搬迁复用目标仓记录时必须限定同一 ProjectID + PlatformID,避免跨项目/跨平台拾取。
+// 查无此条返回 ErrNotFound。
+func (d *RepoRepository) FindByCloneURLInScope(ctx context.Context, cloneURL string, projectID, platformID uint) (*model.Repo, error) {
+	return d.getByCondition(ctx, "clone_url = ? AND project_id = ? AND platform_id = ?", cloneURL, projectID, platformID)
+}
+
 // FindByKeys 批量按 key 查仓库(批量删除用,避免逐 key 查询)。
 func (d *RepoRepository) FindByKeys(keys []string) ([]*model.Repo, error) {
 	if len(keys) == 0 {

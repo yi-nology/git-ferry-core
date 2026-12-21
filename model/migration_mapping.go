@@ -38,16 +38,16 @@ const (
 type MigrationMapping struct {
 	ID uint `json:"id" gorm:"primaryKey"`
 	// CampaignID 所属搬迁活动(M2 回扫/门禁按活动取映射;旧一次性迁移行为 0)。
-	CampaignID uint `json:"campaignId" gorm:"not null;default:0;index"`
+	CampaignID uint `json:"campaignId" gorm:"not null;default:0"`
 	// 源对象身份(唯一键四元组)。
 	SourcePlatform string `json:"sourcePlatform" gorm:"size:32;not null;uniqueIndex:uk_migration_mappings_source,priority:1"`
 	SourceRepo     string `json:"sourceRepo" gorm:"size:255;not null;uniqueIndex:uk_migration_mappings_source,priority:2"`
 	ObjectType     string `json:"objectType" gorm:"size:32;not null;uniqueIndex:uk_migration_mappings_source,priority:3"`
-	SourceNumber   string `json:"sourceNumber" gorm:"size:64;not null;uniqueIndex:uk_migration_mappings_source,priority:4"`
+	SourceNumber   string `json:"sourceNumber" gorm:"size:255;not null;uniqueIndex:uk_migration_mappings_source,priority:4"`
 	// 目标对象坐标(创建成功后回填)。
 	TargetPlatform string `json:"targetPlatform" gorm:"size:32"`
 	TargetRepo     string `json:"targetRepo" gorm:"size:255"`
-	TargetNumber   string `json:"targetNumber" gorm:"size:64;index"`
+	TargetNumber   string `json:"targetNumber" gorm:"size:255;index"`
 	// SourceUpdatedAt 最近一次迁移时源对象的更新时间(增量迁移水位)。
 	SourceUpdatedAt time.Time `json:"sourceUpdatedAt"`
 	// ContentFingerprint 源内容指纹(title/body/state/labels),用于判断

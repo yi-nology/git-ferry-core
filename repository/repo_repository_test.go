@@ -431,3 +431,20 @@ func TestRepoRepo_ListWithFilter_PagesNoDupNoLoss(t *testing.T) {
 	}
 	require.Len(t, seen, 5, "pages must cover all 5 rows exactly once")
 }
+
+func TestRepoRepository_FindByCloneURLInScope(t *testing.T) {
+	db, r := setupRepoTestDB(t)
+	ctx := context.Background()
+	url := "https://gitlab.example/g/app.git"
+	require.NoError(t, db.Create(&model.Repo{Key: "p1-t1", ProjectID: 1, PlatformID: 2, Name: "a", CloneURL: url}).Error)
+	require.NoError(t, db.Create(&model.Repo{Key: "p2-t2", ProjectID: 3, PlatformID: 4, Name: "b", CloneURL: url}).Error)
+
+	got, err := r.FindByCloneURLInScope(ctx, url, 1, 2)
+	require.NoError(t, err)
+	require.Equal(t, "p1-t1", got.Key)
+
+	_, err = r.FindByCloneURLInScope(ctx, url, 9, 2)
+	require.ErrorIs(t, err, ErrNotFound)
+	_, err = r.FindByCloneURLInScope(ctx, url, 1, 9)
+	require.ErrorIs(t, err, ErrNotFound)
+}

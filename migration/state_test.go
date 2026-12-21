@@ -24,6 +24,7 @@ func TestCanTransition(t *testing.T) {
 		{model.MigrationPhaseVerifying, model.MigrationPhaseFailed, true},
 		{model.MigrationPhaseCutover, model.MigrationPhaseFailed, true},
 		{model.MigrationPhaseFailed, model.MigrationPhaseRolledBack, true},
+		{model.MigrationPhaseRolledBack, model.MigrationPhasePrepare, false},
 		{model.MigrationPhaseCompleted, model.MigrationPhaseDualWrite, false},
 		{model.MigrationPhaseCompleted, model.MigrationPhaseRolledBack, false},
 		{model.MigrationPhaseDualWrite, model.MigrationPhaseDualWrite, false},

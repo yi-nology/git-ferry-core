@@ -4,7 +4,6 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/oekit/pkg/errors"
 	"github.com/stretchr/testify/require"
@@ -22,12 +21,16 @@ type fakeMigrationPlatform struct {
 	createdByPath    map[string]*sdkmodel.PlatformRepo
 	webhookID        int64
 	webhooks         []string
+	webhookSecrets   []string
 	deletedWebhooks  []int64
 	archived         []string
 	unarchived       []string
 	archiveErr       error
 	archiveErrByPath map[string]error
 	unarchiveErr     error
+	unarchiveHook    func(owner, repo string)
+	defaultBranches  map[string]string
+	defaultBranchErr error
 }
 
 func newFakeMigrationPlatform() *fakeMigrationPlatform {
@@ -37,6 +40,7 @@ func newFakeMigrationPlatform() *fakeMigrationPlatform {
 		refsByPath:       map[string]migration.RefSnapshot{},
 		createdByPath:    map[string]*sdkmodel.PlatformRepo{},
 		archiveErrByPath: map[string]error{},
+		defaultBranches:  map[string]string{},
 		webhookID:        77,
 	}
 }
@@ -65,9 +69,18 @@ func (f *fakeMigrationPlatform) ListBranches(_ context.Context, _ *model.Platfor
 	return f.branchesByPath[owner+"/"+repo], nil
 }
 
-func (f *fakeMigrationPlatform) CreateWebhook(_ context.Context, _ *model.Platform, _, _, _, _ string, _ []string) (*sdkmodel.PlatformWebhook, error) {
+func (f *fakeMigrationPlatform) CreateWebhook(_ context.Context, _ *model.Platform, _, _, _, secret string, _ []string) (*sdkmodel.PlatformWebhook, error) {
 	f.webhooks = append(f.webhooks, "created")
+	f.webhookSecrets = append(f.webhookSecrets, secret)
 	return &sdkmodel.PlatformWebhook{ID: f.webhookID}, nil
+}
+
+func (f *fakeMigrationPlatform) UpdateDefaultBranch(_ context.Context, _ *model.Platform, owner, repo, branch string) error {
+	if f.defaultBranchErr != nil {
+		return f.defaultBranchErr
+	}
+	f.defaultBranches[owner+"/"+repo] = branch
+	return nil
 }
 
 func (f *fakeMigrationPlatform) DeleteWebhook(_ context.Context, _ *model.Platform, _, _ string, id int64) error {
@@ -87,6 +100,9 @@ func (f *fakeMigrationPlatform) ArchiveRepo(_ context.Context, _ *model.Platform
 }
 
 func (f *fakeMigrationPlatform) UnarchiveRepo(_ context.Context, _ *model.Platform, owner, repo string) error {
+	if f.unarchiveHook != nil {
+		f.unarchiveHook(owner, repo)
+	}
 	if f.unarchiveErr != nil {
 		return f.unarchiveErr
 	}
@@ -99,16 +115,24 @@ func (f *fakeMigrationPlatform) CollectRefs(_ context.Context, _ *model.Platform
 }
 
 type fakeMigrationGitSyncer struct {
-	ran      []string
-	disabled []string
+	ran        []string
+	disabled   []string
+	runHook    func(taskKey string) error
+	disableErr error
 }
 
 func (f *fakeMigrationGitSyncer) RunAndWait(_ context.Context, taskKey string) error {
 	f.ran = append(f.ran, taskKey)
+	if f.runHook != nil {
+		return f.runHook(taskKey)
+	}
 	return nil
 }
 
 func (f *fakeMigrationGitSyncer) Disable(_ context.Context, taskKey string) error {
+	if f.disableErr != nil {
+		return f.disableErr
+	}
 	f.disabled = append(f.disabled, taskKey)
 	return nil
 }
@@ -135,4 +159,4 @@ func newMigrationTestService(t *testing.T) (*Service, *fakeMigrationPlatform, *f
 // migrationTestOps 测试用:跳过真实时间等待。
 type migrationTestOps struct{ svc *Service }
 
-func (o *migrationTestOps) WaitTaskRun(_ context.Context, _ string, _ time.Time) error { return nil }
+func (o *migrationTestOps) WaitTaskRun(_ context.Context, _ string, _ uint) error { return nil }

@@ -11,6 +11,7 @@ import (
 
 	"github.com/yi-nology/git-ferry-core/migration"
 	"github.com/yi-nology/git-ferry-core/model"
+	"github.com/yi-nology/git-ferry-core/repository"
 )
 
 // prepareWebhookEvents 迁移源仓订阅的 webhook 事件(与 GitLab adapter 的事件名一致)。
@@ -19,6 +20,12 @@ var prepareWebhookEvents = []string{"push", "tag_push", "issues", "merge_request
 // PrepareMigration 执行 prepare 阶段:预检 + 目标仓准备 + Git 种子 + webhook/规则接线。
 // 可重入:已完成(dual_write)的仓库对跳过;失败项记录在报告,活动保持 prepare。
 func (s *Service) PrepareMigration(ctx context.Context, campaignID uint) (*migration.PrepareReport, error) {
+	release, err := s.lockMigrationCampaign(ctx, campaignID)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
 	c, err := s.GetMigrationCampaign(ctx, campaignID)
 	if err != nil {
 		return nil, err
@@ -67,9 +74,11 @@ func (s *Service) PrepareMigration(ctx context.Context, campaignID uint) (*migra
 			rr.SeedTaskKey = mr.SyncTaskKey
 			rr.Error = err.Error()
 			report.Passed = false
-			_ = s.migrationRepos.UpdateFields(ctx, mr.ID, map[string]any{
+			dctx, dcancel := s.migrationCompensationCtx(ctx)
+			_ = s.migrationRepos.UpdateFields(dctx, mr.ID, map[string]any{
 				"state": model.MigrationPhaseFailed, "last_error": err.Error(),
 			})
+			dcancel()
 			report.Repos = append(report.Repos, rr)
 			continue
 		}
@@ -108,13 +117,17 @@ func (s *Service) prepareRepoSteps(ctx context.Context, c *model.MigrationCampai
 	// 的重试(SyncTaskKey 非空)跳过校验由全量种子同步收敛。
 	skipEmptyTargetGate := mr.SyncTaskKey != ""
 
-	// 1) 源仓预检:存在、未归档、属于源平台。
+	// 1) 源仓预检:存在、未归档、属于源平台/活动项目。
 	srcRepo, err := s.GetRepo(ctx, mr.SourceRepoKey)
 	if err != nil {
 		return errors.Wrap(err, "load source repo")
 	}
 	if srcRepo.PlatformID != srcPlat.ID {
 		return migrationInvalid("source repo does not belong to campaign source platform")
+	}
+	if normalizeMigrationProjectID(srcRepo.ProjectID) != normalizeMigrationProjectID(c.ProjectID) {
+		return migrationInvalid("source repo project %d does not match campaign project %d",
+			normalizeMigrationProjectID(srcRepo.ProjectID), normalizeMigrationProjectID(c.ProjectID))
 	}
 	srcRemote, err := s.migPlatform.CheckRepo(ctx, srcPlat, srcRepo.PlatformOwner, srcRepo.PlatformRepo)
 	if err != nil {
@@ -137,10 +150,15 @@ func (s *Service) prepareRepoSteps(ctx context.Context, c *model.MigrationCampai
 			created = existing
 		}
 		var local *model.Repo
-		if existing, ferr := s.repos.repoRepository.FindByCloneURL(created.CloneURL); ferr == nil && existing != nil {
-			// 本地 Repo 记录已存在(上次仅绑定落库失败):复用,避免重复建记录。
+		existing, ferr := s.repos.repoRepository.FindByCloneURLInScope(ctx, created.CloneURL,
+			normalizeMigrationProjectID(c.ProjectID), tgtPlat.ID)
+		switch {
+		case ferr == nil && existing != nil:
+			// 本地 Repo 记录已存在(上次仅绑定落库失败):同项目+同平台才复用,避免跨项目拾取。
 			local = existing
-		} else {
+		case ferr != nil && !errors.Is(ferr, repository.ErrNotFound):
+			return errors.Wrap(ferr, "lookup existing target repo")
+		default:
 			var lerr error
 			local, lerr = s.CreateRepo(ctx, &model.CreateRepoRequest{
 				ProjectID: c.ProjectID, Name: mr.TargetName,
@@ -180,7 +198,7 @@ func (s *Service) prepareRepoSteps(ctx context.Context, c *model.MigrationCampai
 		}
 		task, err = s.CreateTask(ctx, &model.CreateTaskRequest{
 			ProjectID: c.ProjectID, Key: taskKey,
-			Name:          "migration:" + c.Key + ":" + mr.SourceRepoKey,
+			Name:          fmt.Sprintf("migration:%d:%d", c.ID, mr.ID), // 确定性短名,<=100 字符
 			SourceRepoKey: mr.SourceRepoKey, SourceBranch: "*",
 			TargetRepoKey: tgtRepo.Key, TargetBranch: "*",
 			SyncMode: "all", Cron: "*/10 * * * *",
@@ -201,20 +219,40 @@ func (s *Service) prepareRepoSteps(ctx context.Context, c *model.MigrationCampai
 
 	// 4) 源仓 webhook + 触发规则(先接线再跑种子,避免种子期间漏事件)。
 	if mr.SourceWebhookID == 0 {
-		secret := stringx.UUIDv4()
+		secret := srcRepo.WebhookSecret
+		generated := false
+		if secret == "" {
+			secret = stringx.UUIDv4()
+			generated = true
+		}
 		wh, werr := s.migPlatform.CreateWebhook(ctx, srcPlat, srcRepo.PlatformOwner, srcRepo.PlatformRepo,
 			policy.CallbackURL, secret, prepareWebhookEvents)
 		if werr != nil {
 			return errors.Wrap(werr, "create source webhook")
 		}
-		if serr := s.repos.SetWebhookSecret(mr.SourceRepoKey, secret); serr != nil {
-			return errors.Wrap(serr, "persist source webhook secret")
+		if generated {
+			if serr := s.repos.SetWebhookSecret(mr.SourceRepoKey, secret); serr != nil {
+				// 新建 webhook 但密钥未能落库:删除 webhook,避免留下无法验签的孤儿。
+				dctx, dcancel := s.migrationCompensationCtx(ctx)
+				derr := s.migPlatform.DeleteWebhook(dctx, srcPlat, srcRepo.PlatformOwner, srcRepo.PlatformRepo, wh.ID)
+				dcancel()
+				if derr != nil {
+					return errors.Wrap(serr, "persist source webhook secret (orphan webhook delete failed: "+derr.Error()+")")
+				}
+				return errors.Wrap(serr, "persist source webhook secret")
+			}
 		}
 		mr.SourceWebhookID = wh.ID
 		// 立即持久化:rule/seed 失败重试时不再建第二个 webhook(避免泄漏/签名失配)。
 		if err := s.migrationRepos.UpdateFields(ctx, mr.ID, map[string]any{
 			"source_webhook_id": mr.SourceWebhookID,
 		}); err != nil {
+			dctx, dcancel := s.migrationCompensationCtx(ctx)
+			derr := s.migPlatform.DeleteWebhook(dctx, srcPlat, srcRepo.PlatformOwner, srcRepo.PlatformRepo, wh.ID)
+			dcancel()
+			if derr != nil {
+				return errors.Wrap(err, "persist source webhook id (orphan webhook delete failed: "+derr.Error()+")")
+			}
 			return err
 		}
 	}
@@ -250,6 +288,17 @@ func (s *Service) prepareRepoSteps(ctx context.Context, c *model.MigrationCampai
 		return errors.Wrap(err, "seed git sync")
 	}
 	s.finishMigrationRun(ctx, seedRun, model.MigrationRunStatusSuccess, "seeded", nil)
+
+	// 5.5) 对齐目标仓默认分支为源仓默认分支(种子后、dual_write 前)。
+	srcBranch := srcRemote.DefaultBranch
+	if srcBranch == "" {
+		srcBranch = srcRepo.DefaultBranch
+	}
+	if srcBranch != "" {
+		if uerr := s.migPlatform.UpdateDefaultBranch(ctx, tgtPlat, tgtRepo.PlatformOwner, tgtRepo.PlatformRepo, srcBranch); uerr != nil {
+			return errors.Wrap(uerr, "align target default branch")
+		}
+	}
 
 	// 6) 持久化仓库对状态并进入 dual_write。
 	if err := s.migrationRepos.UpdateFields(ctx, mr.ID, map[string]any{

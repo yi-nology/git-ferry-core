@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"fmt"
 	"time"
 
 	"github.com/oekit/pkg/errors"
@@ -16,6 +15,7 @@ import (
 type migrationPlatform interface {
 	CheckRepo(ctx context.Context, p *model.Platform, owner, repo string) (*sdkmodel.PlatformRepo, error)
 	CreateRepo(ctx context.Context, p *model.Platform, owner, name string) (*sdkmodel.PlatformRepo, error)
+	UpdateDefaultBranch(ctx context.Context, p *model.Platform, owner, repo, branch string) error
 	ListBranches(ctx context.Context, p *model.Platform, owner, repo string) ([]*sdkmodel.PlatformBranch, error)
 	CreateWebhook(ctx context.Context, p *model.Platform, owner, repo, url, secret string, events []string) (*sdkmodel.PlatformWebhook, error)
 	DeleteWebhook(ctx context.Context, p *model.Platform, owner, repo string, id int64) error
@@ -32,13 +32,13 @@ type migrationGitSyncer interface {
 
 // migrationOps 阻塞等待类操作的缝(测试注入 no-op,避免真等待)。
 type migrationOps interface {
-	WaitTaskRun(ctx context.Context, taskKey string, since time.Time) error
+	WaitTaskRun(ctx context.Context, taskKey string, afterRunID uint) error
 }
 
 type sdkMigrationOps struct{ svc *Service }
 
-func (o *sdkMigrationOps) WaitTaskRun(ctx context.Context, taskKey string, since time.Time) error {
-	return o.svc.waitTaskRunSuccess(ctx, taskKey, since)
+func (o *sdkMigrationOps) WaitTaskRun(ctx context.Context, taskKey string, afterRunID uint) error {
+	return o.svc.waitTaskRunSuccess(ctx, taskKey, afterRunID)
 }
 
 type sdkMigrationPlatform struct{ svc *Service }
@@ -61,6 +61,18 @@ func (m *sdkMigrationPlatform) CreateRepo(ctx context.Context, p *model.Platform
 		return nil, err
 	}
 	return prov.CreateRepo(ctx, owner, sdkprov.CreateRepoOptions{Name: name, AutoInit: false})
+}
+
+func (m *sdkMigrationPlatform) UpdateDefaultBranch(ctx context.Context, p *model.Platform, owner, repo, branch string) error {
+	if branch == "" {
+		return nil
+	}
+	prov, err := m.prov(p)
+	if err != nil {
+		return err
+	}
+	_, err = prov.UpdateRepo(ctx, owner, repo, sdkprov.UpdateRepoOptions{DefaultBranch: branch})
+	return err
 }
 
 func (m *sdkMigrationPlatform) ListBranches(ctx context.Context, p *model.Platform, owner, repo string) ([]*sdkmodel.PlatformBranch, error) {
@@ -94,7 +106,7 @@ func (m *sdkMigrationPlatform) ArchiveRepo(ctx context.Context, p *model.Platfor
 	}
 	am, ok := prov.(sdkprov.ArchiveManager)
 	if !ok {
-		return fmt.Errorf("platform type %s does not support archive", p.Type)
+		return errors.Newf("platform type %s does not support archive", p.Type)
 	}
 	return am.ArchiveRepo(ctx, owner, repo)
 }
@@ -106,7 +118,7 @@ func (m *sdkMigrationPlatform) UnarchiveRepo(ctx context.Context, p *model.Platf
 	}
 	am, ok := prov.(sdkprov.ArchiveManager)
 	if !ok {
-		return fmt.Errorf("platform type %s does not support unarchive", p.Type)
+		return errors.Newf("platform type %s does not support unarchive", p.Type)
 	}
 	return am.UnarchiveRepo(ctx, owner, repo)
 }
@@ -150,14 +162,76 @@ func (m *sdkMigrationPlatform) CollectRefs(ctx context.Context, p *model.Platfor
 	return snap, nil
 }
 
-type defaultMigrationGitSyncer struct{ svc *Service }
+const migrationTaskWaitTimeout = 30 * time.Minute
+
+// 轮询/退避间隔做成变量便于测试注入短间隔(生产默认值见下)。
+var (
+	migrationTaskPollInterval = 2 * time.Second
+	migrationTaskRetryMin     = 200 * time.Millisecond
+	migrationTaskRetryMax     = 2 * time.Second
+)
+
+type defaultMigrationGitSyncer struct {
+	svc *Service
+	// runTask 默认 svc.RunTask;测试可替换以模拟 ErrTaskRunning / 队列受理语义。
+	runTask func(ctx context.Context, taskKey string) error
+}
 
 func (g *defaultMigrationGitSyncer) RunAndWait(ctx context.Context, taskKey string) error {
-	since := time.Now().Add(-time.Second)
-	if err := g.svc.RunTask(ctx, taskKey); err != nil {
-		return err
+	baseID, err := g.baseRunID(ctx, taskKey)
+	if err != nil {
+		return errors.Wrap(err, "record migration sync run watermark")
 	}
-	return g.svc.migOps.WaitTaskRun(ctx, taskKey, since)
+	trigger := g.runTask
+	if trigger == nil {
+		trigger = g.svc.RunTask
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, migrationTaskWaitTimeout)
+	defer cancel()
+	if err := triggerMigrationRunWithDrain(waitCtx, taskKey, trigger); err != nil {
+		return errors.Wrap(err, "trigger migration sync task")
+	}
+	return g.svc.migOps.WaitTaskRun(waitCtx, taskKey, baseID)
+}
+
+// baseRunID 记录触发前的最大 SyncRun ID(列表按 id 倒序),作为只认「本次触发后新 run」的水位。
+func (g *defaultMigrationGitSyncer) baseRunID(ctx context.Context, taskKey string) (uint, error) {
+	runs, _, err := g.svc.ListHistory(ctx, taskKey, 0, 1)
+	if err != nil {
+		return 0, err
+	}
+	if len(runs) == 0 {
+		return 0, nil
+	}
+	return runs[0].ID, nil
+}
+
+// triggerMigrationRunWithDrain 触发一次同步;若任务正忙(ErrTaskRunning)则按退避轮询直到受理,
+// 受 ctx 的 30m 上界约束。
+func triggerMigrationRunWithDrain(ctx context.Context, taskKey string, trigger func(context.Context, string) error) error {
+	delay := migrationTaskRetryMin
+	for {
+		err := trigger(ctx, taskKey)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, ErrTaskRunning) {
+			return err
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return errors.Wrapf(ctx.Err(), "wait for migration sync task %s to become idle", taskKey)
+		case <-timer.C:
+		}
+		if delay < migrationTaskRetryMax {
+			delay *= 2
+			if delay > migrationTaskRetryMax {
+				delay = migrationTaskRetryMax
+			}
+		}
+	}
 }
 
 func (g *defaultMigrationGitSyncer) Disable(ctx context.Context, taskKey string) error {
@@ -166,27 +240,32 @@ func (g *defaultMigrationGitSyncer) Disable(ctx context.Context, taskKey string)
 	return err
 }
 
-const migrationTaskWaitTimeout = 30 * time.Minute
-
-func (s *Service) waitTaskRunSuccess(ctx context.Context, taskKey string, since time.Time) error {
+func (s *Service) waitTaskRunSuccess(ctx context.Context, taskKey string, afterRunID uint) error {
 	deadline := time.NewTimer(migrationTaskWaitTimeout)
 	defer deadline.Stop()
-	ticker := time.NewTicker(2 * time.Second)
+	ticker := time.NewTicker(migrationTaskPollInterval)
 	defer ticker.Stop()
 	for {
 		runs, _, err := s.ListHistory(ctx, taskKey, 0, 5)
 		if err != nil {
 			return err
 		}
+		// 只认 ID > 触发前水位的新 run:历史/预置 run 不能冒充本次触发结果
+		// (durable queue 入队立即返回的场景尤其重要)。
+		var newest *model.SyncRun
 		for _, r := range runs {
-			if r.CreatedAt.Before(since) {
-				continue
+			if r.ID > afterRunID {
+				newest = r // 列表按 id 倒序,第一条即最新新 run
+				break
 			}
-			switch r.Status {
+		}
+		if newest != nil {
+			switch newest.Status {
 			case model.StatusSuccess:
 				return nil
 			case model.StatusFailed, model.StatusPartial, model.StatusUnknown:
-				return errors.Newf("migration sync task %s ended with status %s (terminal failure): %s", taskKey, r.Status, r.ErrorMessage)
+				return errors.Newf("migration sync task %s ended with status %s (terminal failure): %s",
+					taskKey, newest.Status, newest.ErrorMessage)
 			}
 		}
 		select {
