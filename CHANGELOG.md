@@ -2,6 +2,20 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [v0.84.0] - 2026-12-21
+
+### Added
+
+- **仓库搬迁双写 M1 基座**（设计 `git-ferry/docs/design/migration-dual-write-design.md`）：
+  活动/仓库对/运行/元数据事件作业模型与 schema v25；`migration` 包阶段状态机与
+  Git refs Parity；Service 活动 CRUD、prepare（预检 + 建目标仓 + 托管 SyncTask +
+  源仓 webhook/规则接线）、verify、cutover（冻结/最终追平/门禁/回滚）。
+  M1 仅支持 Git 双写：`metadata_types` 非空时 Prepare 明确报错（M2 启用元数据）。
+- **搬迁错误分类与幂等/回滚不变量**：新增 `ErrMigrationInvalid` 校验类哨兵，
+  `Classify` 归入 validation（壳层回 400），not-found 分类对齐；prepare 重试
+  幂等（复用同一 SyncTask / 源仓 webhook / 规则，不产生重复）；cutover 归档
+  失败 fail-closed 终止、最终门禁失败自动回滚、回滚失败标 `failed` 不静默。
+
 ## [v0.83.0] - 2026-12-20
 
 ### Added
