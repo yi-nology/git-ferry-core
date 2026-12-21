@@ -52,6 +52,7 @@ func TestNewService_WiresAllStores(t *testing.T) {
 	assert.NotNil(t, svc.migPlatform, "migration platform adapter 必须接线")
 	assert.NotNil(t, svc.migGit, "migration git syncer 必须接线")
 	assert.NotNil(t, svc.migOps, "migration ops 必须接线")
+	assert.NotNil(t, svc.migMeta, "migration metadata adapter 必须接线")
 
 	// 重试链统计函数接线(P0-1 的关键修复点,同样只在 NewService 路径生效)。
 	tr := svc.AutoRetry()

@@ -70,10 +70,11 @@ type Service struct {
 	migrationCampaigns *repository.MigrationCampaignRepository
 	migrationRepos     *repository.MigrationRepoRepository
 	migrationRuns      *repository.MigrationRunRepository
-	// migPlatform / migGit / migOps 搬迁编排的平台适配与同步执行缝(测试可注入)。
+	// migPlatform / migGit / migOps / migMeta 搬迁编排的平台适配与同步执行缝(测试可注入)。
 	migPlatform migrationPlatform
 	migGit      migrationGitSyncer
 	migOps      migrationOps
+	migMeta     migrationMetadata
 	// migrationLocks 进程内搬迁活动锁:Prepare/Verify/Cutover/Rollback 按 campaign 串行。
 	migrationLocks     *syncx.KeyedGate
 	migrationLocksOnce sync.Once
@@ -300,6 +301,7 @@ func NewService(cfg *Config, opts ...Option) (*Service, error) {
 	svc.migPlatform = &sdkMigrationPlatform{svc: svc}
 	svc.migGit = &defaultMigrationGitSyncer{svc: svc}
 	svc.migOps = &sdkMigrationOps{svc: svc}
+	svc.migMeta = &sdkMigrationMetadata{svc: svc}
 	if cfg.Redis.Addr != "" {
 		client, lerr := lock.NewRedisClient(cfg.Redis.Addr, cfg.Redis.Password, cfg.Redis.DB)
 		if lerr != nil {

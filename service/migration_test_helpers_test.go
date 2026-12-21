@@ -153,6 +153,7 @@ func newMigrationTestService(t *testing.T) (*Service, *fakeMigrationPlatform, *f
 	svc.migPlatform = fp
 	svc.migGit = fg
 	svc.migOps = &migrationTestOps{svc: svc}
+	svc.migMeta = newFakeMigrationMetadata()
 	return svc, fp, fg
 }
 
