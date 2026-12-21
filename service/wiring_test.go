@@ -46,6 +46,12 @@ func TestNewService_WiresAllStores(t *testing.T) {
 	assert.NotNil(t, svc.executor, "executor 必须接线")
 	assert.NotNil(t, svc.mirror, "mirror service 必须接线")
 	assert.NotNil(t, svc.history, "history service 必须接线")
+	assert.NotNil(t, svc.migrationCampaigns, "migration campaigns Repository 必须接线")
+	assert.NotNil(t, svc.migrationRepos, "migration repos Repository 必须接线")
+	assert.NotNil(t, svc.migrationRuns, "migration runs Repository 必须接线")
+	assert.NotNil(t, svc.migPlatform, "migration platform adapter 必须接线")
+	assert.NotNil(t, svc.migGit, "migration git syncer 必须接线")
+	assert.NotNil(t, svc.migOps, "migration ops 必须接线")
 
 	// 重试链统计函数接线(P0-1 的关键修复点,同样只在 NewService 路径生效)。
 	tr := svc.AutoRetry()

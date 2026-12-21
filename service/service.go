@@ -64,6 +64,14 @@ type Service struct {
 	// migrationMappings 元数据迁移的源→目标身份映射(#41);
 	// 标题不再作为身份键,重复执行按映射断点续迁。
 	migrationMappings *repository.MigrationMappingRepository
+	// migrationCampaigns / migrationRepos / migrationRuns 搬迁活动编排域仓储。
+	migrationCampaigns *repository.MigrationCampaignRepository
+	migrationRepos     *repository.MigrationRepoRepository
+	migrationRuns      *repository.MigrationRunRepository
+	// migPlatform / migGit / migOps 搬迁编排的平台适配与同步执行缝(测试可注入)。
+	migPlatform migrationPlatform
+	migGit      migrationGitSyncer
+	migOps      migrationOps
 	// reconciles 对账结果存储(reconcile_results,见 reconcile.go);
 	// 仅 reconcile_interval_hours>0 时启用。
 	reconciles *repository.ReconcileRepository
@@ -228,35 +236,38 @@ func NewService(cfg *Config, opts ...Option) (*Service, error) {
 	repositories.provider.StartJanitor(bgCtx, 10*time.Minute)
 
 	svc := &Service{
-		config:            cfg,
-		db:                db,
-		ownsDB:            ownsDB,
-		providerHooks:     so.providerHooks,
-		providers:         repositories.provider,
-		repos:             repoService,
-		tasks:             taskService,
-		webhooks:          webhookService,
-		platforms:         platformService,
-		opLogs:            opLogService,
-		auth:              authService,
-		projectAdmin:      projectService,
-		bgCtx:             bgCtx,
-		bgCancel:          bgCancel,
-		pending:           repositories.pending,
-		outbox:            repositories.outbox,
-		jobs:              repositories.jobs,
-		attempts:          repositories.attempts,
-		deliveries:        repositories.deliveries,
-		durableConsumers:  map[string]func(RunEvent) error{},
-		retrySchedules:    repositories.retry,
-		migrationMappings: repositories.migration,
-		instanceID:        newInstanceID(),
-		reconciles:        repositories.reconcile,
-		recovery:          repositories.recovery,
-		drillSchedules:    repositories.drill,
-		policySets:        repositories.policySets,
-		policyEvals:       repositories.policyEvals,
-		distribution:      repositories.distribution,
+		config:             cfg,
+		db:                 db,
+		ownsDB:             ownsDB,
+		providerHooks:      so.providerHooks,
+		providers:          repositories.provider,
+		repos:              repoService,
+		tasks:              taskService,
+		webhooks:           webhookService,
+		platforms:          platformService,
+		opLogs:             opLogService,
+		auth:               authService,
+		projectAdmin:       projectService,
+		bgCtx:              bgCtx,
+		bgCancel:           bgCancel,
+		pending:            repositories.pending,
+		outbox:             repositories.outbox,
+		jobs:               repositories.jobs,
+		attempts:           repositories.attempts,
+		deliveries:         repositories.deliveries,
+		durableConsumers:   map[string]func(RunEvent) error{},
+		retrySchedules:     repositories.retry,
+		migrationMappings:  repositories.migration,
+		migrationCampaigns: repositories.migrationCampaign,
+		migrationRepos:     repositories.migrationRepoPair,
+		migrationRuns:      repositories.migrationRun,
+		instanceID:         newInstanceID(),
+		reconciles:         repositories.reconcile,
+		recovery:           repositories.recovery,
+		drillSchedules:     repositories.drill,
+		policySets:         repositories.policySets,
+		policyEvals:        repositories.policyEvals,
+		distribution:       repositories.distribution,
 		shutdown: lifecycle.New(10*time.Second,
 			lifecycle.WithLogger(slog.New(logx.SlogHandler(logx.Default())))),
 	}
@@ -277,6 +288,10 @@ func NewService(cfg *Config, opts ...Option) (*Service, error) {
 		return nil, oekiterrors.Wrap(err, "init concurrency guard failed")
 	}
 	svc.guard = guard
+
+	svc.migPlatform = &sdkMigrationPlatform{svc: svc}
+	svc.migGit = &defaultMigrationGitSyncer{svc: svc}
+	svc.migOps = &sdkMigrationOps{svc: svc}
 
 	// 触发窗与 guard 同源:配 redis 时共享同一客户端(SET NX EX 跨副本),
 	// 否则进程内。redis 已由 guard ping 过,这里不会再失败。
