@@ -37,7 +37,9 @@
   - **cutover 元数据闭环**：冻结后重跑完整 Parity（含豁免）作为最终门禁；启用目标前按
     已收敛 `member` 映射恢复源当前角色（两阶段计划、失败确定性补偿回 `read`、映射
     成员缺失时 fail-closed 回滚）；仅在角色恢复与 `target_writable` 持久化均成功后
-    发布 `migration.parity_passed`，失败路径发布 `migration.parity_failed`。
+    发布 `migration.parity_passed`；cutover 中最终 Parity 异常/未通过、成员角色恢复
+    失败、`target_writable` 持久化失败时发布 `migration.parity_failed`（归档失败、
+    `source_frozen_at` 持久化失败、最终同步失败仅回滚，不发布 outbox）。
   - **Outbox**：新增 `migration.parity_passed` / `migration.parity_failed` /
     `migration.drift` 主题并持久化 `outbox_events`（`TaskKey="migration:<campaign_key>"`、
     `RunID=0`）。边界：core 分发器尚无迁移主题分支、壳层通知未接线，当前仅落库。
@@ -72,7 +74,7 @@
 
 - **审计哈希链尾锚**（core 深扫 P2）：保留期清理物理删链头后
   `VerifyAuditChain` 会永久误报 prev_hash mismatch（清理删光全部行反而
-  显示完好）——新增 `audit_chain_meta` 链尾锚（migration v27，
+  显示完好）——新增 `audit_chain_meta` 链尾锚（migration v26，
   `CreateChained` 同事务更新），校验改三段判定：链头被保留期裁剪降级为
   OK+说明、剩余链仍验内部连续性、空表+锚报 broken（证据丢失可检出，
   与 history 通道/演练链同口径）。
