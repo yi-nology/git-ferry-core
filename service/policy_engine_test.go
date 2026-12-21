@@ -21,7 +21,7 @@ func newPolicyEngineService(t *testing.T) (*Service, *gorm.DB) {
 	require.NoError(t, err)
 	require.NoError(t, db.AutoMigrate(
 		&model.SyncTask{}, &model.SyncRun{}, &model.SyncRunStep{}, &model.Repo{},
-		&model.PolicySet{}, &model.PolicyEvaluation{}, &model.OperationLog{}))
+		&model.PolicySet{}, &model.PolicyEvaluation{}, &model.OperationLog{}, &model.AuditChainMeta{}))
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
@@ -195,7 +195,7 @@ func TestPolicyEngine_SyncDomainWiring(t *testing.T) {
 	t.Setenv("ENCRYPTION_KEY", "0123456789abcdef0123456789abcdef")
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.PolicySet{}, &model.PolicyEvaluation{}, &model.OperationLog{}))
+	require.NoError(t, db.AutoMigrate(&model.PolicySet{}, &model.PolicyEvaluation{}, &model.OperationLog{}, &model.AuditChainMeta{}))
 	svc.policySets = repository.NewPolicySetRepository(db)
 	svc.policyEvals = repository.NewPolicyEvaluationRepository(db)
 	ctx := context.Background()
@@ -225,7 +225,7 @@ func TestPolicyEngine_AsyncDomainWiring(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
 	require.NoError(t, db.AutoMigrate(&model.PolicySet{}, &model.PolicyEvaluation{}, &model.OperationLog{},
-		&model.ExecutionJob{}, &model.ExecutionTaskState{}))
+		&model.ExecutionJob{}, &model.ExecutionTaskState{}, &model.AuditChainMeta{}))
 	svc.policySets = repository.NewPolicySetRepository(db)
 	svc.policyEvals = repository.NewPolicyEvaluationRepository(db)
 	svc.jobs = repository.NewExecutionJobRepository(db)

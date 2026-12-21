@@ -20,7 +20,7 @@ func setupOperationLogTestService(t *testing.T) *OperationLogService {
 	if err != nil {
 		t.Fatalf("failed to open test db: %v", err)
 	}
-	if err := db.AutoMigrate(&model.OperationLog{}); err != nil {
+	if err := db.AutoMigrate(&model.OperationLog{}, &model.AuditChainMeta{}); err != nil {
 		t.Fatalf("failed to migrate test db: %v", err)
 	}
 	return NewOperationLogService(repository.NewOperationLogRepository(db))
