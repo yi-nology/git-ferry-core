@@ -27,6 +27,7 @@ const (
 	MigrationRunKindPreflight = "preflight"
 	MigrationRunKindSeedGit   = "seed_git"
 	MigrationRunKindSeedMeta  = "seed_meta"
+	MigrationRunKindSweep     = "sweep"
 	MigrationRunKindVerify    = "verify"
 	MigrationRunKindCutover   = "cutover"
 	MigrationRunKindRollback  = "rollback"

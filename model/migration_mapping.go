@@ -4,8 +4,10 @@ import "time"
 
 // 迁移对象类型(见 MigrationMapping)。
 const (
-	MigrationObjectIssue           = "issue"
-	MigrationObjectPR              = "pull_request"
+	MigrationObjectIssue = "issue"
+	MigrationObjectPR    = "pull_request"
+	// MigrationObjectPullRequest 是 MigrationObjectPR 的别名(语义化命名,供事件/回扫引用)。
+	MigrationObjectPullRequest     = MigrationObjectPR
 	MigrationObjectIssueComment    = "issue_comment"
 	MigrationObjectCRComment       = "cr_comment"
 	MigrationObjectRelease         = "release"

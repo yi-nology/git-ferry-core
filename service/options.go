@@ -11,9 +11,10 @@ import (
 type Option func(*serviceOptions)
 
 type serviceOptions struct {
-	db                *gorm.DB
-	providerHooks     *sdkprov.Hooks
-	forcePushApprover executor.ForcePushApprover
+	db                     *gorm.DB
+	providerHooks          *sdkprov.Hooks
+	forcePushApprover      executor.ForcePushApprover
+	migrationWorkerEnabled *bool
 }
 
 // WithDB 注入外部 *gorm.DB（调用方持有连接生命周期，core 不再自行 initDB/Close）。
@@ -30,4 +31,10 @@ func WithProviderHooks(h *sdkprov.Hooks) Option {
 // WithForcePushApprover 注入分歧保护的审批实现（壳层 HTTP 审批流）。
 func WithForcePushApprover(a executor.ForcePushApprover) Option {
 	return func(o *serviceOptions) { o.forcePushApprover = a }
+}
+
+// WithMigrationWorkerEnabled 控制搬迁元数据事件 worker/回扫循环是否随
+// NewService 启动(默认启用;测试可显式关闭避免后台任务与断言竞争)。
+func WithMigrationWorkerEnabled(enabled bool) Option {
+	return func(o *serviceOptions) { o.migrationWorkerEnabled = &enabled }
 }

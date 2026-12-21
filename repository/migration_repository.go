@@ -219,6 +219,17 @@ func (r *MigrationEventJobRepository) EnqueueSweep(ctx context.Context, job *mod
 //   - running 且 lease_until 已过期(崩溃/驱逐后接管)。
 const migrationEventClaimCond = "((status IN (?, ?) AND (next_attempt_at IS NULL OR next_attempt_at <= ?)) OR (status = ? AND lease_until IS NOT NULL AND lease_until < ?))"
 
+// HasActiveSweep 判断仓库对是否已有待执行/执行中的回扫作业(pending/running),
+// 避免调度周期重复入队回扫。
+func (r *MigrationEventJobRepository) HasActiveSweep(ctx context.Context, repoID uint) (bool, error) {
+	var n int64
+	err := r.db.WithContext(contextx.OrBackground(ctx)).Model(&model.MigrationEventJob{}).
+		Where("repo_id = ? AND kind = ? AND status IN ?", repoID, model.MigrationEventKindSweep,
+			[]string{model.MigrationEventStatusPending, model.MigrationEventStatusRunning}).
+		Count(&n).Error
+	return n > 0, err
+}
+
 // ClaimDue 认领到期的元数据事件作业:按 id 顺序取候选,逐条条件 UPDATE CAS
 // 成 running + owner + lease_until + attempt+1;CAS 失败(被并发认领/状态已变
 // 或租约被续)的跳过。返回本次认领成功的作业(内存态与库内一致)。

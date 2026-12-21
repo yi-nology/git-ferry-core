@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/oekit/pkg/contextx"
 	"github.com/yi-nology/git-ferry-core/model"
 	"gorm.io/gorm"
 )
@@ -106,4 +107,33 @@ func (d *WebhookEventRepository) CountByRepoKey(repoKey string) (int64, error) {
 	var count int64
 	err := d.db.Model(&model.WebhookEvent{}).Where("repo_key = ?", repoKey).Count(&count).Error
 	return count, err
+}
+
+// MaxEventIDByRepo 返回指定仓库已入库 webhook 事件的最大 ID(无事件时为 0)。
+func (d *WebhookEventRepository) MaxEventIDByRepo(ctx context.Context, repoKey string) (uint, error) {
+	var maxID int64
+	err := d.db.WithContext(contextx.OrBackground(ctx)).Model(&model.WebhookEvent{}).
+		Where("repo_key = ?", repoKey).
+		Select("COALESCE(MAX(id), 0)").
+		Scan(&maxID).Error
+	if err != nil {
+		return 0, err
+	}
+	if maxID < 0 {
+		maxID = 0
+	}
+	return uint(maxID), nil
+}
+
+// ListEventsAfter 按 id 升序返回指定仓库在 afterID 之后入库的事件(最多 limit 条)。
+// 供元数据事件补偿扫描按水位游标补齐漏投事件。
+func (d *WebhookEventRepository) ListEventsAfter(ctx context.Context, repoKey string, afterID uint, limit int) ([]*model.WebhookEvent, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	var events []*model.WebhookEvent
+	err := d.db.WithContext(contextx.OrBackground(ctx)).
+		Where("repo_key = ? AND id > ?", repoKey, afterID).
+		Order("id ASC").Limit(limit).Find(&events).Error
+	return events, err
 }

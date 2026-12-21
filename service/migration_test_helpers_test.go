@@ -144,7 +144,7 @@ func newMigrationTestService(t *testing.T) (*Service, *fakeMigrationPlatform, *f
 		Database: model.DatabaseConfig{Driver: "sqlite", DSN: filepath.Join(t.TempDir(), "mig.db")},
 		Git:      model.GitConfig{TempDir: t.TempDir()},
 	}
-	svc, err := NewService(cfg)
+	svc, err := NewService(cfg, WithMigrationWorkerEnabled(false))
 	require.NoError(t, err)
 	t.Cleanup(svc.Stop)
 

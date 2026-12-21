@@ -72,6 +72,10 @@ type Service struct {
 	migrationRuns      *repository.MigrationRunRepository
 	// migrationWaivers 元数据奇偶校验豁免项仓储(表 migration_waivers)。
 	migrationWaivers *repository.MigrationWaiverRepository
+	// migrationJobs 元数据增量事件/回扫持久作业队列(表 migration_event_jobs)。
+	migrationJobs *repository.MigrationEventJobRepository
+	// migrationWorkerStarted 标记后台元数据 worker 是否已启动(测试/诊断用)。
+	migrationWorkerStarted bool
 	// migPlatform / migGit / migOps / migMeta 搬迁编排的平台适配与同步执行缝(测试可注入)。
 	migPlatform migrationPlatform
 	migGit      migrationGitSyncer
@@ -273,6 +277,7 @@ func NewService(cfg *Config, opts ...Option) (*Service, error) {
 		migrationRepos:     repositories.migrationRepoPair,
 		migrationRuns:      repositories.migrationRun,
 		migrationWaivers:   repositories.migrationWaiver,
+		migrationJobs:      repositories.migrationJobs,
 		instanceID:         newInstanceID(),
 		reconciles:         repositories.reconcile,
 		recovery:           repositories.recovery,
@@ -494,6 +499,11 @@ func NewService(cfg *Config, opts ...Option) (*Service, error) {
 		svc.recoverStuckHistoryRuns()
 	})
 	svc.startLifecycleJobs()
+
+	// M2 元数据事件 worker + 周期回扫:默认随服务启动(Option 可关闭)。
+	if so.migrationWorkerEnabled == nil || *so.migrationWorkerEnabled {
+		svc.startMigrationWorker(bgCtx)
+	}
 
 	return svc, nil
 }

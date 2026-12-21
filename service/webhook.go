@@ -148,6 +148,12 @@ func (s *Service) ReceiveWebhook(ctx context.Context, repoKey string, payload *W
 		return err
 	}
 
+	// 搬迁元数据事件入队:失败只告警,不影响 webhook 受理(补偿扫描兜底)。
+	if err := s.enqueueMigrationEvent(ctx, repoKey, whEvent); err != nil {
+		logx.Warn("enqueue migration metadata event failed",
+			"repo", repoKey, "event", whEvent.ID, "error", err)
+	}
+
 	s.wg.Add(1)
 	async.GoSafe(func() {
 		defer s.wg.Done()
