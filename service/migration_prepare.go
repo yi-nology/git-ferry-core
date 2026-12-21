@@ -24,7 +24,7 @@ func (s *Service) PrepareMigration(ctx context.Context, campaignID uint) (*migra
 		return nil, err
 	}
 	if c.Phase != model.MigrationPhasePrepare {
-		return nil, fmt.Errorf("prepare requires campaign phase=prepare (got %s)", c.Phase)
+		return nil, migrationInvalid("prepare requires campaign phase=prepare (got %s)", c.Phase)
 	}
 	policy, err := model.ParseMigrationPolicy(c.Policy)
 	if err != nil {
@@ -34,7 +34,7 @@ func (s *Service) PrepareMigration(ctx context.Context, campaignID uint) (*migra
 		return nil, ErrMigrationMetadataUnsupported
 	}
 	if strings.TrimSpace(policy.CallbackURL) == "" {
-		return nil, errors.New("policy.callback_url is required for source webhook")
+		return nil, migrationInvalid("policy.callback_url is required for source webhook")
 	}
 	srcPlat, err := s.GetPlatformByID(ctx, c.SourcePlatformID)
 	if err != nil {
@@ -49,7 +49,7 @@ func (s *Service) PrepareMigration(ctx context.Context, campaignID uint) (*migra
 		return nil, err
 	}
 	if len(repos) == 0 {
-		return nil, errors.New("campaign has no repos; add one first")
+		return nil, migrationInvalid("campaign has no repos; add one first")
 	}
 
 	report := &migration.PrepareReport{CampaignID: c.ID, Passed: true}
@@ -114,14 +114,14 @@ func (s *Service) prepareRepoSteps(ctx context.Context, c *model.MigrationCampai
 		return errors.Wrap(err, "load source repo")
 	}
 	if srcRepo.PlatformID != srcPlat.ID {
-		return errors.New("source repo does not belong to campaign source platform")
+		return migrationInvalid("source repo does not belong to campaign source platform")
 	}
 	srcRemote, err := s.migPlatform.CheckRepo(ctx, srcPlat, srcRepo.PlatformOwner, srcRepo.PlatformRepo)
 	if err != nil {
 		return errors.Wrap(err, "source repo preflight failed")
 	}
 	if srcRemote.Archived {
-		return errors.New("source repo is archived")
+		return migrationInvalid("source repo is archived")
 	}
 
 	// 2) 目标仓:已绑定则复用;未绑定则创建平台仓 + 本地 Repo 记录。
@@ -167,7 +167,7 @@ func (s *Service) prepareRepoSteps(ctx context.Context, c *model.MigrationCampai
 			return errors.Wrap(err, "list target branches")
 		}
 		if len(branches) > 0 {
-			return fmt.Errorf("target repository %s/%s is not empty (%d branches)", tgtRepo.PlatformOwner, tgtRepo.PlatformRepo, len(branches))
+			return migrationInvalid("target repository %s/%s is not empty (%d branches)", tgtRepo.PlatformOwner, tgtRepo.PlatformRepo, len(branches))
 		}
 	}
 

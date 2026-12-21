@@ -1,6 +1,8 @@
 package service
 
 import (
+	"fmt"
+
 	"github.com/oekit/pkg/errors"
 	"gorm.io/gorm"
 
@@ -51,6 +53,10 @@ var (
 	// "sync.backup_dir not configured"），保持逐字契约。
 	ErrMetadataValidation = errors.New("metadata validation")
 
+	// ErrMigrationInvalid 搬迁请求校验类错误的分类哨兵（壳层据此回 400）。
+	// 具体文案由 migrationValidationError.Error() 给出。
+	ErrMigrationInvalid = errors.New("migration request invalid")
+
 	// ErrBackupDisabled 冷备未启用(没配 sync.backup_dir)。
 	// 导出以便壳层把它映射成"可读提示"而不是笼统的 500。
 	ErrBackupDisabled = errors.New("backup dir not configured (sync.backup_dir)")
@@ -100,7 +106,8 @@ func Classify(err error) ErrorClass {
 		errors.Is(err, ErrEventNotFound),
 		errors.Is(err, ErrPlatformNotFound),
 		errors.Is(err, ErrTargetPlatformNotFound),
-		errors.Is(err, ErrTemplateNotFound):
+		errors.Is(err, ErrTemplateNotFound),
+		errors.Is(err, ErrMigrationNotFound):
 		return ErrorClassNotFound
 	case errors.Is(err, ErrTaskRunning), errors.Is(err, ErrTooManyConcurrent):
 		return ErrorClassConflict
@@ -108,7 +115,9 @@ func Classify(err error) ErrorClass {
 		return ErrorClassValidation
 	case errors.Is(err, ErrBackupDisabled), errors.Is(err, errInvalidName),
 		errors.Is(err, ErrMetadataValidation),
-		errors.Is(err, ErrTemplateCycle):
+		errors.Is(err, ErrTemplateCycle),
+		errors.Is(err, ErrMigrationMetadataUnsupported),
+		errors.Is(err, ErrMigrationInvalid):
 		return ErrorClassValidation
 	case errors.Is(err, ErrStarredUnsupported):
 		return ErrorClassValidation
@@ -156,3 +165,18 @@ func (e *metadataError) Error() string { return e.msg }
 func (e *metadataError) Is(target error) bool { return target == ErrMetadataValidation }
 
 func (e *metadataError) Unwrap() error { return e.cause }
+
+// migrationValidationError 带自定义文案的搬迁校验错误：Error() 返回调用方约定的
+// 对外文案，Is() 恒匹配 ErrMigrationInvalid 供 Classify 归入 validation（壳层回 400）。
+type migrationValidationError struct {
+	msg string
+}
+
+// migrationInvalid 构造搬迁校验错误（文案经 fmt.Sprintf 格式化）。
+func migrationInvalid(format string, args ...any) error {
+	return &migrationValidationError{msg: fmt.Sprintf(format, args...)}
+}
+
+func (e *migrationValidationError) Error() string { return e.msg }
+
+func (e *migrationValidationError) Is(target error) bool { return target == ErrMigrationInvalid }

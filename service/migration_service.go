@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"fmt"
 	"strings"
 	"time"
 
@@ -23,13 +22,13 @@ var (
 
 func (s *Service) CreateMigrationCampaign(ctx context.Context, req *model.CreateMigrationCampaignRequest) (*model.MigrationCampaign, error) {
 	if strings.TrimSpace(req.Name) == "" {
-		return nil, errors.New("name is required")
+		return nil, migrationInvalid("name is required")
 	}
 	if req.SourcePlatformID == 0 || req.TargetPlatformID == 0 {
-		return nil, errors.New("source_platform_id and target_platform_id are required")
+		return nil, migrationInvalid("source_platform_id and target_platform_id are required")
 	}
 	if req.SourcePlatformID == req.TargetPlatformID {
-		return nil, errors.New("source_platform_id and target_platform_id must differ (cross-instance migration)")
+		return nil, migrationInvalid("source_platform_id and target_platform_id must differ (cross-instance migration)")
 	}
 	src, err := s.GetPlatformByID(ctx, req.SourcePlatformID)
 	if err != nil {
@@ -40,17 +39,17 @@ func (s *Service) CreateMigrationCampaign(ctx context.Context, req *model.Create
 		return nil, errors.Wrap(err, "load target platform")
 	}
 	if src.Type != model.PlatformTypeGitLab || tgt.Type != model.PlatformTypeGitLab {
-		return nil, fmt.Errorf("M1 migration supports GitLab -> GitLab only (got %s -> %s)", src.Type, tgt.Type)
+		return nil, migrationInvalid("M1 migration supports GitLab -> GitLab only (got %s -> %s)", src.Type, tgt.Type)
 	}
 	if src.InstanceURL == tgt.InstanceURL {
-		return nil, errors.New("source and target are the same GitLab instance; same-instance transfer is out of M1 scope")
+		return nil, migrationInvalid("source and target are the same GitLab instance; same-instance transfer is out of M1 scope")
 	}
 	policy := model.DefaultMigrationPolicy()
 	policy.MetadataTypes = append([]string(nil), req.MetadataTypes...)
 	policy.CallbackURL = req.CallbackURL
 	if req.SeedStrategy != "" {
 		if req.SeedStrategy != "api_replay" {
-			return nil, fmt.Errorf("seed_strategy %q is not supported in M1 (only api_replay)", req.SeedStrategy)
+			return nil, migrationInvalid("seed_strategy %q is not supported in M1 (only api_replay)", req.SeedStrategy)
 		}
 		policy.SeedStrategy = req.SeedStrategy
 	}
@@ -109,20 +108,20 @@ func (s *Service) AddMigrationRepo(ctx context.Context, campaignID uint, req *mo
 		return nil, err
 	}
 	if c.Phase != model.MigrationPhasePrepare {
-		return nil, fmt.Errorf("repos can only be added while campaign phase=prepare (got %s)", c.Phase)
+		return nil, migrationInvalid("repos can only be added while campaign phase=prepare (got %s)", c.Phase)
 	}
 	if req.SourceRepoKey == "" || req.TargetOwner == "" || req.TargetName == "" {
-		return nil, errors.New("source_repo_key, target_owner and target_name are required")
+		return nil, migrationInvalid("source_repo_key, target_owner and target_name are required")
 	}
 	src, err := s.GetRepo(ctx, req.SourceRepoKey)
 	if err != nil {
 		return nil, err
 	}
 	if src.PlatformID != c.SourcePlatformID {
-		return nil, errors.New("source repo does not belong to the campaign source platform")
+		return nil, migrationInvalid("source repo does not belong to the campaign source platform")
 	}
 	if _, err := s.migrationRepos.FindByCampaignAndSource(ctx, campaignID, req.SourceRepoKey); err == nil {
-		return nil, errors.New("source repo already exists in this campaign")
+		return nil, migrationInvalid("source repo already exists in this campaign")
 	} else if !errors.Is(err, repository.ErrNotFound) {
 		return nil, err
 	}
@@ -147,7 +146,7 @@ func (s *Service) setCampaignPhase(ctx context.Context, c *model.MigrationCampai
 		return nil
 	}
 	if !migration.CanTransition(c.Phase, to) {
-		return fmt.Errorf("invalid migration phase transition %s -> %s", c.Phase, to)
+		return migrationInvalid("invalid migration phase transition %s -> %s", c.Phase, to)
 	}
 	now := time.Now()
 	fields := map[string]any{"phase": to}

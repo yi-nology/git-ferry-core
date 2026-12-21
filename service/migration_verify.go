@@ -20,7 +20,7 @@ func (s *Service) VerifyMigration(ctx context.Context, campaignID uint) (*migrat
 		return nil, err
 	}
 	if c.Phase != model.MigrationPhaseDualWrite && c.Phase != model.MigrationPhaseVerifying {
-		return nil, fmt.Errorf("verify requires phase=dual_write or verifying (got %s)", c.Phase)
+		return nil, migrationInvalid("verify requires phase=dual_write or verifying (got %s)", c.Phase)
 	}
 	policy, err := model.ParseMigrationPolicy(c.Policy)
 	if err != nil {
@@ -86,7 +86,7 @@ func (s *Service) VerifyMigration(ctx context.Context, campaignID uint) (*migrat
 
 func (s *Service) verifyRepoRefs(ctx context.Context, c *model.MigrationCampaign, mr *model.MigrationRepo) (*migration.ParityReport, error) {
 	if mr.TargetRepoKey == "" {
-		return nil, errors.New("target repo is not bound")
+		return nil, migrationInvalid("target repo is not bound")
 	}
 	srcRepo, err := s.GetRepo(ctx, mr.SourceRepoKey)
 	if err != nil {
@@ -129,7 +129,7 @@ func (s *Service) GetMigrationParity(ctx context.Context, repoID uint) (*migrati
 		return nil, err
 	}
 	if mr.Parity == "" {
-		return nil, errors.New("no parity report recorded yet")
+		return nil, migrationInvalid("no parity report recorded yet")
 	}
 	var rep migration.ParityReport
 	if err := json.Unmarshal([]byte(mr.Parity), &rep); err != nil {
@@ -146,7 +146,7 @@ func (s *Service) CutoverMigration(ctx context.Context, campaignID uint) (*migra
 		return nil, err
 	}
 	if c.Phase != model.MigrationPhaseVerifying {
-		return nil, fmt.Errorf("cutover requires phase=verifying (got %s)", c.Phase)
+		return nil, migrationInvalid("cutover requires phase=verifying (got %s)", c.Phase)
 	}
 	policy, err := model.ParseMigrationPolicy(c.Policy)
 	if err != nil {
@@ -369,7 +369,7 @@ func (s *Service) RollbackMigration(ctx context.Context, campaignID uint, reason
 		return failRun(cause)
 	}
 	if !migration.CanTransition(c.Phase, model.MigrationPhaseRolledBack) {
-		return failRun(fmt.Errorf("cannot rollback campaign in phase %s", c.Phase))
+		return failRun(migrationInvalid("cannot rollback campaign in phase %s", c.Phase))
 	}
 	srcPlat, err := s.GetPlatformByID(ctx, c.SourcePlatformID)
 	if err != nil {

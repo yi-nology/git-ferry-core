@@ -94,6 +94,7 @@ func TestCreateMigrationCampaign_RejectsSameGitLabInstance(t *testing.T) {
 	})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "same GitLab instance")
+	require.Equal(t, ErrorClassValidation, Classify(err))
 }
 
 func TestCreateMigrationCampaign_RejectsUnsupportedSeedStrategy(t *testing.T) {
