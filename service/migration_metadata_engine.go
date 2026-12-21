@@ -228,16 +228,37 @@ func (e *metaSync) saveConverged(_ context.Context, m *model.MigrationMapping, f
 	return e.svc.migrationMappings.Save(m)
 }
 
-func (e *metaSync) markMappingFailed(_ context.Context, m *model.MigrationMapping, cause error) {
+// persistMapping 以整行 upsert 持久化映射当前状态(含 target_number)。
+func (e *metaSync) persistMapping(_ context.Context, m *model.MigrationMapping) error {
+	if m == nil {
+		return errors.New("migration mapping is nil")
+	}
+	if e.svc == nil || e.svc.migrationMappings == nil {
+		return errors.New("migration mapping repository is not configured")
+	}
+	m.CampaignID = e.campaignID()
+	m.SourcePlatform = e.srcPlatformType()
+	m.SourceRepo = e.srcRepoKey()
+	m.TargetPlatform = e.tgtPlatformType()
+	m.TargetRepo = e.tgtRepoKey()
+	return e.svc.migrationMappings.Save(m)
+}
+
+func (e *metaSync) markMappingFailed(ctx context.Context, m *model.MigrationMapping, cause error) {
 	if m == nil || e.svc == nil || e.svc.migrationMappings == nil {
 		return
 	}
-	_ = e.svc.migrationMappings.MarkFailed(e.srcPlatformType(), e.srcRepoKey(), m.ObjectType, m.SourceNumber, cause)
 	m.Status = model.MigrationMappingFailed
 	if cause != nil {
 		m.LastError = cause.Error()
 	} else {
 		m.LastError = ""
+	}
+	merr := e.svc.migrationMappings.MarkFailed(e.srcPlatformType(), e.srcRepoKey(), m.ObjectType, m.SourceNumber, cause)
+	if merr != nil || m.TargetNumber != "" {
+		// MarkFailed 只写 status/last_error;已回填目标编号(采纳/创建后收敛失败)或
+		// MarkFailed 自身失败时走整行 upsert 兜底,确保 target_number 不丢,重试不重复创建。
+		_ = e.persistMapping(ctx, m)
 	}
 }
 
@@ -585,6 +606,9 @@ func (e *metaSync) ensureMilestone(ctx context.Context, src sdkmodel.Milestone, 
 			opts.DueOn = &t
 			changed = true
 		}
+		if src.DueOn == nil && cur.DueOn != nil {
+			e.noteDegraded("milestone %q due date cannot be cleared on target", key)
+		}
 		if changed {
 			owner, repo := e.tgtOwnerRepo()
 			updated, uerr := e.meta.UpdateMilestone(ctx, e.tgtPlat, owner, repo, cur.Number, opts)
@@ -807,6 +831,10 @@ func (e *metaSync) ensureIssue(ctx context.Context, src *sdkmodel.Issue) (string
 	if err != nil {
 		return "", err
 	}
+	// 断点/模糊失败续迁:映射已存在但目标编号为空(pending,或上次 CreateIssue
+	// 返回错误但平台侧其实已创建导致 failed)时,先收养目标侧同内容对象,绝不重复创建。
+	adoptable := existing != nil && existing.TargetNumber == "" &&
+		(existing.Status == model.MigrationMappingPending || existing.Status == model.MigrationMappingFailed)
 	if existing != nil && existing.TargetNumber != "" {
 		targetNumber, cerr := e.convergeIssue(ctx, existing, desired)
 		if cerr != nil {
@@ -819,29 +847,33 @@ func (e *metaSync) ensureIssue(ctx context.Context, src *sdkmodel.Issue) (string
 		}
 		return targetNumber, nil
 	}
-	// 断点续迁:pending 映射 + 目标侧已有同内容对象(上次创建后未回填编号)时收养,不重复创建。
-	if existing != nil && existing.Status == model.MigrationMappingPending && existing.TargetNumber == "" {
+	m, err := e.beginMapping(ctx, model.MigrationObjectIssue, key)
+	if err != nil {
+		return "", err
+	}
+	if adoptable && m.TargetNumber == "" {
 		tgt, ferr := e.findTargetIssueCandidate(ctx, desired)
 		if ferr != nil {
 			return "", ferr
 		}
-		if tgt != nil && tgt.Number != "" {
-			existing.TargetNumber = tgt.Number
-			targetNumber, cerr := e.convergeIssue(ctx, existing, desired)
+		if tgt != nil && strings.TrimSpace(tgt.Number) != "" {
+			m.TargetNumber = tgt.Number
+			// 先持久化采纳的目标编号:后续收敛失败时 markMappingFailed 仍保留
+			// target_number,重试走收敛分支而不是再次创建。
+			if serr := e.persistMapping(ctx, m); serr != nil {
+				return "", serr
+			}
+			targetNumber, cerr := e.convergeIssue(ctx, m, desired)
 			if cerr != nil {
-				e.markMappingFailed(ctx, existing, cerr)
+				e.markMappingFailed(ctx, m, cerr)
 				return "", cerr
 			}
-			existing.SourceUpdatedAt = src.UpdatedAt
-			if serr := e.saveConverged(ctx, existing, migration.IssueFingerprint(src)); serr != nil {
+			m.SourceUpdatedAt = src.UpdatedAt
+			if serr := e.saveConverged(ctx, m, migration.IssueFingerprint(src)); serr != nil {
 				return "", serr
 			}
 			return targetNumber, nil
 		}
-	}
-	m, err := e.beginMapping(ctx, model.MigrationObjectIssue, key)
-	if err != nil {
-		return "", err
 	}
 	if m.TargetNumber != "" {
 		targetNumber, cerr := e.convergeIssue(ctx, m, desired)
@@ -1014,6 +1046,10 @@ func (e *metaSync) ensureIssueComment(ctx context.Context, targetIssueNumber str
 	if err != nil {
 		return err
 	}
+	// 断点/模糊失败续迁:映射已存在但目标编号为空(pending 或 CreateIssueComment
+	// 返回错误但平台侧已创建导致 failed)时,先收养目标侧同正文评论,绝不重复创建。
+	adoptable := existing != nil && existing.TargetNumber == "" &&
+		(existing.Status == model.MigrationMappingPending || existing.Status == model.MigrationMappingFailed)
 	if existing != nil && existing.TargetNumber != "" {
 		handled, cerr := e.convergeIssueComment(ctx, existing, targetIssueNumber, c)
 		if cerr != nil {
@@ -1028,38 +1064,24 @@ func (e *metaSync) ensureIssueComment(ctx context.Context, targetIssueNumber str
 		existing.Status = model.MigrationMappingPending
 		existing.LastError = ""
 		existing.MigratedAt = nil
-		if e.svc != nil && e.svc.migrationMappings != nil {
-			if serr := e.svc.migrationMappings.Save(existing); serr != nil {
-				return serr
-			}
-		}
-	}
-	// 断点续迁:pending 映射 + 目标侧已有同正文评论时收养。
-	if existing != nil && existing.Status == model.MigrationMappingPending && existing.TargetNumber == "" {
-		comments, lerr := e.meta.ListIssueComments(ctx, e.tgtPlat, owner, repo, targetIssueNumber)
-		if lerr != nil {
-			return errors.Wrap(lerr, "list target issue comments")
-		}
-		var match *sdkmodel.IssueComment
-		count := 0
-		for _, tc := range comments {
-			if tc == nil || tc.System {
-				continue
-			}
-			if tc.Body == c.Body {
-				match = tc
-				count++
-			}
-		}
-		if count == 1 && match != nil && match.ID != 0 {
-			existing.TargetNumber = strconv.FormatInt(match.ID, 10)
-			existing.SourceUpdatedAt = c.UpdatedAt
-			return e.saveConverged(ctx, existing, migration.IssueCommentFingerprint(c))
+		if serr := e.persistMapping(ctx, existing); serr != nil {
+			return serr
 		}
 	}
 	m, err := e.beginMapping(ctx, model.MigrationObjectIssueComment, key)
 	if err != nil {
 		return err
+	}
+	if adoptable && m.TargetNumber == "" {
+		comments, lerr := e.meta.ListIssueComments(ctx, e.tgtPlat, owner, repo, targetIssueNumber)
+		if lerr != nil {
+			return errors.Wrap(lerr, "list target issue comments")
+		}
+		if match := findTargetCommentCandidate(comments, c); match != nil && match.ID != 0 {
+			m.TargetNumber = strconv.FormatInt(match.ID, 10)
+			m.SourceUpdatedAt = c.UpdatedAt
+			return e.saveConverged(ctx, m, migration.IssueCommentFingerprint(c))
+		}
 	}
 	if m.TargetNumber != "" {
 		handled, cerr := e.convergeIssueComment(ctx, m, targetIssueNumber, c)
@@ -1084,6 +1106,36 @@ func (e *metaSync) ensureIssueComment(ctx context.Context, targetIssueNumber str
 	m.TargetNumber = strconv.FormatInt(created.ID, 10)
 	m.SourceUpdatedAt = c.UpdatedAt
 	return e.saveConverged(ctx, m, migration.IssueCommentFingerprint(c))
+}
+
+// findTargetCommentCandidate 在目标评论中查找源评论的收养候选:
+// 先按正文唯一匹配;同正文多条时再用作者用户名消歧。System 评论不参与。
+func findTargetCommentCandidate(comments []*sdkmodel.IssueComment, src *sdkmodel.IssueComment) *sdkmodel.IssueComment {
+	var matches []*sdkmodel.IssueComment
+	for _, tc := range comments {
+		if tc == nil || tc.System {
+			continue
+		}
+		if tc.Body == src.Body {
+			matches = append(matches, tc)
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0]
+	}
+	if len(matches) > 1 && src.Author != nil && strings.TrimSpace(src.Author.Username) != "" {
+		srcAuthor := strings.TrimSpace(src.Author.Username)
+		var byAuthor []*sdkmodel.IssueComment
+		for _, tc := range matches {
+			if tc.Author != nil && strings.EqualFold(strings.TrimSpace(tc.Author.Username), srcAuthor) {
+				byAuthor = append(byAuthor, tc)
+			}
+		}
+		if len(byAuthor) == 1 {
+			return byAuthor[0]
+		}
+	}
+	return nil
 }
 
 // convergeIssueComment 收敛已映射评论。返回 handled=false 表示目标评论不存在(调用方重建)。

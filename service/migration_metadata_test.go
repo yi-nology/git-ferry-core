@@ -87,7 +87,7 @@ func assertMappingAbsent(t *testing.T, svc *Service, objType, sourceNumber strin
 	require.ErrorIs(t, err, repository.ErrNotFound)
 }
 
-func seedPendingMappingRow(t *testing.T, svc *Service, campaignID uint, objType, sourceNumber, targetNumber string) {
+func seedMappingRow(t *testing.T, svc *Service, campaignID uint, objType, sourceNumber, targetNumber, status string) {
 	t.Helper()
 	m := &model.MigrationMapping{
 		CampaignID:     campaignID,
@@ -98,9 +98,19 @@ func seedPendingMappingRow(t *testing.T, svc *Service, campaignID uint, objType,
 		TargetPlatform: model.PlatformTypeGitLab,
 		TargetRepo:     "dst-group/app",
 		TargetNumber:   targetNumber,
-		Status:         model.MigrationMappingPending,
+		Status:         status,
 	}
 	require.NoError(t, svc.migrationMappings.Save(m))
+}
+
+func seedPendingMappingRow(t *testing.T, svc *Service, campaignID uint, objType, sourceNumber, targetNumber string) {
+	t.Helper()
+	seedMappingRow(t, svc, campaignID, objType, sourceNumber, targetNumber, model.MigrationMappingPending)
+}
+
+func seedFailedMappingRow(t *testing.T, svc *Service, campaignID uint, objType, sourceNumber string) {
+	t.Helper()
+	seedMappingRow(t, svc, campaignID, objType, sourceNumber, "", model.MigrationMappingFailed)
 }
 
 func TestSeedRepoMetadata_LabelsMilestonesIssuesComments(t *testing.T) {
@@ -378,6 +388,90 @@ func TestSeedRepoMetadata_PendingMappingResume(t *testing.T) {
 	mComment := getMappingRow(t, fx.svc, model.MigrationObjectIssueComment, "101")
 	require.Equal(t, model.MigrationMappingConverged, mComment.Status)
 	require.Equal(t, "50", mComment.TargetNumber)
+}
+
+func TestSeedRepoMetadata_AdoptedIssueConvergeFailureRetryNoDuplicate(t *testing.T) {
+	fx := setupMigrationSeedFixture(t, []string{model.MigrationMetadataIssue}, nil)
+	fm := fx.meta
+
+	fm.seedLabel("src-group", "app", sdkmodel.Label{Name: "bug", Color: "ff0000"})
+	fm.seedIssue("src-group", "app", sdkmodel.Issue{
+		Number: "1", Title: "Issue one", Body: "body", State: sdkmodel.IssueStateOpen,
+		Labels: []string{"bug"},
+	})
+	// 目标侧已有同标题/正文 issue #5(上次创建后未回填编号),但 labels 不一致,
+	// 收养后的收敛需要调用 UpdateIssue。
+	fm.seedIssue("dst-group", "app", sdkmodel.Issue{
+		Number: "5", Title: "Issue one", Body: "body", State: sdkmodel.IssueStateOpen,
+	})
+	seedPendingMappingRow(t, fx.svc, fx.c.ID, model.MigrationObjectIssue, "1", "")
+	fm.setMethodError("UpdateIssue", errors.New("boom converge update"))
+
+	_, err := fx.seed(t)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "boom converge update")
+
+	failed := getMappingRow(t, fx.svc, model.MigrationObjectIssue, "1")
+	require.Equal(t, model.MigrationMappingFailed, failed.Status)
+	require.Equal(t, "5", failed.TargetNumber, "adopted target number must be persisted before convergence")
+	require.Equal(t, 1, fm.issueCount("dst-group", "app"))
+
+	fm.clearMethodError("UpdateIssue")
+	_, err = fx.seed(t)
+	require.NoError(t, err)
+	require.Equal(t, 0, fm.writeCount("CreateIssue"), "retry after adopted converge failure must not create a duplicate issue")
+	require.Equal(t, 1, fm.writeCount("UpdateIssue"))
+	require.Equal(t, 1, fm.issueCount("dst-group", "app"))
+	tgt := fm.storedIssue("dst-group", "app", "5")
+	require.NotNil(t, tgt)
+	require.Equal(t, []string{"bug"}, tgt.Labels)
+	converged := getMappingRow(t, fx.svc, model.MigrationObjectIssue, "1")
+	require.Equal(t, model.MigrationMappingConverged, converged.Status)
+	require.Equal(t, "5", converged.TargetNumber)
+}
+
+func TestSeedRepoMetadata_FailedEmptyTargetRetryAdoption(t *testing.T) {
+	t.Run("issue", func(t *testing.T) {
+		fx := setupMigrationSeedFixture(t, []string{model.MigrationMetadataIssue}, nil)
+		fm := fx.meta
+		fm.seedIssue("src-group", "app", sdkmodel.Issue{Number: "1", Title: "Issue one", Body: "body"})
+		// 上次 CreateIssue 报错但平台侧已创建目标 issue #5;映射 failed 且 target_number 为空。
+		fm.seedIssue("dst-group", "app", sdkmodel.Issue{Number: "5", Title: "Issue one", Body: "body"})
+		seedFailedMappingRow(t, fx.svc, fx.c.ID, model.MigrationObjectIssue, "1")
+
+		_, err := fx.seed(t)
+		require.NoError(t, err)
+		require.Equal(t, 0, fm.writeCount("CreateIssue"), "failed-empty-target retry must adopt existing target issue")
+		require.Equal(t, 1, fm.issueCount("dst-group", "app"))
+		row := getMappingRow(t, fx.svc, model.MigrationObjectIssue, "1")
+		require.Equal(t, model.MigrationMappingConverged, row.Status)
+		require.Equal(t, "5", row.TargetNumber)
+	})
+
+	t.Run("comment", func(t *testing.T) {
+		fx := setupMigrationSeedFixture(t, []string{
+			model.MigrationMetadataIssue, model.MigrationMetadataIssueComment,
+		}, nil)
+		fm := fx.meta
+		fm.seedIssue("src-group", "app", sdkmodel.Issue{Number: "1", Title: "Issue one", Body: "body"})
+		fm.seedIssueComment("src-group", "app", "1", sdkmodel.IssueComment{ID: 101, Body: "comment body"})
+		fm.seedIssue("dst-group", "app", sdkmodel.Issue{Number: "5", Title: "Issue one", Body: "body"})
+		// 上次 CreateIssueComment 报错但目标评论已创建(ID 50);映射 failed 且 target_number 为空。
+		fm.seedIssueComment("dst-group", "app", "5", sdkmodel.IssueComment{ID: 50, Body: "comment body"})
+		seedMappingRow(t, fx.svc, fx.c.ID, model.MigrationObjectIssue, "1", "5", model.MigrationMappingConverged)
+		seedFailedMappingRow(t, fx.svc, fx.c.ID, model.MigrationObjectIssueComment, "101")
+
+		_, err := fx.seed(t)
+		require.NoError(t, err)
+		require.Equal(t, 0, fm.writeCount("CreateIssue"))
+		require.Equal(t, 0, fm.writeCount("CreateIssueComment"), "failed-empty-target retry must adopt existing target comment")
+		require.Equal(t, 1, fm.issueCount("dst-group", "app"))
+		comments := fm.issueComments("dst-group", "app", "5")
+		require.Len(t, comments, 1)
+		row := getMappingRow(t, fx.svc, model.MigrationObjectIssueComment, "101")
+		require.Equal(t, model.MigrationMappingConverged, row.Status)
+		require.Equal(t, "50", row.TargetNumber)
+	})
 }
 
 func TestSeedRepoMetadata_ErrorPropagationAndRetry(t *testing.T) {
