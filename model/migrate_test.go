@@ -38,7 +38,7 @@ func TestEnsureSchema_FreshInstallBaseline(t *testing.T) {
 	// + v5(policy_snapshot) + v6(defer_count) + v7/v8/v9(generation coalescing
 	// 三步走) + v10(lease_version) + v11(next_fire_at) + v12(retry_schedules)
 	// + v13(migration_mappings)
-	require.Len(t, rows, 24)
+	require.Len(t, rows, len(migrations)+1)
 	assert.Equal(t, BaselineVersion, rows[0].Version)
 	assert.Equal(t, uint64(2), rows[1].Version)
 	assert.Equal(t, uint64(3), rows[2].Version)
@@ -92,7 +92,7 @@ func TestEnsureSchema_FreshInstallBaseline(t *testing.T) {
 	// 二次启动幂等:不再记录、不再 AutoMigrate 也不报错。
 	require.NoError(t, ensureSchema(db, DriverSQLite))
 	require.NoError(t, db.Find(&rows).Error)
-	assert.Len(t, rows, 24, "已应用版本只能记录一次")
+	assert.Len(t, rows, len(migrations)+1, "已应用版本只能记录一次")
 }
 
 // TestEnsureSchema_LegacyConverge 存量库(无 schema_migrations,只有部分旧表):
@@ -116,8 +116,8 @@ func TestEnsureSchema_LegacyConverge(t *testing.T) {
 
 	var rows []SchemaMigration
 	require.NoError(t, db.Order("version").Find(&rows).Error)
-	// baseline + v2..v19 在存量库上补建
-	require.Len(t, rows, 24)
+	// baseline + 全部显式迁移在存量库上补建。
+	require.Len(t, rows, len(migrations)+1)
 	assert.Equal(t, BaselineVersion, rows[0].Version)
 	assert.True(t, db.Migrator().HasTable(&ExecutionJob{}), "存量库必须经 v2 迁移补建 execution_jobs")
 	assert.True(t, db.Migrator().HasTable(&ReconcileRecord{}), "存量库必须经 v3 迁移补建 reconcile_results")
@@ -163,14 +163,15 @@ func TestEnsureSchema_AppliesPendingMigrations(t *testing.T) {
 
 	var rows []SchemaMigration
 	require.NoError(t, db.Order("version").Find(&rows).Error)
-	require.Len(t, rows, 26, "baseline + 真实v2..v24 + 测试v90001/v90002 都应记录")
-	assert.Equal(t, uint64(90001), rows[24].Version)
-	assert.Equal(t, uint64(90002), rows[25].Version)
+	realCount := len(migrations) + 1
+	require.Len(t, rows, realCount, "baseline + 全部真实迁移 + 测试v90001/v90002 都应记录")
+	assert.Equal(t, uint64(90001), rows[realCount-2].Version)
+	assert.Equal(t, uint64(90002), rows[realCount-1].Version)
 
 	// 重复启动:v2/v3 不得重放(幂等;重放 ALTER TABLE 会炸,天然可验)。
 	require.NoError(t, ensureSchema(db, DriverSQLite))
 	require.NoError(t, db.Find(&rows).Error)
-	assert.Len(t, rows, 26, "已应用迁移不得重复记录/重复执行")
+	assert.Len(t, rows, realCount, "已应用迁移不得重复记录/重复执行")
 }
 
 // TestEnsureSchema_MigrationFailureStops 迁移失败:该版本不记录,
@@ -179,6 +180,7 @@ func TestEnsureSchema_MigrationFailureStops(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "migfail.db")
 	db := sqliteFileDB(t, path)
 	require.NoError(t, ensureSchema(db, DriverSQLite))
+	realCount := len(migrations) + 1
 
 	orig := migrations
 	defer func() { migrations = orig }()
@@ -197,7 +199,7 @@ func TestEnsureSchema_MigrationFailureStops(t *testing.T) {
 
 	var rows []SchemaMigration
 	require.NoError(t, db.Find(&rows).Error)
-	assert.Len(t, rows, 24, "失败的迁移不得记录版本(baseline+真实v2..v24 在)")
+	assert.Len(t, rows, realCount, "失败的迁移不得记录版本(baseline+全部真实迁移在)")
 	assert.False(t, db.Migrator().HasIndex(&SyncRun{}, "idx_mig_after"),
 		"失败迁移之后的版本不得继续执行(顺序性)")
 }
@@ -276,7 +278,7 @@ func TestEnsureSchema_V7BackfillsGenerationCoalescing(t *testing.T) {
 	require.NoError(t, ensureSchema(db, DriverSQLite))
 	var rows []SchemaMigration
 	require.NoError(t, db.Find(&rows).Error)
-	assert.Len(t, rows, 24, "重复启动不得重放迁移")
+	assert.Len(t, rows, len(migrations)+1, "重复启动不得重放迁移")
 }
 
 // columnExists sqlite pragma 查列(跨方言测试辅助)。
@@ -336,5 +338,5 @@ func TestEnsureSchema_MySQLAdvisoryLockWrapsAllDDL(t *testing.T) {
 
 	var rows []SchemaMigration
 	require.NoError(t, db.Find(&rows).Error)
-	assert.Len(t, rows, 24, "锁回调内必须完成 baseline + v2..v24")
+	assert.Len(t, rows, len(migrations)+1, "锁回调内必须完成 baseline + 全部显式迁移")
 }

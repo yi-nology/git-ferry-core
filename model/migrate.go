@@ -327,6 +327,26 @@ var migrations = []Migration{
 				 WHERE execution_jobs.id = execution_attempts.job_id), '')
 				WHERE task_key IS NULL OR task_key = ''`).Error
 		}},
+	// v25 (2026-12-21): 仓库搬迁双写 —— 活动/仓库对/运行/元数据事件作业四表；
+	// migration_mappings 增加 campaign_id 并扩宽 source_number/target_number(通用对象键)。
+	{Version: 25, Name: "create migration campaigns/repos/runs/event_jobs and extend migration_mappings",
+		Apply: func(tx *gorm.DB) error {
+			if err := tx.AutoMigrate(&MigrationCampaign{}, &MigrationRepo{}, &MigrationRun{}, &MigrationEventJob{}); err != nil {
+				return err
+			}
+			if err := addTableColumnsIfMissing(tx, TableMigrationMappings, &MigrationMapping{}, map[string]string{
+				"campaign_id": "integer NOT NULL DEFAULT 0",
+			}); err != nil {
+				return err
+			}
+			if !tx.Migrator().HasIndex(&MigrationMapping{}, "idx_migration_mappings_campaign") {
+				if err := tx.Exec("CREATE INDEX idx_migration_mappings_campaign ON " +
+					TableMigrationMappings + " (campaign_id)").Error; err != nil {
+					return err
+				}
+			}
+			return migrateV25WidenMappingKeys(tx)
+		}},
 }
 
 // hotPathIndex 一条热路径复合索引定义。
@@ -353,6 +373,28 @@ func migrateV15WidenTaskKeys(tx *gorm.DB) error {
 		{TableSyncTasks, "key", "varchar(64) NOT NULL DEFAULT ''"},
 		{TableSyncRuns, "task_key", "varchar(64) NOT NULL"},
 		{TableWebhookRuleTasks, "task_key", "varchar(64) NOT NULL"},
+	}
+	for _, s := range specs {
+		if err := tx.Exec("ALTER TABLE `" + s.table + "` MODIFY `" + s.col + "` " + s.def).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migrateV25WidenMappingKeys 把映射键列从 varchar(64) 扩到 varchar(255)
+// (Release tag/Wiki slug/成员用户名等通用对象键)。sqlite 长度声明不约束,只处理 MySQL。
+func migrateV25WidenMappingKeys(tx *gorm.DB) error {
+	if tx.Name() != "mysql" {
+		return nil
+	}
+	specs := []struct {
+		table string
+		col   string
+		def   string
+	}{
+		{TableMigrationMappings, "source_number", "varchar(255) NOT NULL DEFAULT ''"},
+		{TableMigrationMappings, "target_number", "varchar(255) NULL"},
 	}
 	for _, s := range specs {
 		if err := tx.Exec("ALTER TABLE `" + s.table + "` MODIFY `" + s.col + "` " + s.def).Error; err != nil {

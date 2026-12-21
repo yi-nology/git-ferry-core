@@ -159,6 +159,10 @@ const (
 	TableAuthSessions        = "auth_sessions"
 	TableAPIKeys             = "api_keys"
 	TableLoginThrottles      = "login_throttles"
+	TableMigrationCampaigns  = "migration_campaigns"
+	TableMigrationRepos      = "migration_repos"
+	TableMigrationRuns       = "migration_runs"
+	TableMigrationEventJobs  = "migration_event_jobs"
 )
 
 // Model default value constants

@@ -37,6 +37,8 @@ const (
 // 标题只是展示字段,绝不参与身份判定。
 type MigrationMapping struct {
 	ID uint `json:"id" gorm:"primaryKey"`
+	// CampaignID 所属搬迁活动(M2 回扫/门禁按活动取映射;旧一次性迁移行为 0)。
+	CampaignID uint `json:"campaignId" gorm:"not null;default:0;index"`
 	// 源对象身份(唯一键四元组)。
 	SourcePlatform string `json:"sourcePlatform" gorm:"size:32;not null;uniqueIndex:uk_migration_mappings_source,priority:1"`
 	SourceRepo     string `json:"sourceRepo" gorm:"size:255;not null;uniqueIndex:uk_migration_mappings_source,priority:2"`
