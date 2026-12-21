@@ -8,6 +8,7 @@ import (
 	"github.com/oekit/pkg/errors"
 	"github.com/stretchr/testify/require"
 
+	"github.com/yi-nology/git-ferry-core/migration"
 	"github.com/yi-nology/git-ferry-core/model"
 	sdkmodel "github.com/yi-nology/go-git-platform/model"
 )
@@ -509,4 +510,119 @@ func TestPrepareMigration_ReusesExistingTargetRepoOnCreateConflict(t *testing.T)
 	require.Equal(t, "dst-group", tgtRepo.PlatformOwner)
 	require.Equal(t, "app", tgtRepo.PlatformRepo)
 	require.Equal(t, "https://new.gitlab.example/dst-group/app.git", tgtRepo.CloneURL)
+}
+
+func setupReadyForVerify(t *testing.T) (*Service, *fakeMigrationPlatform, *fakeMigrationGitSyncer, *model.MigrationCampaign) {
+	t.Helper()
+	svc, fp, fg := newMigrationTestService(t)
+	ctx := context.Background()
+	src, tgt, _ := seedMigrationPlatforms(t, svc)
+	fp.repoByPath["src-group/app"] = &sdkmodel.PlatformRepo{
+		Owner: "src-group", Name: "app", CloneURL: "https://old.gitlab.example/src-group/app.git", DefaultBranch: "main",
+	}
+	fp.created = &sdkmodel.PlatformRepo{
+		Owner: "dst-group", Name: "app", CloneURL: "https://new.gitlab.example/dst-group/app.git", DefaultBranch: "main",
+	}
+	fp.branchesByPath["dst-group/app"] = nil
+	refs := migration.RefSnapshot{
+		DefaultBranch: "main",
+		Branches:      map[string]string{"main": "aaa", "dev": "bbb"},
+		Tags:          map[string]string{"v1.0.0": "ccc"},
+	}
+	fp.refsByPath["src-group/app"] = refs
+	fp.refsByPath["dst-group/app"] = refs
+	c := createMigrationCampaignWithRepo(t, svc, src.ID, tgt.ID)
+	rep, err := svc.PrepareMigration(ctx, c.ID)
+	require.NoError(t, err)
+	require.True(t, rep.Passed)
+	return svc, fp, fg, c
+}
+
+func TestVerifyAndCutoverMigration_Success(t *testing.T) {
+	svc, fp, fg, c := setupReadyForVerify(t)
+	ctx := context.Background()
+
+	parity, err := svc.VerifyMigration(ctx, c.ID)
+	require.NoError(t, err)
+	require.True(t, parity.Passed, "blocking: %v", parity.Blocking)
+
+	got, _ := svc.GetMigrationCampaign(ctx, c.ID)
+	require.Equal(t, model.MigrationPhaseVerifying, got.Phase)
+
+	cut, err := svc.CutoverMigration(ctx, c.ID)
+	require.NoError(t, err)
+	require.True(t, cut.Completed, "cutover report: %+v", cut)
+	require.Equal(t, []string{"src-group/app"}, fp.archived)
+	require.Equal(t, []int64{77}, fp.deletedWebhooks)
+	require.Len(t, fg.ran, 2, "seed + final sync")
+	require.Len(t, fg.disabled, 1)
+
+	got, _ = svc.GetMigrationCampaign(ctx, c.ID)
+	require.Equal(t, model.MigrationPhaseCompleted, got.Phase)
+	mrs, _ := svc.migrationRepos.ListByCampaign(ctx, c.ID)
+	require.Len(t, mrs, 1)
+	require.Equal(t, model.MigrationPhaseCompleted, mrs[0].State)
+	require.True(t, mrs[0].TargetWritable)
+	require.NotNil(t, mrs[0].SourceFrozenAt)
+}
+
+func TestVerifyMigration_FailsOnDivergentRefs(t *testing.T) {
+	svc, fp, _, c := setupReadyForVerify(t)
+	ctx := context.Background()
+	fp.refsByPath["dst-group/app"] = migration.RefSnapshot{
+		DefaultBranch: "main",
+		Branches:      map[string]string{"main": "different"},
+		Tags:          map[string]string{},
+	}
+	parity, err := svc.VerifyMigration(ctx, c.ID)
+	require.NoError(t, err)
+	require.False(t, parity.Passed)
+	require.NotEmpty(t, parity.Blocking)
+	got, _ := svc.GetMigrationCampaign(ctx, c.ID)
+	require.Equal(t, model.MigrationPhaseDualWrite, got.Phase)
+}
+
+func TestCutoverMigration_RollsBackWhenFinalParityFails(t *testing.T) {
+	svc, fp, _, c := setupReadyForVerify(t)
+	ctx := context.Background()
+	parity, err := svc.VerifyMigration(ctx, c.ID)
+	require.NoError(t, err)
+	require.True(t, parity.Passed)
+
+	// verifying 通过后目标侧发生漂移:冻结后的最终门禁必须抓到并回滚。
+	fp.refsByPath["dst-group/app"] = migration.RefSnapshot{
+		DefaultBranch: "main",
+		Branches:      map[string]string{"main": "aaa"},
+		Tags:          map[string]string{"v1.0.0": "ccc"},
+	}
+	cut, err := svc.CutoverMigration(ctx, c.ID)
+	require.NoError(t, err)
+	require.False(t, cut.Completed)
+	require.Equal(t, []string{"src-group/app"}, fp.archived)
+	require.Equal(t, []string{"src-group/app"}, fp.unarchived, "source must be unarchived on rollback")
+	require.Empty(t, fp.deletedWebhooks, "webhook must remain for resumed dual-write")
+
+	got, _ := svc.GetMigrationCampaign(ctx, c.ID)
+	require.Equal(t, model.MigrationPhaseDualWrite, got.Phase)
+	mrs, _ := svc.migrationRepos.ListByCampaign(ctx, c.ID)
+	require.Len(t, mrs, 1)
+	require.False(t, mrs[0].TargetWritable)
+	require.Nil(t, mrs[0].SourceFrozenAt)
+}
+
+func TestCutoverMigration_AbortsWhenArchiveFails(t *testing.T) {
+	svc, fp, fg, c := setupReadyForVerify(t)
+	ctx := context.Background()
+	_, err := svc.VerifyMigration(ctx, c.ID)
+	require.NoError(t, err)
+	fp.archiveErr = errors.New("archive denied")
+	beforeRuns := len(fg.ran)
+
+	cut, err := svc.CutoverMigration(ctx, c.ID)
+	require.NoError(t, err)
+	require.False(t, cut.Completed)
+	require.Empty(t, fp.unarchived, "nothing archived, nothing to unarchive")
+	require.Len(t, fg.ran, beforeRuns, "final sync must not run when freeze fails")
+	got, _ := svc.GetMigrationCampaign(ctx, c.ID)
+	require.Equal(t, model.MigrationPhaseVerifying, got.Phase, "archive failure leaves source untouched so campaign stays verifying")
 }

@@ -1,0 +1,362 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"time"
+
+	"github.com/oekit/pkg/errors"
+
+	"github.com/yi-nology/git-ferry-core/migration"
+	"github.com/yi-nology/git-ferry-core/model"
+	"github.com/yi-nology/git-ferry-core/repository"
+)
+
+// VerifyMigration 执行 Git refs Parity;全部通过则活动进入 verifying,否则回到/保持 dual_write。
+func (s *Service) VerifyMigration(ctx context.Context, campaignID uint) (*migration.ParityReport, error) {
+	c, err := s.GetMigrationCampaign(ctx, campaignID)
+	if err != nil {
+		return nil, err
+	}
+	if c.Phase != model.MigrationPhaseDualWrite && c.Phase != model.MigrationPhaseVerifying {
+		return nil, fmt.Errorf("verify requires phase=dual_write or verifying (got %s)", c.Phase)
+	}
+	policy, err := model.ParseMigrationPolicy(c.Policy)
+	if err != nil {
+		return nil, err
+	}
+	if len(policy.MetadataTypes) != 0 {
+		return nil, ErrMigrationMetadataUnsupported
+	}
+	repos, err := s.migrationRepos.ListByCampaign(ctx, campaignID)
+	if err != nil {
+		return nil, err
+	}
+	run, err := s.startMigrationRun(ctx, c.ID, 0, model.MigrationRunKindVerify, "api", "")
+	if err != nil {
+		return nil, err
+	}
+
+	perRepo := make([]*migration.ParityReport, 0, len(repos))
+	for _, mr := range repos {
+		rep, verr := s.verifyRepoRefs(ctx, c, mr)
+		if verr != nil {
+			rep = migration.BuildParityReport([]migration.Check{{
+				Category: "refs", Key: mr.SourceRepoKey, Status: migration.CheckFail, Detail: verr.Error(),
+			}})
+		}
+		perRepo = append(perRepo, rep)
+		if raw, merr := json.Marshal(rep); merr == nil {
+			now := time.Now()
+			_ = s.migrationRepos.UpdateFields(ctx, mr.ID, map[string]any{
+				"parity": string(raw), "parity_checked_at": &now,
+			})
+		}
+		nextState := model.MigrationPhaseVerifying
+		if !rep.Passed {
+			nextState = model.MigrationPhaseDualWrite
+		}
+		if mr.State != nextState {
+			_ = s.migrationRepos.UpdateFields(ctx, mr.ID, map[string]any{"state": nextState})
+		}
+	}
+	combined := migration.MergeParityReports(perRepo...)
+	if raw, merr := json.Marshal(combined); merr == nil {
+		if combined.Passed {
+			if err := s.setCampaignPhase(ctx, c, model.MigrationPhaseVerifying); err != nil {
+				s.finishMigrationRun(ctx, run, model.MigrationRunStatusFailed, string(raw), err)
+				return nil, err
+			}
+		} else if c.Phase == model.MigrationPhaseVerifying {
+			if err := s.setCampaignPhase(ctx, c, model.MigrationPhaseDualWrite); err != nil {
+				s.finishMigrationRun(ctx, run, model.MigrationRunStatusFailed, string(raw), err)
+				return nil, err
+			}
+		}
+		summary := string(raw)
+		if combined.Passed {
+			s.finishMigrationRun(ctx, run, model.MigrationRunStatusSuccess, summary, nil)
+		} else {
+			s.finishMigrationRun(ctx, run, model.MigrationRunStatusFailed, summary, errors.New("parity gate failed"))
+		}
+	}
+	return combined, nil
+}
+
+func (s *Service) verifyRepoRefs(ctx context.Context, c *model.MigrationCampaign, mr *model.MigrationRepo) (*migration.ParityReport, error) {
+	if mr.TargetRepoKey == "" {
+		return nil, errors.New("target repo is not bound")
+	}
+	srcRepo, err := s.GetRepo(ctx, mr.SourceRepoKey)
+	if err != nil {
+		return nil, errors.Wrap(err, "load source repo")
+	}
+	tgtRepo, err := s.GetRepo(ctx, mr.TargetRepoKey)
+	if err != nil {
+		return nil, errors.Wrap(err, "load target repo")
+	}
+	srcPlat, err := s.GetPlatformByID(ctx, c.SourcePlatformID)
+	if err != nil {
+		return nil, errors.Wrap(err, "load source platform")
+	}
+	tgtPlat, err := s.GetPlatformByID(ctx, c.TargetPlatformID)
+	if err != nil {
+		return nil, errors.Wrap(err, "load target platform")
+	}
+	srcRefs, err := s.migPlatform.CollectRefs(ctx, srcPlat, srcRepo.PlatformOwner, srcRepo.PlatformRepo)
+	if err != nil {
+		return nil, errors.Wrap(err, "collect source refs")
+	}
+	tgtRefs, err := s.migPlatform.CollectRefs(ctx, tgtPlat, tgtRepo.PlatformOwner, tgtRepo.PlatformRepo)
+	if err != nil {
+		return nil, errors.Wrap(err, "collect target refs")
+	}
+	checks := migration.CompareRefs(srcRefs, tgtRefs)
+	for i := range checks {
+		checks[i].Key = mr.SourceRepoKey + ":" + checks[i].Key
+	}
+	return migration.BuildParityReport(checks), nil
+}
+
+// GetMigrationParity 读取仓库对最近一次 Parity 报告。
+func (s *Service) GetMigrationParity(ctx context.Context, repoID uint) (*migration.ParityReport, error) {
+	mr, err := s.migrationRepos.Get(ctx, repoID)
+	if err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			return nil, ErrMigrationNotFound
+		}
+		return nil, err
+	}
+	if mr.Parity == "" {
+		return nil, errors.New("no parity report recorded yet")
+	}
+	var rep migration.ParityReport
+	if err := json.Unmarshal([]byte(mr.Parity), &rep); err != nil {
+		return nil, errors.Wrap(err, "decode parity report")
+	}
+	return &rep, nil
+}
+
+// CutoverMigration 冻结源仓 → 最终追平 → 最终门禁 → 启用目标 → 收尾禁用任务/删 webhook。
+// 冻结后的任一失败自动回滚(解冻源仓、恢复双写、目标保持只读)。
+func (s *Service) CutoverMigration(ctx context.Context, campaignID uint) (*migration.CutoverReport, error) {
+	c, err := s.GetMigrationCampaign(ctx, campaignID)
+	if err != nil {
+		return nil, err
+	}
+	if c.Phase != model.MigrationPhaseVerifying {
+		return nil, fmt.Errorf("cutover requires phase=verifying (got %s)", c.Phase)
+	}
+	policy, err := model.ParseMigrationPolicy(c.Policy)
+	if err != nil {
+		return nil, err
+	}
+	if len(policy.MetadataTypes) != 0 {
+		return nil, ErrMigrationMetadataUnsupported
+	}
+	repos, err := s.migrationRepos.ListByCampaign(ctx, campaignID)
+	if err != nil {
+		return nil, err
+	}
+	run, err := s.startMigrationRun(ctx, c.ID, 0, model.MigrationRunKindCutover, "api", "")
+	if err != nil {
+		return nil, err
+	}
+	srcPlat, err := s.GetPlatformByID(ctx, c.SourcePlatformID)
+	if err != nil {
+		return nil, errors.Wrap(err, "load source platform")
+	}
+	report := &migration.CutoverReport{CampaignID: c.ID}
+	var frozen []cutoverFrozenRepo
+
+	rollback := func(cause error) (*migration.CutoverReport, error) {
+		rbErr := s.rollbackFrozen(ctx, c, frozen)
+		s.finishMigrationRun(ctx, run, model.MigrationRunStatusFailed, "", cause)
+		if rbErr != nil {
+			_ = s.migrationCampaigns.UpdateFields(ctx, c.ID, map[string]any{"phase": model.MigrationPhaseFailed})
+			c.Phase = model.MigrationPhaseFailed
+			return report, errors.Wrap(rbErr, "cutover failed and rollback failed")
+		}
+		if c.Phase == model.MigrationPhaseCutover {
+			if err := s.setCampaignPhase(ctx, c, model.MigrationPhaseDualWrite); err != nil {
+				return report, err
+			}
+		}
+		for _, mr := range repos {
+			if mr.State != model.MigrationPhaseCompleted {
+				_ = s.migrationRepos.UpdateFields(ctx, mr.ID, map[string]any{"state": model.MigrationPhaseDualWrite})
+			}
+		}
+		return report, nil
+	}
+
+	// 先进入 cutover 阶段(允许 cutover -> dual_write/verifying 回滚转换)。
+	if err := s.setCampaignPhase(ctx, c, model.MigrationPhaseCutover); err != nil {
+		s.finishMigrationRun(ctx, run, model.MigrationRunStatusFailed, "", err)
+		return nil, err
+	}
+
+	for _, mr := range repos {
+		rr := migration.CutoverRepoReport{RepoID: mr.ID, SourceRepoKey: mr.SourceRepoKey, TargetRepoKey: mr.TargetRepoKey}
+		if mr.State != model.MigrationPhaseVerifying {
+			rr.Error = fmt.Sprintf("repo state is %s, require verifying", mr.State)
+			report.Repos = append(report.Repos, rr)
+			return rollback(errors.New(rr.Error))
+		}
+		srcRepo, rerr := s.GetRepo(ctx, mr.SourceRepoKey)
+		if rerr != nil {
+			rr.Error = rerr.Error()
+			report.Repos = append(report.Repos, rr)
+			return rollback(rerr)
+		}
+		// 1) 冻结源仓
+		if aerr := s.migPlatform.ArchiveRepo(ctx, srcPlat, srcRepo.PlatformOwner, srcRepo.PlatformRepo); aerr != nil {
+			// 归档失败:源仓未被改动,无需回滚(保持 verifying 可重试)。
+			rr.Error = "archive source: " + aerr.Error()
+			report.Repos = append(report.Repos, rr)
+			s.finishMigrationRun(ctx, run, model.MigrationRunStatusFailed, "", aerr)
+			_ = s.setCampaignPhase(ctx, c, model.MigrationPhaseVerifying)
+			return report, nil
+		}
+		now := time.Now()
+		_ = s.migrationRepos.UpdateFields(ctx, mr.ID, map[string]any{"source_frozen_at": &now})
+		mr.SourceFrozenAt = &now
+		rr.Frozen = true
+		frozen = append(frozen, cutoverFrozenRepo{mr: mr, src: srcRepo, plat: srcPlat})
+
+		// 2) 排空 + 最终追平
+		if serr := s.migGit.RunAndWait(ctx, mr.SyncTaskKey); serr != nil {
+			rr.Error = "final sync: " + serr.Error()
+			report.Repos = append(report.Repos, rr)
+			return rollback(serr)
+		}
+
+		// 3) 最终门禁(冻结后重跑,不复用 verifying 的旧报告)
+		parity, verr := s.verifyRepoRefs(ctx, c, mr)
+		if verr != nil {
+			rr.Error = "final parity: " + verr.Error()
+			report.Repos = append(report.Repos, rr)
+			return rollback(verr)
+		}
+		rr.Parity = parity
+		if raw, merr := json.Marshal(parity); merr == nil {
+			checked := time.Now()
+			_ = s.migrationRepos.UpdateFields(ctx, mr.ID, map[string]any{
+				"parity": string(raw), "parity_checked_at": &checked,
+			})
+		}
+		if !parity.Passed {
+			rr.Error = "final parity gate failed"
+			report.Repos = append(report.Repos, rr)
+			return rollback(errors.New("final parity gate failed"))
+		}
+
+		// 4) 启用目标(M1 仅置状态;成员角色恢复在 M2/M3)
+		_ = s.migrationRepos.UpdateFields(ctx, mr.ID, map[string]any{"target_writable": true})
+		rr.TargetWritable = true
+		report.Repos = append(report.Repos, rr)
+	}
+
+	// 5) 收尾:删源仓迁移 webhook、禁用托管任务、仓库对/活动 completed。
+	cleanupFailures := []string{}
+	for _, mr := range repos {
+		if mr.SourceWebhookID != 0 {
+			srcRepo, rerr := s.GetRepo(ctx, mr.SourceRepoKey)
+			if rerr != nil {
+				cleanupFailures = append(cleanupFailures, "load source repo: "+rerr.Error())
+			} else if derr := s.migPlatform.DeleteWebhook(ctx, srcPlat, srcRepo.PlatformOwner, srcRepo.PlatformRepo, mr.SourceWebhookID); derr != nil {
+				cleanupFailures = append(cleanupFailures, "delete webhook: "+derr.Error())
+			}
+		}
+		if mr.SyncTaskKey != "" {
+			if derr := s.migGit.Disable(ctx, mr.SyncTaskKey); derr != nil {
+				cleanupFailures = append(cleanupFailures, "disable task: "+derr.Error())
+			}
+		}
+		_ = s.migrationRepos.UpdateFields(ctx, mr.ID, map[string]any{"state": model.MigrationPhaseCompleted})
+	}
+	report.Completed = true
+	summary := ""
+	if raw, merr := json.Marshal(report); merr == nil {
+		summary = string(raw)
+	}
+	if len(cleanupFailures) > 0 {
+		s.finishMigrationRun(ctx, run, model.MigrationRunStatusSuccess,
+			summary+"\ncleanup_warnings="+fmt.Sprintf("%v", cleanupFailures), nil)
+	} else {
+		s.finishMigrationRun(ctx, run, model.MigrationRunStatusSuccess, summary, nil)
+	}
+	if err := s.setCampaignPhase(ctx, c, model.MigrationPhaseCompleted); err != nil {
+		return report, err
+	}
+	return report, nil
+}
+
+// cutoverFrozenRepo 记录本次 cutover 已冻结的源仓,供失败回滚解冻。
+type cutoverFrozenRepo struct {
+	mr   *model.MigrationRepo
+	src  *model.Repo
+	plat *model.Platform
+}
+
+// rollbackFrozen 解冻本次 cutover 已冻结的源仓,并恢复仓库对状态为 dual_write。
+func (s *Service) rollbackFrozen(ctx context.Context, _ *model.MigrationCampaign, frozen []cutoverFrozenRepo) error {
+	if len(frozen) == 0 {
+		return nil
+	}
+	var firstErr error
+	for _, f := range frozen {
+		if err := s.migPlatform.UnarchiveRepo(ctx, f.plat, f.src.PlatformOwner, f.src.PlatformRepo); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		_ = s.migrationRepos.UpdateFields(ctx, f.mr.ID, map[string]any{
+			"source_frozen_at": nil, "state": model.MigrationPhaseDualWrite, "last_error": "",
+		})
+	}
+	return firstErr
+}
+
+// RollbackMigration 人工中止活动:若有冻结源仓先解冻,停止托管任务,活动标 rolled_back。
+func (s *Service) RollbackMigration(ctx context.Context, campaignID uint, reason string) error {
+	c, err := s.GetMigrationCampaign(ctx, campaignID)
+	if err != nil {
+		return err
+	}
+	if c.Phase == model.MigrationPhaseCompleted || c.Phase == model.MigrationPhaseRolledBack {
+		return fmt.Errorf("cannot rollback campaign in terminal phase %s", c.Phase)
+	}
+	srcPlat, err := s.GetPlatformByID(ctx, c.SourcePlatformID)
+	if err != nil {
+		return err
+	}
+	repos, err := s.migrationRepos.ListByCampaign(ctx, campaignID)
+	if err != nil {
+		return err
+	}
+	for _, mr := range repos {
+		if mr.SourceFrozenAt != nil {
+			srcRepo, rerr := s.GetRepo(ctx, mr.SourceRepoKey)
+			if rerr == nil {
+				if uerr := s.migPlatform.UnarchiveRepo(ctx, srcPlat, srcRepo.PlatformOwner, srcRepo.PlatformRepo); uerr != nil {
+					_ = s.setCampaignPhase(ctx, c, model.MigrationPhaseFailed)
+					return errors.Wrap(uerr, "unarchive source during rollback")
+				}
+			}
+		}
+		if mr.SyncTaskKey != "" {
+			_ = s.migGit.Disable(ctx, mr.SyncTaskKey)
+		}
+		_ = s.migrationRepos.UpdateFields(ctx, mr.ID, map[string]any{
+			"source_frozen_at": nil, "state": model.MigrationPhaseRolledBack, "last_error": reason,
+		})
+	}
+	if err := s.setCampaignPhase(ctx, c, model.MigrationPhaseRolledBack); err != nil {
+		return err
+	}
+	_, _ = s.startMigrationRun(ctx, c.ID, 0, model.MigrationRunKindRollback, "api", "reason="+reason)
+	return nil
+}
