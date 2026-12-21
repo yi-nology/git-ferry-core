@@ -1144,7 +1144,7 @@ func (pc *metadataParityChecker) checkReleases(ctx context.Context) error {
 			diffs = append(diffs, fmt.Sprintf("title source=%q target=%q", sr.Title, tr.Title))
 		}
 		if sr.Body != tr.Body {
-			diffs = append(diffs, fmt.Sprintf("body mismatch"))
+			diffs = append(diffs, "body mismatch")
 		}
 		if sr.Draft != tr.Draft {
 			diffs = append(diffs, fmt.Sprintf("draft source=%v target=%v", sr.Draft, tr.Draft))

@@ -106,8 +106,6 @@ func (f *fakeMigrationMetadata) totalWrites() int {
 	return n
 }
 
-func (f *fakeMigrationMetadata) callCount(method string) int { return f.calls[method] }
-
 // resetCounts 重置调用/写计数(不重置内存对象)。
 func (f *fakeMigrationMetadata) resetCounts() {
 	f.calls = map[string]int{}
@@ -402,10 +400,6 @@ func (f *fakeMigrationMetadata) milestoneCount(owner, repo string) int {
 
 func (f *fakeMigrationMetadata) issueCount(owner, repo string) int {
 	return len(f.bucket(owner, repo).issues)
-}
-
-func (f *fakeMigrationMetadata) releaseCount(owner, repo string) int {
-	return len(f.bucket(owner, repo).releases)
 }
 
 func (f *fakeMigrationMetadata) collaborator(owner, repo, username string) *sdkmodel.Collaborator {
