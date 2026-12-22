@@ -6,13 +6,13 @@ require (
 	github.com/alicebob/miniredis/v2 v2.41.0
 	github.com/glebarez/sqlite v1.11.0
 	github.com/go-git/go-git/v5 v5.19.5
-	github.com/oekit/concurrency v0.52.0
-	github.com/oekit/core v0.23.1
-	github.com/oekit/gormx v0.19.0
-	github.com/oekit/logx v0.16.0
-	github.com/oekit/metrics v0.5.0
-	github.com/oekit/pkg v0.85.0
-	github.com/oekit/redisx v0.24.0
+	github.com/oekit/concurrency v0.54.0
+	github.com/oekit/core v0.24.0
+	github.com/oekit/gormx v0.21.1
+	github.com/oekit/logx v0.18.0
+	github.com/oekit/metrics v0.7.0
+	github.com/oekit/pkg v0.87.0
+	github.com/oekit/redisx v0.26.0
 	github.com/oekit/tracing/gormotel v0.1.1
 	github.com/oekit/tracing/redisotel v0.1.1
 	github.com/prometheus/client_golang v1.25.0
@@ -20,7 +20,7 @@ require (
 	github.com/redis/go-redis/v9 v9.24.1
 	github.com/sergi/go-diff v1.4.5
 	github.com/stretchr/testify v1.12.1
-	github.com/yi-nology/go-git-platform v1.18.1
+	github.com/yi-nology/go-git-platform v1.20.0
 	golang.org/x/crypto v0.62.0
 	golang.org/x/mod v0.44.0
 	golang.org/x/tools v0.54.0
@@ -97,9 +97,9 @@ require (
 	github.com/skeema/knownhosts v1.3.3 // indirect
 	github.com/xanzy/ssh-agent v0.3.3 // indirect
 	github.com/yi-nology/go-gitcode v0.18.0 // indirect
-	github.com/yi-nology/go-gongfeng v0.7.3 // indirect
+	github.com/yi-nology/go-gongfeng v0.7.4 // indirect
 	github.com/yuin/gopher-lua v1.1.2 // indirect
-	gitlab.com/gitlab-org/api/client-go/v3 v3.70.0 // indirect
+	gitlab.com/gitlab-org/api/client-go/v3 v3.70.1 // indirect
 	go.opentelemetry.io/auto/sdk v1.2.2 // indirect
 	go.opentelemetry.io/otel v1.48.0 // indirect
 	go.opentelemetry.io/otel/log v1.48.0 // indirect
