@@ -2,6 +2,16 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [v0.87.1] - 2026-12-22
+
+### Fixed
+
+- **平台 API URL 推导兼容带 scheme 的实例地址**：`GetAPIURL` 现在会先拆分
+  `instance_url` 中的 `scheme://` 并清理末尾 `/`，裸主机仍默认补 `https://`；
+  显式 `http://` 自建实例保留原 scheme。修复传入 `https://gitlab.example.com`
+  时拼出 `https://https://gitlab.example.com/api/v4` 的坏 API URL，并补全
+  SaaS 实例/带 scheme/带尾斜杠/HTTP 实例的回归测试。
+
 ## [v0.87.0] - 2026-12-22
 
 ### Improved
