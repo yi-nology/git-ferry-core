@@ -1,6 +1,7 @@
 package model
 
 import (
+	"strings"
 	"time"
 
 	sdkmodel "github.com/yi-nology/go-git-platform/model"
@@ -122,16 +123,27 @@ var PlatformAPIBaseURLs = map[string]string{
 // SDK 的 provider.NewProvider 也能推导已知平台的 URL,但 DB 字段 NOT NULL
 // 要求壳层在创建时就提供非空值,因此保留此辅助函数。
 func GetAPIURL(platformType, instanceURL string) string {
+	instanceURL = strings.TrimSpace(instanceURL)
 	if instanceURL == "" {
 		instanceURL = PlatformDefaultInstances[platformType]
 	}
+	// 兼容两种录入口径:裸主机(gitlab.example.com)与带 scheme 的实例地址
+	// (https://gitlab.example.com)。后者若不拆 scheme 会拼出
+	// "https://https://..." 的坏 API URL;显式 http:// 自建实例保留 scheme。
+	scheme := "https://"
+	host := instanceURL
+	if i := strings.Index(host, "://"); i >= 0 {
+		scheme = host[:i+3]
+		host = host[i+3:]
+	}
+	host = strings.TrimSuffix(host, "/")
 	// 已知 SaaS 实例:API 基址是另一个主机,不能按"主机+路径"拼。
-	if base, ok := PlatformAPIBaseURLs[instanceURL]; ok {
+	if base, ok := PlatformAPIBaseURLs[host]; ok {
 		return base
 	}
 	apiPath := PlatformAPIPaths[platformType]
 	if apiPath == "" {
 		return ""
 	}
-	return "https://" + instanceURL + apiPath
+	return scheme + host + apiPath
 }
