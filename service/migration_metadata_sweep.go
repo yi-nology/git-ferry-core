@@ -488,6 +488,9 @@ func (s *Service) SweepMigrationRepo(ctx context.Context, repoID uint) error {
 	if len(warnings) > 0 {
 		summary.Warnings = append(summary.Warnings, warnings...)
 	}
+	if len(ms.drift) > 0 {
+		summary.Warnings = append(summary.Warnings, ms.drift...)
+	}
 	summary.WarningCount = len(summary.Warnings)
 	if len(ms.degraded) > 0 {
 		summary.Degraded = append(summary.Degraded, ms.degraded...)

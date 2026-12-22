@@ -151,9 +151,17 @@ func TestMigrationSweep_RepairsTargetDriftAndIsIdempotent(t *testing.T) {
 	summary := parseSweepSummary(t, run)
 	require.GreaterOrEqual(t, summary.Updated, 3)
 	require.Equal(t, summary.WarningCount, len(summary.Warnings))
-	require.Zero(t, summary.WarningCount, "clean fixture must not warn: %v", summary.Warnings)
+	require.Greater(t, summary.WarningCount, 0, "target-side drift must emit warnings: %v", summary.Warnings)
+	joinedWarnings := strings.Join(summary.Warnings, "\n")
+	for _, want := range []string{
+		"target_drift issue/1:", "target_drift issue_comment/101:",
+		"target_drift pull_request/1:", "target_drift cr_comment/301:",
+		"target_drift release/v1.0.0:",
+	} {
+		require.Contains(t, joinedWarnings, want)
+	}
 	require.Zero(t, summary.DegradedCount)
-	require.Zero(t, countOutboxTopic(t, fx.svc, model.OutboxTopicMigrationDrift))
+	require.EqualValues(t, 1, countOutboxTopic(t, fx.svc, model.OutboxTopicMigrationDrift))
 
 	reloaded, err := fx.svc.migrationRepos.Get(ctx, fx.mr.ID)
 	require.NoError(t, err)
@@ -172,6 +180,8 @@ func TestMigrationSweep_RepairsTargetDriftAndIsIdempotent(t *testing.T) {
 	require.Zero(t, summary2.Updated)
 	require.Zero(t, summary2.Deleted)
 	require.Zero(t, summary2.WarningCount)
+	require.EqualValues(t, 1, countOutboxTopic(t, fx.svc, model.OutboxTopicMigrationDrift),
+		"repaired second sweep must not emit another drift outbox")
 }
 
 // TestMigrationSweep_DeletePropagationEnabled 覆盖源删除传播:issue/MR 关闭、

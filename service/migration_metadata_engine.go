@@ -36,6 +36,7 @@ type metaSync struct {
 	// targetMembers 目标侧已有成员集合(username → username);nil 表示未成功加载。
 	targetMembers map[string]string
 	degraded      []string
+	drift         []string
 
 	srcLabels     map[string]*sdkmodel.Label
 	tgtLabels     map[string]*sdkmodel.Label
@@ -67,6 +68,19 @@ func newMetaSync(svc *Service, c *model.MigrationCampaign, policy model.Migratio
 
 func (e *metaSync) noteDegraded(format string, args ...any) {
 	e.degraded = append(e.degraded, fmt.Sprintf(format, args...))
+}
+
+// noteTargetDrift 记录目标侧真实漂移:仅当源自上次收敛以来未变化
+// (mapping.ContentFingerprint == 当前源指纹)而目标内容已偏离期望时告警。
+// 若源本身已变化,目标差异可能只是尚未收敛的源变更,不误报 target_drift。
+func (e *metaSync) noteTargetDrift(objectType, key string, m *model.MigrationMapping, sourceFP string, diffs []string) {
+	if m == nil || len(diffs) == 0 || sourceFP == "" {
+		return
+	}
+	if m.ContentFingerprint == "" || m.ContentFingerprint != sourceFP {
+		return
+	}
+	e.drift = append(e.drift, fmt.Sprintf("target_drift %s/%s: %s", objectType, key, strings.Join(diffs, "; ")))
 }
 
 func (e *metaSync) campaignID() uint {
@@ -509,20 +523,25 @@ func (e *metaSync) ensureLabel(ctx context.Context, name, color, desc string) er
 		}
 	}
 	src := &sdkmodel.Label{Name: name, Color: color, Description: desc}
+	srcFP := migration.LabelFingerprint(src)
 	if ok && cur != nil {
 		opts := sdkprov.UpdateLabelOptions{}
 		changed := false
+		var driftDiffs []string
 		if cur.Color != color {
 			c := color
 			opts.Color = &c
 			changed = true
+			driftDiffs = append(driftDiffs, fmt.Sprintf("color source=%q target=%q", color, cur.Color))
 		}
 		if cur.Description != desc {
 			d := desc
 			opts.Description = &d
 			changed = true
+			driftDiffs = append(driftDiffs, fmt.Sprintf("description source=%q target=%q", desc, cur.Description))
 		}
 		if changed {
+			e.noteTargetDrift(model.MigrationObjectLabel, name, m, srcFP, driftDiffs)
 			owner, repo := e.tgtOwnerRepo()
 			updated, uerr := e.meta.UpdateLabel(ctx, e.tgtPlat, owner, repo, targetName, opts)
 			if uerr != nil {
@@ -540,7 +559,7 @@ func (e *metaSync) ensureLabel(ctx context.Context, name, color, desc string) er
 		}
 		m.TargetNumber = targetName
 		m.SourceUpdatedAt = time.Time{}
-		return e.saveConverged(ctx, m, migration.LabelFingerprint(src))
+		return e.saveConverged(ctx, m, srcFP)
 	}
 	owner, repo := e.tgtOwnerRepo()
 	created, cerr := e.meta.CreateLabel(ctx, e.tgtPlat, owner, repo, sdkprov.CreateLabelOptions{
@@ -559,7 +578,7 @@ func (e *metaSync) ensureLabel(ctx context.Context, name, color, desc string) er
 	labels[targetName] = created
 	m.TargetNumber = targetName
 	m.SourceUpdatedAt = time.Time{}
-	return e.saveConverged(ctx, m, migration.LabelFingerprint(src))
+	return e.saveConverged(ctx, m, srcFP)
 }
 
 func findTargetMilestone(list map[string]sdkmodel.Milestone, number, title string) (sdkmodel.Milestone, bool) {
@@ -614,32 +633,39 @@ func (e *metaSync) ensureMilestone(ctx context.Context, src sdkmodel.Milestone, 
 	if lookupNumber == "" {
 		lookupNumber = m.TargetNumber
 	}
+	srcFP := migration.MilestoneFingerprint(&src)
 	if cur, ok := findTargetMilestone(list, lookupNumber, src.Title); ok {
 		opts := sdkprov.UpdateMilestoneOptions{}
 		changed := false
+		var driftDiffs []string
 		if cur.Title != src.Title {
 			t := src.Title
 			opts.Title = &t
 			changed = true
+			driftDiffs = append(driftDiffs, fmt.Sprintf("title source=%q target=%q", src.Title, cur.Title))
 		}
 		if cur.Description != src.Description {
 			d := src.Description
 			opts.Description = &d
 			changed = true
+			driftDiffs = append(driftDiffs, fmt.Sprintf("description source=%q target=%q", src.Description, cur.Description))
 		}
 		if cur.State != src.State {
 			opts.State = src.State
 			changed = true
+			driftDiffs = append(driftDiffs, fmt.Sprintf("state source=%q target=%q", src.State, cur.State))
 		}
 		if src.DueOn != nil && !sameTime(cur.DueOn, src.DueOn) {
 			t := *src.DueOn
 			opts.DueOn = &t
 			changed = true
+			driftDiffs = append(driftDiffs, "due_on differs")
 		}
 		if src.DueOn == nil && cur.DueOn != nil {
 			e.noteDegraded("milestone %q due date cannot be cleared on target", key)
 		}
 		if changed {
+			e.noteTargetDrift(model.MigrationObjectMilestone, key, m, srcFP, driftDiffs)
 			owner, repo := e.tgtOwnerRepo()
 			updated, uerr := e.meta.UpdateMilestone(ctx, e.tgtPlat, owner, repo, cur.Number, opts)
 			if uerr != nil {
@@ -671,7 +697,7 @@ func (e *metaSync) ensureMilestone(ctx context.Context, src sdkmodel.Milestone, 
 		}
 		m.TargetNumber = cur.Number
 		m.SourceUpdatedAt = time.Time{}
-		return e.saveConverged(ctx, m, migration.MilestoneFingerprint(&src))
+		return e.saveConverged(ctx, m, srcFP)
 	}
 	owner, repo := e.tgtOwnerRepo()
 	created, cerr := e.meta.CreateMilestone(ctx, e.tgtPlat, owner, repo, sdkprov.CreateMilestoneOptions{
@@ -688,8 +714,7 @@ func (e *metaSync) ensureMilestone(ctx context.Context, src sdkmodel.Milestone, 
 	}
 	list[created.Number] = *created
 	m.TargetNumber = created.Number
-	fp := migration.MilestoneFingerprint(&src)
-	if err := e.saveConverged(ctx, m, fp); err != nil {
+	if err := e.saveConverged(ctx, m, srcFP); err != nil {
 		return err
 	}
 	if created.State != src.State {
@@ -857,6 +882,7 @@ func (e *metaSync) ensureIssue(ctx context.Context, src *sdkmodel.Issue) (string
 		return "", err
 	}
 	key := strings.TrimSpace(src.Number)
+	srcFP := migration.IssueFingerprint(src)
 	existing, err := e.findMapping(ctx, model.MigrationObjectIssue, key)
 	if err != nil {
 		return "", err
@@ -866,7 +892,7 @@ func (e *metaSync) ensureIssue(ctx context.Context, src *sdkmodel.Issue) (string
 	adoptable := existing != nil && existing.TargetNumber == "" &&
 		(existing.Status == model.MigrationMappingPending || existing.Status == model.MigrationMappingFailed)
 	if existing != nil && existing.TargetNumber != "" {
-		targetNumber, cerr := e.convergeIssue(ctx, existing, desired)
+		targetNumber, cerr := e.convergeIssue(ctx, existing, desired, srcFP)
 		if cerr != nil {
 			e.markMappingFailed(ctx, existing, cerr)
 			return "", cerr
@@ -897,7 +923,7 @@ func (e *metaSync) ensureIssue(ctx context.Context, src *sdkmodel.Issue) (string
 			if serr := e.persistMapping(ctx, m); serr != nil {
 				return "", serr
 			}
-			targetNumber, cerr := e.convergeIssue(ctx, m, desired)
+			targetNumber, cerr := e.convergeIssue(ctx, m, desired, srcFP)
 			if cerr != nil {
 				e.markMappingFailed(ctx, m, cerr)
 				return "", cerr
@@ -910,7 +936,7 @@ func (e *metaSync) ensureIssue(ctx context.Context, src *sdkmodel.Issue) (string
 		}
 	}
 	if m.TargetNumber != "" {
-		targetNumber, cerr := e.convergeIssue(ctx, m, desired)
+		targetNumber, cerr := e.convergeIssue(ctx, m, desired, srcFP)
 		if cerr != nil {
 			e.markMappingFailed(ctx, m, cerr)
 			return "", cerr
@@ -1017,12 +1043,31 @@ func (e *metaSync) convergeIssueState(ctx context.Context, targetNumber string, 
 	return nil
 }
 
-func (e *metaSync) convergeIssue(ctx context.Context, m *model.MigrationMapping, desired *sdkmodel.Issue) (string, error) {
+func (e *metaSync) convergeIssue(ctx context.Context, m *model.MigrationMapping, desired *sdkmodel.Issue, srcFP string) (string, error) {
 	targetNumber := m.TargetNumber
 	owner, repo := e.tgtOwnerRepo()
 	cur, err := e.meta.GetIssue(ctx, e.tgtPlat, owner, repo, targetNumber)
 	if err != nil {
 		return targetNumber, errors.Wrapf(err, "get target issue %s", targetNumber)
+	}
+	diffs := []string{}
+	if desired.Title != cur.Title {
+		diffs = append(diffs, fmt.Sprintf("title source=%q target=%q", desired.Title, cur.Title))
+	}
+	if desired.Body != cur.Body {
+		diffs = append(diffs, "body differs")
+	}
+	if !sameStringSet(desired.Labels, cur.Labels) {
+		diffs = append(diffs, fmt.Sprintf("labels source=%v target=%v", desired.Labels, cur.Labels))
+	}
+	if !sameStringSet(desired.Assignees, cur.Assignees) {
+		diffs = append(diffs, fmt.Sprintf("assignees source=%v target=%v", desired.Assignees, cur.Assignees))
+	}
+	if milestoneNumberValue(desired.Milestone) != milestoneNumberValue(cur.Milestone) {
+		diffs = append(diffs, "milestone differs")
+	}
+	if cur.State != desired.State {
+		diffs = append(diffs, fmt.Sprintf("state source=%q target=%q", desired.State, cur.State))
 	}
 	if err := e.convergeIssueState(ctx, targetNumber, cur, desired.State); err != nil {
 		return targetNumber, err
@@ -1056,6 +1101,9 @@ func (e *metaSync) convergeIssue(ctx context.Context, m *model.MigrationMapping,
 		ms := desMs
 		opts.MilestonePatch = &ms
 		changed = true
+	}
+	if len(diffs) > 0 {
+		e.noteTargetDrift(model.MigrationObjectIssue, m.SourceNumber, m, srcFP, diffs)
 	}
 	if changed {
 		if _, uerr := e.meta.UpdateIssue(ctx, e.tgtPlat, owner, repo, targetNumber, opts); uerr != nil {
@@ -1207,13 +1255,16 @@ func (e *metaSync) convergeIssueComment(ctx context.Context, m *model.MigrationM
 	if target == nil {
 		return false, nil
 	}
+	srcFP := migration.IssueCommentFingerprint(c)
 	if target.Body != c.Body {
+		e.noteTargetDrift(model.MigrationObjectIssueComment, m.SourceNumber, m, srcFP,
+			[]string{"body differs"})
 		if _, uerr := e.meta.UpdateIssueComment(ctx, e.tgtPlat, owner, repo, targetIssueNumber, targetID, c.Body); uerr != nil {
 			return true, errors.Wrapf(uerr, "update issue comment %d", targetID)
 		}
 	}
 	m.SourceUpdatedAt = c.UpdatedAt
-	if serr := e.saveConverged(ctx, m, migration.IssueCommentFingerprint(c)); serr != nil {
+	if serr := e.saveConverged(ctx, m, srcFP); serr != nil {
 		return true, serr
 	}
 	return true, nil
@@ -1592,7 +1643,25 @@ func (e *metaSync) convergeCR(ctx context.Context, m *model.MigrationMapping, sr
 	if err != nil {
 		return targetNumber, errors.Wrapf(err, "get target change request %s", targetNumber)
 	}
-	if err := e.convergeCRState(ctx, targetNumber, cur, migration.NormalizeCRStateForTarget(src.State)); err != nil {
+	srcFP := migration.CRFingerprint(src)
+	wantState := migration.NormalizeCRStateForTarget(src.State)
+	var diffs []string
+	if src.Title != cur.Title {
+		diffs = append(diffs, fmt.Sprintf("title source=%q target=%q", src.Title, cur.Title))
+	}
+	if src.Description != cur.Description {
+		diffs = append(diffs, "description differs")
+	}
+	if src.TargetBranch != "" && src.TargetBranch != cur.TargetBranch {
+		diffs = append(diffs, fmt.Sprintf("target_branch source=%q target=%q", src.TargetBranch, cur.TargetBranch))
+	}
+	if cur.State != wantState {
+		diffs = append(diffs, fmt.Sprintf("state source=%q target=%q", wantState, cur.State))
+	}
+	if !sameStringSet(src.Labels, cur.Labels) {
+		diffs = append(diffs, fmt.Sprintf("labels source=%v target=%v", src.Labels, cur.Labels))
+	}
+	if err := e.convergeCRState(ctx, targetNumber, cur, wantState); err != nil {
 		return targetNumber, err
 	}
 	opts := sdkprov.UpdateCROptions{}
@@ -1609,6 +1678,9 @@ func (e *metaSync) convergeCR(ctx context.Context, m *model.MigrationMapping, sr
 	if src.TargetBranch != "" && src.TargetBranch != cur.TargetBranch {
 		opts.TargetBranch = src.TargetBranch
 		changed = true
+	}
+	if len(diffs) > 0 {
+		e.noteTargetDrift(model.MigrationObjectPR, m.SourceNumber, m, srcFP, diffs)
 	}
 	if changed {
 		if _, uerr := e.meta.UpdateCR(ctx, e.tgtPlat, owner, repo, targetNumber, opts); uerr != nil {
@@ -1828,13 +1900,16 @@ func (e *metaSync) convergeCRComment(ctx context.Context, m *model.MigrationMapp
 	if target == nil {
 		return false, nil
 	}
+	srcFP := migration.CRCommentFingerprint(c)
 	if target.Body != c.Body {
+		e.noteTargetDrift(model.MigrationObjectCRComment, m.SourceNumber, m, srcFP,
+			[]string{"body differs"})
 		if _, uerr := e.meta.UpdateCRNote(ctx, e.tgtPlat, owner, repo, targetCRNumber, m.TargetNumber, c.Body); uerr != nil {
 			return true, errors.Wrapf(uerr, "update change request note %s", m.TargetNumber)
 		}
 	}
 	m.SourceUpdatedAt = c.UpdatedAt
-	if serr := e.saveConverged(ctx, m, migration.CRCommentFingerprint(c)); serr != nil {
+	if serr := e.saveConverged(ctx, m, srcFP); serr != nil {
 		return true, serr
 	}
 	return true, nil
@@ -1891,37 +1966,44 @@ func (e *metaSync) ensureRelease(ctx context.Context, src *sdkmodel.ReleaseInfo)
 		e.markMappingFailed(ctx, m, gerr)
 		return errors.Wrapf(gerr, "get target release %s", key)
 	}
+	srcFP := migration.ReleaseFingerprint(src)
 	if gerr == nil && cur != nil {
 		opts := sdkprov.UpdateReleaseOptions{}
 		changed := false
+		var diffs []string
 		if cur.Title != src.Title {
 			t := src.Title
 			opts.Name = &t
 			changed = true
+			diffs = append(diffs, fmt.Sprintf("title source=%q target=%q", src.Title, cur.Title))
 		}
 		if cur.Body != src.Body {
 			b := src.Body
 			opts.Body = &b
 			changed = true
+			diffs = append(diffs, "body differs")
 		}
 		if cur.Draft != src.Draft {
 			d := src.Draft
 			opts.Draft = &d
 			changed = true
+			diffs = append(diffs, "draft differs")
 		}
 		if cur.Prerelease != src.Prerelease {
 			p := src.Prerelease
 			opts.Prerelease = &p
 			changed = true
+			diffs = append(diffs, "prerelease differs")
 		}
 		if changed {
+			e.noteTargetDrift(model.MigrationObjectRelease, key, m, srcFP, diffs)
 			if _, uerr := e.meta.UpdateRelease(ctx, e.tgtPlat, owner, repo, key, opts); uerr != nil {
 				e.markMappingFailed(ctx, m, uerr)
 				return errors.Wrapf(uerr, "update release %s", key)
 			}
 		}
 		m.TargetNumber = key
-		return e.saveConverged(ctx, m, migration.ReleaseFingerprint(src))
+		return e.saveConverged(ctx, m, srcFP)
 	}
 	created, cerr := e.meta.CreateRelease(ctx, e.tgtPlat, owner, repo, sdkprov.CreateReleaseOptions{
 		TagName: key, Title: src.Title, Body: src.Body, Draft: src.Draft, Prerelease: src.Prerelease,
@@ -1935,7 +2017,7 @@ func (e *metaSync) ensureRelease(ctx context.Context, src *sdkmodel.ReleaseInfo)
 		targetTag = created.TagName
 	}
 	m.TargetNumber = targetTag
-	return e.saveConverged(ctx, m, migration.ReleaseFingerprint(src))
+	return e.saveConverged(ctx, m, srcFP)
 }
 
 // --- Repository settings ensure ---
@@ -2161,6 +2243,8 @@ func (e *metaSync) seedProtectedBranches(ctx context.Context) error {
 			if srcFP != migration.BranchProtectionFingerprint(cur) {
 				opts, changed := e.branchProtectionUpdateOptions(src, cur, key)
 				if changed {
+					e.noteTargetDrift(model.MigrationObjectProtectedBranch, key, m, srcFP,
+						[]string{"branch protection differs from source"})
 					updated, uerr := e.meta.UpdateBranchProtection(ctx, e.tgtPlat, tgtOwner, tgtRepo, key, opts)
 					if uerr != nil {
 						e.markMappingFailed(ctx, m, uerr)
@@ -2278,6 +2362,11 @@ func (e *metaSync) seedMembers(ctx context.Context) error {
 			continue
 		}
 		if cur != nil {
+			if existing, ferr := e.findMapping(ctx, model.MigrationObjectMember, srcUser); ferr == nil && existing != nil {
+				e.noteTargetDrift(model.MigrationObjectMember, srcUser, existing,
+					memberMappingFingerprint(targetUser),
+					[]string{fmt.Sprintf("permission target=%q want=read", cur.Permission)})
+			}
 			if rerr := e.meta.RemoveCollaborator(ctx, e.tgtPlat, tgtOwner, tgtRepo, cur.Username); rerr != nil {
 				return errors.Wrapf(rerr, "remove target collaborator %s", cur.Username)
 			}
