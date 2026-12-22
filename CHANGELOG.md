@@ -2,6 +2,18 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [v0.87.0] - 2026-12-22
+
+### Improved
+
+- **回扫目标漂移告警补全**：sweep/convergence 对已映射对象（label / milestone /
+  issue / issue_comment / pull_request / cr_comment / release / protected_branch /
+  member）检测「源自上次收敛未变（mapping 指纹一致）但目标内容已偏离」的真实目标侧
+  漂移，产出 `target_drift <type>/<key>: ...` 告警并随 `migration.drift` outbox 外发，
+  随后仍按源收敛修复；第二次无漂移回扫不重复告警/不重复发 outbox。
+  （项目设置 `setting` 普通字段漂移仍按源直接修复并计数，不单独产出告警行。）
+- 新增/更新 sweep 漂移回归测试（目标篡改 -> 告警并修复 -> 幂等二次回扫写零告警）。
+
 ## [v0.86.0] - 2026-12-22
 
 ### Changed
