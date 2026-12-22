@@ -1,10 +1,10 @@
 package history
 
 import (
+	"slices"
 	"sort"
 	"strings"
 
-	"github.com/oekit/pkg/stringx"
 	"github.com/sergi/go-diff/diffmatchpatch"
 )
 
@@ -180,7 +180,7 @@ func droppedAddedLines(base, ours, theirs, merged string) []string {
 		for _, l := range exclusiveLines(side, base) {
 			// 空行也要参与判定:空行是完全合法的一行,
 			// 漏掉它就看不见「空行被吞了」。
-			if stringx.Contains(mergedLines, l) || stringx.Contains(splitLines(other), l) {
+			if slices.Contains(mergedLines, l) || slices.Contains(splitLines(other), l) {
 				continue
 			}
 			dropped = append(dropped, l)
