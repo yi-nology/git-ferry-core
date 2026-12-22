@@ -2,6 +2,31 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [v0.86.0] - 2026-12-22
+
+### Changed
+
+- **三方依赖全量升级到最新兼容版**：`github.com/oekit/pkg` v0.85.0 → v0.87.0、
+  `github.com/oekit/concurrency` v0.52.0 → v0.54.0、`github.com/oekit/logx`
+  v0.16.0 → v0.18.0、`github.com/oekit/gormx` v0.19.0 → v0.21.1、
+  `github.com/oekit/redisx` v0.24.0 → v0.26.0、`github.com/oekit/metrics`
+  v0.5.0 → v0.7.0、`github.com/oekit/core` v0.23.1 → v0.24.0、
+  `github.com/yi-nology/go-git-platform` v1.18.1 → v1.20.0、
+  `github.com/yi-nology/go-gongfeng` v0.7.3 → v0.7.4、
+  `gitlab.com/gitlab-org/api/client-go/v3` v3.70.0 → v3.70.1。
+- **适配 oekit/pkg v0.86 移除 API**：`mirror/history/merge.go` 的
+  `stringx.Contains` 改用标准库 `slices.Contains`（行为不变）。
+
+### Improved
+
+- **触发窗 LocalStore 关停**：采用 oekit/pkg v0.87 `kv.LocalStore.Close(ctx)`
+  （幂等、等待清扫 goroutine 退出），注册进 Service lifecycle shutdown——单机
+  `Service.Stop()` 不再遗留常驻 sweep goroutine。
+- **Parity 源 Release 列表缓存**：`checkSourceMissingObjects` 与
+  `checkReleases` 共用一次 `ListReleases`（Parity 热路径少一次外部 API 往返）。
+- 随 SDK v1.20.0 获得 ETag 回放头净化与 `HmacValidator` 算法白名单（sha384 支持，
+  sha1/sha224 fail-closed）等上游修复。
+
 ## [v0.85.1] - 2026-12-21
 
 ### Fixed
