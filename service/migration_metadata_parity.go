@@ -219,10 +219,12 @@ type metadataParityChecker struct {
 	mappings *repoMappingIndex
 	checks   []migration.Check
 
-	srcIssues       []*sdkmodel.Issue
-	srcIssuesLoaded bool
-	srcCRs          []*sdkmodel.ChangeRequest
-	srcCRsLoaded    bool
+	srcIssues         []*sdkmodel.Issue
+	srcIssuesLoaded   bool
+	srcCRs            []*sdkmodel.ChangeRequest
+	srcCRsLoaded      bool
+	srcReleases       []*sdkmodel.ReleaseInfo
+	srcReleasesLoaded bool
 
 	tgtIssueComments map[string][]*sdkmodel.IssueComment
 	tgtCRNotes       map[string][]*sdkmodel.IssueComment
@@ -407,10 +409,9 @@ func (pc *metadataParityChecker) checkSourceMissingObjects(ctx context.Context) 
 
 	if model.HasMigrationMetadataType(types, model.MigrationMetadataRelease) {
 		if byKey := pc.mappings.byType[model.MigrationObjectRelease]; len(byKey) > 0 {
-			srcOwner, srcRepo := pc.e.srcOwnerRepo()
-			srcList, err := pc.e.meta.ListReleases(ctx, pc.e.srcPlat, srcOwner, srcRepo)
+			srcList, err := pc.sourceReleases(ctx)
 			if err != nil {
-				return errors.Wrap(err, "list source releases")
+				return err
 			}
 			live := map[string]bool{}
 			for _, r := range srcList {
@@ -601,6 +602,29 @@ func (pc *metadataParityChecker) sourceIssues(ctx context.Context) ([]*sdkmodel.
 	})
 	pc.srcIssues = out
 	pc.srcIssuesLoaded = true
+	return out, nil
+}
+
+// sourceReleases 缓存源 Release 列表:source-missing 检查与 checkReleases
+// 共用一次源平台 ListReleases 调用(Parity 热路径少一次外部 API 往返)。
+func (pc *metadataParityChecker) sourceReleases(ctx context.Context) ([]*sdkmodel.ReleaseInfo, error) {
+	if pc.srcReleasesLoaded {
+		return pc.srcReleases, nil
+	}
+	owner, repo := pc.e.srcOwnerRepo()
+	list, err := pc.e.meta.ListReleases(ctx, pc.e.srcPlat, owner, repo)
+	if err != nil {
+		return nil, errors.Wrap(err, "list source releases")
+	}
+	out := make([]*sdkmodel.ReleaseInfo, 0, len(list))
+	for _, r := range list {
+		if r != nil && strings.TrimSpace(r.TagName) != "" {
+			out = append(out, r)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].TagName < out[j].TagName })
+	pc.srcReleases = out
+	pc.srcReleasesLoaded = true
 	return out, nil
 }
 
@@ -1101,18 +1125,10 @@ func (pc *metadataParityChecker) checkCRComments(ctx context.Context) error {
 }
 
 func (pc *metadataParityChecker) checkReleases(ctx context.Context) error {
-	owner, repo := pc.e.srcOwnerRepo()
-	list, err := pc.e.meta.ListReleases(ctx, pc.e.srcPlat, owner, repo)
+	srcList, err := pc.sourceReleases(ctx)
 	if err != nil {
-		return errors.Wrap(err, "list source releases")
+		return err
 	}
-	srcList := make([]*sdkmodel.ReleaseInfo, 0, len(list))
-	for _, r := range list {
-		if r != nil && strings.TrimSpace(r.TagName) != "" {
-			srcList = append(srcList, r)
-		}
-	}
-	sort.SliceStable(srcList, func(i, j int) bool { return srcList[i].TagName < srcList[j].TagName })
 	tgtOwner, tgtRepo := pc.e.tgtOwnerRepo()
 	for _, sr := range srcList {
 		tag := strings.TrimSpace(sr.TagName)

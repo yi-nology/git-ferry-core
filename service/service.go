@@ -400,6 +400,11 @@ func NewService(cfg *Config, opts ...Option) (*Service, error) {
 			return lc.Close(ctx)
 		}, 5*time.Second)
 	}
+	if lw, ok := svc.triggerWindow.(*localTriggerWindow); ok {
+		// pkg/kv v0.87:LocalStore.Close 停止后台清扫并等待退出;放在
+		// background-goroutines 之后收尾,避免后台收尾期间提前关闭触发窗。
+		svc.shutdown.Add("local-trigger-window", lw.Close, 5*time.Second)
+	}
 	if svc.guard != nil {
 		svc.shutdown.AddCloser("concurrency-guard", svc.guard, 5*time.Second)
 	}

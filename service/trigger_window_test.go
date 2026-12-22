@@ -44,6 +44,11 @@ func TestTriggerWindow_Local_Contract(t *testing.T) {
 	// C3 TTL 到期放行(时钟前进 61s)
 	now = now.Add(61 * time.Second)
 	assert.True(t, w.TryAcquire(ctx, key, time.Minute), "TTL 过期后必须放行")
+
+	// Close 幂等且停止后台清扫;关闭后操作按 ErrClosed 拒绝(占窗 fail-closed)。
+	require.NoError(t, w.Close(ctx))
+	require.NoError(t, w.Close(ctx), "Close must be idempotent")
+	assert.False(t, w.TryAcquire(ctx, "repo-a:task-2", time.Minute))
 }
 
 // TestTriggerWindow_Local_LazyBound 超上限后旧 key 淘汰,写入不失败。

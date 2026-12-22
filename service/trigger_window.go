@@ -61,6 +61,14 @@ func (w *localTriggerWindow) Release(ctx context.Context, key string) {
 	_, _ = w.store.Del(ctx, key)
 }
 
+// Close 停止 LocalStore 后台清扫 goroutine 并释放条目(oekit/pkg v0.87
+// LocalStore.Close 契约:幂等、返回后不再有后台访问)。随 Service 生命周期关闭。
+func (w *localTriggerWindow) Close(ctx context.Context) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.store.Close(ctx)
+}
+
 // redisTriggerWindow 分布式实现:SET NX EX 原子占窗;Del 回滚。
 // redis 故障时 fail-open(放行 + 告警日志)—— 限流是尽力而为的节流,
 // 不能因 redis 抖动把 webhook 事件丢掉;这与 guard 的 fail-closed 不同
